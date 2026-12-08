@@ -7,7 +7,7 @@
   },
   "scripts": {
     "build": "tsc -b packages/core packages/media packages/express packages/ui packages/cli packages/testing",
-    "test": "vitest run",
+    "test": "pnpm run build && vitest run",
     "lint": "tsc -b packages/core packages/media packages/express packages/ui packages/cli packages/testing --pretty",
     "typecheck": "pnpm run lint",
     "clean": "rm -rf packages/*/dist packages/*/tsconfig.tsbuildinfo"
