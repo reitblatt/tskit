@@ -3,5 +3,7 @@ node_modules/
 data/
 test-results/
 playwright-report/
-coop-config.json
 .cache/
+.data/
+.tskit/
+.playwright-libs/

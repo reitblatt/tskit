@@ -1,39 +1,64 @@
 # Snapshare: photo-sharing example (App B)
 
-A small Express + SQLite photo-sharing app with trust & safety wired **directly** to ROOST tools
-(no shared library): HMA for perceptual-hash matching, Coop for rules, review, actions, strikes,
-reports and appeals. See `INTEGRATION_LOG.md` (what it took, with evidence).
+A small Express + SQLite photo-sharing app whose trust & safety runs on the `@tskit/*` library
+(`packages/`), on ROOST tools: HMA for perceptual-hash matching, Coop for rules, review, actions,
+strikes, reports and appeals. `INTEGRATION_LOG.md` and `FINDINGS.md` record what the direct
+integration took before the library existed; `FINDINGS.md` ends with what the migration changed.
+
+| File | What |
+| --- | --- |
+| `tskit.config.js` | entities, policies, actions, banks (with seed images), rules, queues, strikes, upload gate |
+| `src/trust-safety.js` | how photos and users look to Coop, signed media URLs, and the effect of each decision on app data |
+| `src/server.js` | the app; `ts.media.check` in the upload route, `ts.submit` on signup/upload/delete, `tskitRouter`, `requireActive` |
+| `src/views.js` | pages, with `<ts-report-button>`, `<ts-appeal-form>` and `<ts-notifications>` from `@tskit/ui` |
 
 ## Prerequisites
+
 - Node 24, pnpm 11
 - Coop API (`:8080`), Coop UI (`:3000`), Coop ItemProcessingWorker, and HMA (`:9876`) running locally.
 
 ## One-time setup
+
 ```bash
-pnpm install           # from the repo root (photos is a workspace member); or, standalone from here:
-                       # pnpm install --ignore-workspace
+pnpm install           # from the repo root: photos is a workspace member using @tskit/* via workspace:*
+pnpm build             # from the repo root: builds packages/*
 # Create an org in Coop (prints an API key)
 (cd ~/coop/server && node --env-file-if-exists=.env ./build/bin/create-org-and-user.js \
   --name "Photos Example" --email photos-admin@example.com --website http://localhost:4200 \
   --firstName Photos --lastName Admin --password '<password>')
 cp .env.example .env   # fill COOP_API_KEY, COOP_ADMIN_PASSWORD; check MEDIA_BASE_URL
-pnpm setup:coop        # idempotent: item types, policies, banks, actions, queues, rules, appeals,
-                       # strikes, seeds HMA banks, waits for HMA's index; writes coop-config.json
-bash scripts/install-browser-libs.sh   # Playwright Chromium + its libs/fonts without root
+pnpm sync              # prints what Coop needs to match tskit.config.js
+pnpm sync --yes --wait-index   # applies it, seeds the HMA banks, waits for HMA's index,
+                               # writes .tskit/state.json (per-environment ids; gitignored)
+pnpm exec tskit-install-browser   # Playwright Chromium + libs/fonts without root (.playwright-libs/)
 ```
+
+`tskit sync` adopts existing Coop objects by name and seeds HMA only with images it doesn't
+already match, so it is safe to re-run. `pnpm exec tskit doctor` checks the whole setup.
+
+`MEDIA_BASE_URL` must be reachable from HMA's Docker container and from moderators' browsers
+(the Docker bridge gateway on a dev box, e.g. `http://172.18.0.1:4200`); the app listens on all
+interfaces for that reason.
 
 ## Run
+
 ```bash
-pnpm start             # http://localhost:4200
+pnpm start             # http://localhost:4200 (data in .data/)
 pnpm gen:images        # sample images in data/samples (known-bad, altered copies, benign)
-pnpm test:e2e          # Playwright against the real app + Coop + HMA (starts the app if needed)
+pnpm test:e2e          # Playwright against the real app + Coop + HMA; starts the app on a fresh .data/e2e
 ```
 
+The E2E suite makes moderator decisions by clicking in Coop's review console (`Moderator` from
+`@tskit/testing` finds and locks the job, then opens it there).
+
 ## What happens to an upload
-1. App stores the file, asks HMA synchronously (`/m/lookup`, this org's banks only):
-   known-bad bank -> **blocked**; needs-review bank -> **held** (only the uploader sees it); else **published**.
-2. App submits the photo to Coop (`/items/async`) via a retrying outbox.
-3. Coop rules (same banks + caption terms) send webhooks: Remove (+strike), Hold (+enqueue to review).
-4. Moderators decide in Coop's review console; webhooks map to remove / remove+ban (app adds the
-   image to the HMA bank) / approve / suspend; "Ignore" restores a held photo; appeal decisions
-   restore or confirm. Uploaders get in-app notifications and can appeal removals.
+
+1. The app stores the file and calls `ts.media.check`: a synchronous HMA lookup against this org's
+   gate banks only. Known-bad bank -> **blocked**; needs-review bank -> **held** (only the uploader
+   sees it); HMA down -> held; else **published**. A hold or block is recorded and the uploader notified.
+2. `ts.submit` sends the photo to Coop through the outbox (blocked ones too, so Coop's rules add the strike).
+3. Coop rules (the same banks, caption terms) call back with Remove (+strike) or Hold (+review).
+   A rule hit on a photo the gate already handled doesn't notify the uploader twice.
+4. Moderators decide in Coop's review console: remove, remove and ban (the library adds the image
+   to the HMA bank), approve, suspend uploader; "Ignore" publishes a held photo. Uploaders appeal
+   removals from My photos; an accepted appeal restores the photo (and unbans the image).

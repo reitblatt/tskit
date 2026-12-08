@@ -1,36 +1,35 @@
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+
 import { defineConfig } from '@playwright/test';
-import fs from 'node:fs';
-import path from 'node:path';
+import { browserEnv } from '@tskit/testing';
 
-const envFile = path.join(import.meta.dirname, '.env');
-if (fs.existsSync(envFile)) process.loadEnvFile(envFile);
-
-// Locally unpacked Chromium deps + fonts (scripts/install-browser-libs.sh); no root needed.
-const root = path.join(import.meta.dirname, '.cache/root');
-if (fs.existsSync(root)) {
-  process.env.LD_LIBRARY_PATH = [path.join(root, 'usr/lib/x86_64-linux-gnu'), process.env.LD_LIBRARY_PATH].filter(Boolean).join(':');
-  process.env.FONTCONFIG_FILE = path.join(root, 'etc/fonts/fonts.conf');
-}
+if (existsSync(resolve(import.meta.dirname, '.env'))) process.loadEnvFile(resolve(import.meta.dirname, '.env'));
 
 export default defineConfig({
   testDir: './tests/e2e',
-  // Tests share one Coop org and drive its review console, which hands out one job at a time.
+  // Tests share one Coop org and its review queues, and the moderator holds job locks.
   workers: 1,
   fullyParallel: false,
   timeout: 6 * 60_000, // the ban test waits for HMA's index rebuild (up to ~3 min)
   expect: { timeout: 30_000 },
+  retries: 0,
   reporter: [['list']],
   globalSetup: './tests/e2e/global-setup.js',
   use: {
-    baseURL: process.env.APP_URL ?? 'http://localhost:4200',
+    baseURL: 'http://localhost:4200',
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
+    // Chromium libs/fonts unpacked by `tskit-install-browser` on hosts without system packages.
+    launchOptions: { env: { ...process.env, ...browserEnv(resolve(import.meta.dirname, '.playwright-libs')) } },
   },
   webServer: {
-    command: 'node --env-file-if-exists=.env src/server.js',
-    url: `${process.env.APP_URL ?? 'http://localhost:4200'}/healthz`,
-    reuseExistingServer: true,
-    timeout: 20_000,
+    // Coop calls http://localhost:4200/tskit/webhook, so the app under test must run there. Fresh data per run.
+    command: 'rm -rf .data/e2e && node --env-file-if-exists=.env src/server.js',
+    url: 'http://localhost:4200/healthz',
+    reuseExistingServer: false,
+    env: { PORT: '4200', DATA_DIR: '.data/e2e', ENABLE_DEBUG_ROUTES: '1' },
     stdout: 'pipe',
+    timeout: 20_000,
   },
 });

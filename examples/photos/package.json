@@ -3,23 +3,29 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "description": "Photo-sharing example app integrating directly with Coop + HMA (no shared library)",
+  "description": "Photo-sharing example app with an upload gate, review, bans and appeals, on @tskit (ROOST Coop + HMA)",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env src/server.js",
-    "setup:coop": "node --env-file-if-exists=.env scripts/setup-coop.js",
+    "sync": "tskit sync",
     "gen:images": "node scripts/gen-images.js",
     "test:e2e": "playwright test"
   },
   "dependencies": {
+    "@tskit/core": "workspace:*",
+    "@tskit/express": "workspace:*",
+    "@tskit/media": "workspace:*",
+    "@tskit/ui": "workspace:*",
     "express": "^5.3.0",
     "jpeg-js": "^0.4.4",
     "multer": "^2.5.0",
     "pngjs": "^7.0.0"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.2"
+    "@playwright/test": "^1.65.2",
+    "@tskit/cli": "workspace:*",
+    "@tskit/testing": "workspace:*"
   }
 }

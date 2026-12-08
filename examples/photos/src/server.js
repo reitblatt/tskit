@@ -1,70 +1,48 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { requireActive, tskitRouter } from '@tskit/express';
+import { createMediaSigner } from '@tskit/media';
 import express from 'express';
 import multer from 'multer';
-import crypto from 'node:crypto';
-import { env, loadCoopConfig } from './config.js';
-import { openDb, now, newId } from './db.js';
-import { MediaStore } from './media.js';
-import { CoopClient } from './ts/coopClient.js';
-import { CoopOutbox } from './ts/outbox.js';
-import { Moderation } from './ts/moderation.js';
-import { makeCoopVerifier } from './ts/webhookVerify.js';
+
+import { newId, now, openDb, tx } from './db.js';
+import { extOf, makeTrustSafety } from './trust-safety.js';
 import * as V from './views.js';
 
-const E = env();
-const cfg = loadCoopConfig();
-const db = openDb(E.dataDir);
-const media = new MediaStore({ dataDir: E.dataDir, appUrl: E.mediaBaseUrl, secret: E.mediaSecret });
-const coop = new CoopClient({ baseUrl: E.coopUrl, apiKey: E.coopApiKey });
-const outbox = new CoopOutbox({ db, coop });
-const moderation = new Moderation({ db, media, outbox, cfg, env: E });
-const verifyCoop = makeCoopVerifier(cfg.publicSigningKey);
+const ROOT = path.resolve(import.meta.dirname, '..');
+const PORT = Number(process.env.PORT ?? 4200);
+const APP_URL = (process.env.APP_URL ?? `http://localhost:${PORT}`).replace(/\/$/, '');
+const DATA_DIR = path.resolve(ROOT, process.env.DATA_DIR ?? '.data');
+const SESSION_SECRET = process.env.SESSION_SECRET ?? 'dev-only-session-secret';
+
+const db = openDb(DATA_DIR);
+const mediaDir = path.join(DATA_DIR, 'media');
+fs.mkdirSync(mediaDir, { recursive: true });
+const media = {
+  write: (file, bytes) => fs.writeFileSync(path.join(mediaDir, file), bytes),
+  read: (file) => fs.readFileSync(path.join(mediaDir, file)),
+  delete: (file) => fs.rmSync(path.join(mediaDir, file), { force: true }),
+};
+// HMA runs in Docker and fetches these too, so the base URL must be reachable from its
+// container (and from moderators' browsers), not `localhost`.
+const signer = createMediaSigner({ secret: process.env.MEDIA_URL_SECRET ?? 'dev-only-media-secret', baseUrl: process.env.MEDIA_BASE_URL ?? APP_URL });
+let ts;
+try {
+  ts = makeTrustSafety({ db, media, signer });
+} catch (e) {
+  console.error(`${e.message}\nRun \`pnpm sync --yes\` first and set COOP_API_KEY (see .env.example).`);
+  process.exit(1);
+}
+const photoRef = (id) => ts.ref('photo', id);
+const getPhoto = (id) => db.prepare('SELECT * FROM photos WHERE id = ?').get(id);
 
 const app = express();
 app.disable('x-powered-by');
 
-// ------------------------------------------------------------------ webhooks (raw body for signatures)
-// [glue] Signature check needs the exact bytes Coop signed, so these routes must not use a JSON parser.
-const rawJson = express.raw({ type: '*/*', limit: '1mb' });
-function coopWebhook(handler) {
-  return async (req, res) => {
-    const sig = req.get('coop-signature');
-    if (!verifyCoop(req.body, sig)) {
-      console.warn(`[webhook] ${req.path}: bad or missing Coop-Signature`);
-      // 401 is a 4xx, so Coop will not retry; fine for forged requests.
-      return res.status(401).json({ error: 'invalid signature' });
-    }
-    let body;
-    try {
-      body = JSON.parse(req.body.toString('utf8'));
-    } catch {
-      return res.status(400).json({ error: 'invalid json' });
-    }
-    try {
-      const { status, outcome } = await handler(body, req.body);
-      res.status(status).json({ outcome });
-    } catch (e) {
-      console.error(`[webhook] ${req.path} failed:`, e);
-      res.status(500).json({ error: 'temporary failure' }); // 5xx -> Coop retries (briefly)
-    }
-  };
-}
-app.post('/webhooks/coop/action', rawJson, coopWebhook((b, raw) => moderation.handleAction(b, raw)));
-app.post('/webhooks/coop/ignore', rawJson, coopWebhook((b, raw) => moderation.handleIgnore(b, raw)));
-app.post('/webhooks/coop/appeal', rawJson, coopWebhook((b, raw) => moderation.handleAppealDecision(b, raw)));
-
-// ------------------------------------------------------------------ media
-// Signed URLs for Coop/HMA/moderators: bypass visibility rules (see media.js).
-app.get('/media/:file', (req, res) => {
-  const photoId = req.params.file.replace(/\.[a-z]+$/, '');
-  if (!media.verify(photoId, req.query.exp, req.query.sig)) return res.status(403).end();
-  const p = moderation.getPhoto(photoId);
-  if (!p?.file) return res.status(404).end();
-  res.type(p.mime).set('cache-control', 'private, no-store').send(media.read(p.file));
-});
-
 // ------------------------------------------------------------------ sessions (signed cookie)
-app.use(express.urlencoded({ extended: false }));
-const sign = (v) => `${v}.${crypto.createHmac('sha256', E.sessionSecret).update(v).digest('base64url')}`;
+const sign = (v) => `${v}.${crypto.createHmac('sha256', SESSION_SECRET).update(v).digest('base64url')}`;
 function currentUser(req) {
   const raw = (req.headers.cookie ?? '').split(/;\s*/).find((c) => c.startsWith('sid='))?.slice(4);
   if (!raw) return null;
@@ -73,15 +51,28 @@ function currentUser(req) {
   if (sign(id) !== v) return null;
   return db.prepare('SELECT * FROM users WHERE id = ?').get(id) ?? null;
 }
+
+// Coop's webhooks need the raw body: the router goes before any body parser.
+app.use(tskitRouter(ts, { getUser: currentUser }));
+
+// Signed URLs for Coop, HMA and moderators: they bypass visibility rules until they expire.
+app.get('/media/:file', (req, res) => {
+  const p = getPhoto(signer.verifyRequest(req.params.file, req.query) ?? '');
+  if (!p?.file) return res.status(p === undefined ? 403 : 404).end();
+  res.type(p.mime).set('cache-control', 'private, no-store').send(media.read(p.file));
+});
+
+app.use(express.urlencoded({ extended: false }));
 app.use((req, res, next) => {
   req.user = currentUser(req);
   res.page = (title, body, status = 200) => {
-    const unread = req.user ? db.prepare('SELECT COUNT(*) n FROM notifications WHERE user_id = ?').get(req.user.id).n : 0;
-    res.status(status).type('html').send(V.layout({ title, user: req.user, unread, body, flash: req.query.msg }));
+    const me = req.user && ts.me(ts.ref('user', req.user.id));
+    res.status(status).type('html').send(V.layout({ title, user: req.user, me, body, flash: req.query.msg }));
   };
   next();
 });
 const needUser = (req, res, next) => (req.user ? next() : res.redirect('/login'));
+const active = requireActive(ts, { getUser: (req) => req.user, onBlocked: (req, res) => res.page('Upload', V.uploadSuspended()) });
 const hashPw = (pw, salt = crypto.randomBytes(16).toString('hex')) => `${salt}:${crypto.scryptSync(pw, salt, 32).toString('hex')}`;
 const checkPw = (pw, stored) => hashPw(pw, stored.split(':')[0]) === stored;
 const login = (res, user) => res.set('set-cookie', `sid=${encodeURIComponent(sign(user.id))}; Path=/; HttpOnly; SameSite=Lax`);
@@ -92,8 +83,10 @@ app.post('/signup', (req, res) => {
   if (!username || !password) return res.redirect('/signup?msg=Missing+fields');
   if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) return res.redirect('/signup?msg=Username+taken');
   const user = { id: newId('u'), username, created_at: now() };
-  db.prepare('INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)').run(user.id, username, hashPw(password), user.created_at);
-  moderation.onSignup(user);
+  tx(db, () => {
+    db.prepare('INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)').run(user.id, username, hashPw(password), user.created_at);
+    ts.submit(ts.ref('user', user.id));
+  });
   login(res, user).redirect('/');
 });
 app.get('/login', (req, res) => res.page('Log in', V.authForm('login')));
@@ -111,27 +104,39 @@ app.get('/', (req, res) => {
   res.page('Feed', V.feed(photos));
 });
 
-app.get('/upload', needUser, (req, res) => res.page('Upload', V.uploadForm(req.user.status === 'suspended')));
+app.get('/upload', needUser, active, (req, res) => res.page('Upload', V.uploadForm()));
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
-app.post('/upload', needUser, upload.single('image'), async (req, res) => {
-  if (req.user.status === 'suspended') return res.redirect('/upload');
-  const f = req.file;
-  const mime = f && sniffImage(f.buffer);
+const UPLOAD_MSG = {
+  published: 'Photo published.',
+  held: 'Your photo is being reviewed and is only visible to you for now.',
+  blocked: 'Your photo was not published: it matches an image that is not allowed.',
+};
+app.post('/upload', needUser, active, upload.single('image'), async (req, res) => {
+  const mime = sniffImage(req.file?.buffer);
   if (!mime) return res.redirect('/upload?msg=Please+choose+a+PNG,+JPEG,+GIF+or+WebP+image');
-  const photo = await moderation.upload({ user: req.user, bytes: f.buffer, mime, caption: (req.body.caption ?? '').slice(0, 500) });
-  const msg = { published: 'Photo published.', held: 'Your photo is being reviewed and is only visible to you for now.', blocked: 'Your photo was not published: it matches an image that is not allowed.' }[photo.status];
-  res.redirect(`/me?msg=${encodeURIComponent(msg)}`);
+  const id = newId('p');
+  const file = `${id}.${extOf(mime)}`;
+  media.write(file, req.file.buffer);
+  // Unpublished until the gate has looked at it.
+  db.prepare(`INSERT INTO photos (id, owner_id, file, mime, caption, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'held', ?, ?)`)
+    .run(id, req.user.id, file, mime, (req.body.caption ?? '').slice(0, 500), now(), now());
+  const gate = await ts.media.check({ bytes: req.file.buffer, ref: photoRef(id), filename: file });
+  const status = { allow: 'published', hold: 'held', block: 'blocked' }[gate.verdict];
+  // Blocked uploads go to Coop too: its rules add the strike and keep the record.
+  tx(db, () => {
+    db.prepare('UPDATE photos SET status = ?, gate = ?, updated_at = ? WHERE id = ?').run(status, JSON.stringify({ ...gate, matches: undefined }), now(), id);
+    ts.submit(photoRef(id));
+  });
+  res.redirect(`/me?msg=${encodeURIComponent(UPLOAD_MSG[status])}`);
 });
 
 app.get('/me', needUser, (req, res) => {
   const photos = db.prepare(`SELECT * FROM photos WHERE owner_id = ? AND status != 'deleted' ORDER BY created_at DESC`).all(req.user.id);
-  const appeals = new Map(db.prepare('SELECT * FROM appeals WHERE user_id = ? ORDER BY created_at').all(req.user.id).map((a) => [a.photo_id, a]));
-  res.page('My photos', V.myPhotos(photos, appeals));
+  // The decision each photo's owner can appeal, or has appealed.
+  const decisions = new Map(photos.map((p) => [p.id, ts.status(photoRef(p.id)).enforcements.find((e) => e.canAppeal || e.appeal)]));
+  res.page('My photos', V.myPhotos(photos, decisions));
 });
-
-app.get('/notifications', needUser, (req, res) => {
-  res.page('Notifications', V.notifications(db.prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC').all(req.user.id)));
-});
+app.get('/notifications', needUser, (req, res) => res.page('Notifications', V.notifications()));
 
 function visibleTo(p, user) {
   if (!p) return false;
@@ -144,39 +149,37 @@ app.get('/p/:id', (req, res) => {
   res.page('Photo', V.photoPage(p ?? {}, { user: req.user, canSee }), canSee ? 200 : 404);
 });
 app.get('/p/:id/image', (req, res) => {
-  const p = moderation.getPhoto(req.params.id);
+  const p = getPhoto(req.params.id);
   if (!visibleTo(p, req.user)) return res.status(404).end();
   res.type(p.mime).set('cache-control', 'private, no-store').send(media.read(p.file));
 });
-app.post('/p/:id/report', needUser, (req, res) => {
-  const p = moderation.getPhoto(req.params.id);
-  if (!p || p.status !== 'published') return res.redirect('/?msg=Photo+not+found');
-  moderation.report({ reporter: req.user, photo: p, reason: req.body.reason });
-  res.redirect(`/p/${p.id}?msg=${encodeURIComponent('Thanks, our moderators will take a look.')}`);
-});
-app.post('/p/:id/appeal', needUser, (req, res) => {
-  const p = moderation.getPhoto(req.params.id);
-  if (!p || p.owner_id !== req.user.id) return res.redirect('/me');
-  try {
-    moderation.appeal({ user: req.user, photo: p, reason: req.body.reason });
-    res.redirect('/me?msg=Appeal+submitted');
-  } catch (e) {
-    res.redirect(`/me?msg=${encodeURIComponent(e.message)}`);
-  }
-});
 app.post('/p/:id/delete', needUser, (req, res) => {
-  const p = moderation.getPhoto(req.params.id);
-  if (p && p.owner_id === req.user.id) moderation.deleteByOwner(p);
+  const p = getPhoto(req.params.id);
+  if (p && p.owner_id === req.user.id && p.status !== 'deleted') {
+    if (p.file) media.delete(p.file);
+    tx(db, () => {
+      db.prepare(`UPDATE photos SET status = 'deleted', file = NULL, updated_at = ? WHERE id = ?`).run(now(), p.id);
+      ts.submit(photoRef(p.id));
+    });
+  }
   res.redirect('/me?msg=Deleted');
 });
 
-// Debug/test endpoint: what the app knows about a photo's moderation history.
-if (process.env.NODE_ENV !== 'production') app.get('/debug/photos/:id', (req, res) => {
-  const p = moderation.getPhoto(req.params.id);
-  if (!p) return res.status(404).json({});
-  const events = db.prepare('SELECT source, effect, outcome, received_at FROM moderation_events WHERE photo_id = ? ORDER BY id').all(p.id);
-  res.json({ ...p, events });
-});
+// Test introspection: the app's photo row, the gate result, and what Coop sent about it. Off by default.
+if (process.env.ENABLE_DEBUG_ROUTES === '1') {
+  app.get('/debug/photos/:id', (req, res) => {
+    const p = getPhoto(req.params.id);
+    if (!p) return res.status(404).json({});
+    const webhooks = ts.storage.find('tskit_webhook_events', { ref: `photo:${p.id}` }, { orderBy: 'receivedAt' });
+    res.json({
+      id: p.id,
+      status: p.status,
+      gate: JSON.parse(p.gate ?? 'null'),
+      ledger: ts.status(photoRef(p.id)),
+      webhooks: webhooks.map(({ kind, outcome, error }) => ({ kind, outcome, error })),
+    });
+  });
+}
 app.get('/healthz', (req, res) => res.json({ ok: true }));
 
 function sniffImage(b) {
@@ -188,5 +191,4 @@ function sniffImage(b) {
   return null;
 }
 
-outbox.start();
-app.listen(E.port, () => console.log(`photos app on ${E.appUrl} (org ${cfg.orgId})`));
+app.listen(PORT, () => console.log(`photos app on ${APP_URL} (Coop org ${ts.state.orgName ?? ts.state.orgId})`));

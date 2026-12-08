@@ -114,3 +114,47 @@ Running 11 tests using 1 worker
 ```
 
 Measured latency: HMA sync lookup p50 29 ms / p95 76 ms; upload → Coop rule webhook p50 141 ms, max ~2.9 s; moderator Submit → app webhook < 1 s; ban → re-upload blocked ~1–2 min (up to ~3 min by HMA config).
+
+## 8. Migration to tskit
+
+Snapshare now runs on `@tskit/*` (`packages/`). `tskit sync` adopted the org the old setup script
+had built: every item type, policy, bank, action, queue and rule matched by name with the same
+ids; the plan only added a `deleted` field (the `isDeleted` role) to Photo and pointed the action,
+ignore and appeal callbacks at `/tskit/webhook`. Both seed images were already in HMA and were
+adopted with their original content ids, not added again. All 11 E2E scenarios pass through the
+library, twice in a row, with moderator decisions still clicked in Coop's review console.
+
+**Lines of T&S code**
+
+| | Before | After |
+| --- | ---: | ---: |
+| Provisioning (`setup-coop.js`, `coopGraphql.js`) → `tskit.config.js` | 364 | 116 |
+| Coop client, outbox, HMA client, webhook verify, `moderation.js` | 481 | 0 |
+| Media URLs (`media.js`), env/config (`config.js`) | 95 | 0 |
+| Wiring (`src/trust-safety.js`: loaders, effects, media URL) | — | 53 |
+| T&S in `server.js` / `views.js` / `db.js` | ~75 / ~22 / ~49 | ~38 / ~16 / 1 |
+| **App total** | **~1,090** | **~224** |
+| Test plumbing (Coop/HMA helpers, global setup, browser libs script) | ~132 | ~39 |
+
+**What got simpler**
+
+- Provisioning is a declarative file, and `sync` shows a diff before applying. Seeding is idempotent even without the old `seeded` record.
+- Webhooks, verification, dedupe, the three payload shapes, "a human decision beats a rule", appeal bookkeeping (Coop action ids and policies) and notifications are gone from the app. Its effects are five one-line status transitions.
+- The upload route calls `ts.media.check` and maps `allow | hold | block` to a status. The library records holds and blocks, tells the uploader, and keeps Coop's matching rule from telling them a second time.
+- Ban is `bank: 'knownBad'` on the action. An accepted appeal now takes the image back out of the HMA bank (this was a known gap of the first version).
+- Report, appeal and notification UI are `<ts-report-button>`, `<ts-appeal-form enforcement=…>` and `<ts-notifications>`; suspension gating is `requireActive`.
+- Tests use `Moderator` from `@tskit/testing` (find and lock the job, open it in the console, `waitForBankIndex`) and `tskit-install-browser`.
+
+Library changes this needed, all generic and unit-tested: gate decisions recorded against the owner with a notice (`messages.gateHold/gateBlock`); no second notice for automated decisions on gated items; `messages.released` when a dismiss lifts a hold; accepted appeals lift gate decisions and unbank media; `target: 'creator'` for an action offered on photo jobs that suspends the uploader; `whenDeleted: 'ignore'` per entity (forum keeps the default, recording decisions on deleted posts); `data-ref` on notifications; `submitInConsole` with several decisions.
+
+**What the library still can't cover, and why**
+
+- **A decision Coop sends while the app is down is lost** (design §5 R1, G4). The library dedupes and replays what arrived; it can't recover what never did.
+- **Two matchers for one image** (R5, G2). Coop's sync path can't hash, so the gate still asks HMA directly, and Coop's own rule matches the same bank asynchronously. The library hides the duplicate notice, but Coop still sends a second decision and adds a strike. That is the strike mechanism this app relies on, so it stays.
+- **Ledger state versus app state for blocked photos.** After Coop's Remove arrives for a gate-blocked photo, the library's `status()` reports `removed` while the app keeps showing `blocked`. The app renders its own status column; the ledger is kept for appeals.
+- **Banning is still an HMA call from the app's process** (R6, G3), and a banned image takes 1–3 minutes to match (R10, G12). The ban test waits with `waitForBankIndex`.
+- **Media URLs are bearer tokens for 30 days** and must use a host HMA's container can reach (R10, G13). The library signs them; the app still serves the route, because the bytes are the app's.
+- **HMA has no auth or tenancy** (R9, G11). The gate always passes `banks=`, but Coop's own matcher still searches every bank.
+- **Config needs the admin password** (R2, G7), and strike thresholds name the content item rather than the user (R3). `target: 'creator'` resolves the uploader.
+- **Delete is a resubmission with `isDeleted`** (R8, G8). Coop keeps the open job, and the app ignores the eventual decision.
+- **No image classifier** (R4, G1). Classification is still bank matching plus caption terms.
