@@ -169,3 +169,127 @@ wall-clock for me (an agent that reads code fast; a human would be slower).
   an item, resolve its open reports and notify each reporter
   ("action taken" vs "no violation"). This works for Ignore too, which carries
   no reporter info.
+
+## 6. Moderator workflow in Coop's review console (~30 min to learn, observed via Playwright)
+
+- Reports land in **Forum reports** (default queue). The job page shows the
+  report (time, reporter, reason, policy, report count), the reported item's
+  fields, the **Associated User** (resolved from the `author` creatorId field)
+  with buttons for user-level actions (`Suspend user`, `Warn user`,
+  `Enqueue Item to Manual Review`), "Additional Items From This User", and a
+  decision panel: `Ignore`, every custom action enabled for the item type,
+  `Move`, a policy picker, a free-text reason, `Submit`.
+- Appeals land in **Forum appeals**; decisions are `Accept Appeal`,
+  `Reject Appeal`, `Move`. The page shows "Reason for Appeal", "Actions Taken",
+  "Recent Actions on this Post" (with the original moderator).
+  `[gap:coop]` "Appeal Created By" shows "Appeal API", not the appealing user.
+- `[pain]` A job URL needs a lock token, and the only way to get one is
+  `dequeueManualReviewJob` (oldest first). There is no "open job for item X".
+  Convention in code: `lockToken === reviewer's user id`
+  (`QueueOperations.ts` ~1615), and a job you've dequeued stays locked to you
+  for 10 min (`MANUAL_REVIEW_LOCK_DURATION_MS = 600_000`) and is *not handed
+  out again* to you by dequeue. Matters a lot for E2E (§8).
+- Related-item actions (author suspension while reviewing a post) produce a
+  second webhook without policy/reason (§5).
+- `[gap:coop]` The appeal decision callback carries only
+  `{appealId, appealDecision, item, appealedBy, custom}`: **no moderator reason**
+  (I typed "Hobby post, not spam"; it is not delivered). The app can only say
+  "accepted"/"upheld", not why.
+- Observed (E2E `integration-edges.spec.js`): when the author edits a post after
+  it was reported, the job's **Reported Post** section shows the snapshot sent
+  with the report, while **Additional Items From This User** shows the latest
+  version we re-submitted via `/items/async`. Reasonable, but nothing tells the
+  moderator that the two differ.
+
+## 7. Appeals (~40 min) — `src/server.js` (/account, /appeals), `src/coop/submissions.js#buildAppeal`, `src/moderation.js#applyAppealDecision`
+
+- `[glue]` Every applied action is recorded in `moderation_actions` with the
+  Coop action id + policies from the webhook, because the Appeal API needs
+  `actionsTaken` (Coop action ids) and `violatingPolicies`, i.e. the app must
+  persist what Coop told it in order to hand it back later. Coop already has
+  this (it shows "Recent Actions on this Post"); an appeal API keyed on the
+  item (or on an action-execution id included in the webhook) would remove
+  this bookkeeping.
+- `[decision]` One appeal per moderation action (unique index); appeals use
+  the app's own id as `appealId`, which Coop echoes back. Suspended users can
+  still reach `/account` and `/appeals` (everything else requires an active account).
+- On ACCEPT the app reverses its own effect (restore post / unsuspend) and
+  re-submits the user item (`suspended:false`). Coop does **not** tell the app
+  what to undo; the app maps appeal -> original action itself.
+- `[gap:coop]` Appeals need `has_appeals_enabled` + a callback URL
+  (`updateHasAppealsEnabled`, `updateAppealSettings`) *and* an appeals queue,
+  none of which exist for a new org; nothing errors if they're missing until a
+  moderator decides (`iocContainer/index.ts` throws "No Appeal Callback URL set").
+
+## 8. E2E testing (~2 h total, the biggest time sink) — `tests/`, `playwright.config.js`, `scripts/install-browser.sh`
+
+- `[decision]` Moderator decisions are made by **driving Coop's real review
+  console with Playwright** (`tests/helpers/coop-ui.js`): it is the path a real
+  moderator takes and it exercises Coop's own decision -> webhook code. The
+  helper uses Coop's GraphQL API only to *find and lock* the right job
+  (`tests/helpers/coop-moderator.js`), because the UI only offers "next job".
+  The helper also waits for the `submitManualReviewDecision` GraphQL response
+  and asserts `success`, so a UI failure doesn't look like a webhook failure.
+- `[time]` Chromium wouldn't start: the container lacks `libnss3`, `libgbm`,
+  ... and has no fonts at all. `--with-deps` needs root. Workaround
+  (`scripts/install-browser.sh`): `apt-get download` the .debs, `dpkg-deb -x`
+  into `./.playwright-libs`, point `LD_LIBRARY_PATH` at them, and write a
+  `fonts.conf` with DejaVu for `FONTCONFIG_FILE`. Without fonts, Coop's UI
+  renders text with zero width and Playwright reports every button as "not
+  visible" — confusing failure mode (~30 min).
+- `[time]` Job locks (§6): exploratory runs left jobs locked to the admin for
+  10 minutes, invisible to further dequeues. Helper falls back to reopening
+  with `lockToken = userId` when `getExistingJobsForItem` shows the job.
+- `[decision]` Re-runnability: unique usernames/titles per test (`uniq()`),
+  random app ids, fresh SQLite DB per run (`.data/e2e.sqlite`), and
+  `globalSetup` empties both Coop queues (`deleteAllJobsFromQueue`) so leftovers
+  from aborted runs can't be dequeued first. Coop data otherwise accumulates
+  in the dedicated org (items, decisions); nothing depends on it being empty.
+- `[decision]` `workers: 1` — tests share one org's queues and the same
+  moderator account (locks are per-reviewer).
+- Async waits: report -> job is async (reports go through Coop's enqueue after
+  the 201), webhook delivery is async; tests poll the app's UI
+  (`expect(...).toPass`) rather than sleeping. A gated `/_debug/state`
+  endpoint (`ENABLE_DEBUG_ROUTES=1`) exposes outbox/webhook rows for the
+  replay test.
+- `[pain]` Testing failure modes is hard without hooks in Coop: no way to
+  make Coop redeliver a webhook, no delivery log API, no "test webhook" button,
+  no sandbox/time control. The replay test re-sends a real signed request
+  captured by the app.
+- Not automated (would need to stop the app or Coop mid-test): outbox retry
+  when Coop is down, webhook loss when the app is down. Verified manually, see §9.
+
+## 9. Webhook delivery guarantees, measured (~20 min)
+
+- `[gap:coop]` Probe: a throwaway action pointed at a local server returning
+  HTTP 500, triggered with `bulkExecuteActions`. **Coop made exactly one
+  delivery attempt** (two trials, waited 15 s). The source
+  (`ActionPublisher.ts` `withRetries(maxRetries:5 ...)`) suggests up to 5
+  quick retries; either way there is no durable retry, no dead-letter, no
+  redelivery API. A moderator decision made while the app is restarting is
+  simply lost on the app side; Coop records it as a failed action execution.
+  The app has no way to reconcile (no "list decisions since T" API with
+  item ids for the REST key). This is the most serious gap for a production
+  integration.
+- `[gap:coop]` The signature covers only the body, not the URL path. A signed
+  `remove-content` body POSTed to the `suspend-user` URL verifies fine. My
+  handlers check the item kind per effect, which neutralises it here; a
+  library must not route on the URL alone.
+
+## 10. Proactive rules (~25 min) — `src/coop/config-spec.js#rules`, `scripts/setup-coop.js`
+
+- `[glue]` Rule "Auto-remove crypto giveaway scams": `TEXT_MATCHING_CONTAINS_TEXT`
+  on `body` of Post and Comment -> action `Remove content`, policy Spam.
+  Condition shape (`{input:{type:'CONTENT_FIELD', name, contentTypeId}, signal:{id: JSON.stringify({type}), type}, matchingValues:{strings}}`)
+  found in `server/test/integ/rule-change.integ.test.ts`; not documented.
+  `[gap:docs]` No docs for creating rules via API at all.
+- Works end to end: new post -> outbox -> `/items/async` -> worker -> rule ->
+  webhook with `rules:[{id,name}]` and no `actorEmail`; the app words the
+  author notification as "Our automated filters removed ..." in that case.
+- `[decision]` Not using Osprey. Cloned it (`~/osprey-forum`) to check:
+  it's a separate event-stream rules engine (Kafka, Druid, MinIO, Zookeeper,
+  Postgres, its own UI; rules in SML) with no Coop integration documented.
+  For a forum this size, Coop's built-in rule engine covers proactive checks
+  on the same items moderators review, with one integration surface. Osprey
+  would earn its place for high-volume behavioural signals (rate/velocity
+  rules over event streams), which this app doesn't have.
