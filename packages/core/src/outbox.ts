@@ -1,4 +1,4 @@
-import { newId, nextSeq, type OutboxRow, type Storage, whenIdle } from './storage.js';
+import { newId, nextSeq, type OutboxRow, type Storage, StorageBusyError, whenIdleThen } from './storage.js';
 
 export const DEFAULT_BACKOFF_MS = [1_000, 5_000, 30_000, 120_000, 600_000];
 
@@ -32,6 +32,8 @@ export class Outbox {
   #running: Promise<void> | null = null;
   #again = false;
   #timer: NodeJS.Timeout | undefined;
+  /** Rows handed to `send()` whose outcome isn't recorded yet. */
+  readonly #sending = new Set<string>();
 
   constructor(opts: OutboxOptions) {
     // Options passed as `undefined` (TrustSafety forwards its own optional ones) keep the defaults.
@@ -74,8 +76,32 @@ export class Outbox {
   }
 
   async #due(): Promise<OutboxRow[]> {
-    await whenIdle(this.#o.storage);
-    return this.due();
+    return whenIdleThen(this.#o.storage, () => this.due());
+  }
+
+  /**
+   * The newest row for `key` that Coop may already have: delivered, attempted before, or being
+   * sent now. Coop can act on a row (run its rules) before the response is back.
+   */
+  lastSent(key: string): OutboxRow | undefined {
+    return this.#o.storage
+      .find('tskit_outbox', { key }, { orderBy: 'seq', desc: true })
+      .find((r) => r.status === 'done' || r.attempts > 0 || this.#sending.has(r.id));
+  }
+
+  /**
+   * Records a send's outcome. The request already reached Coop, so this keeps waiting for an app
+   * transaction to end rather than leave the row pending to be sent again.
+   */
+  async #record(fn: () => void): Promise<void> {
+    for (;;) {
+      try {
+        return await whenIdleThen(this.#o.storage, () => this.#o.storage.transaction(fn));
+      } catch (e) {
+        if (!(e instanceof StorageBusyError)) throw e;
+        this.#o.log.warn(`[tskit outbox] still waiting to record a delivery: ${e.message}`);
+      }
+    }
   }
 
   parked(): OutboxRow[] {
@@ -90,15 +116,24 @@ export class Outbox {
     const { storage, now } = this.#o;
     let response: unknown;
     let failure: Error | null = null;
+    this.#sending.add(row.id);
     try {
       response = await this.#o.send(row);
     } catch (err) {
       failure = err instanceof Error ? err : new Error(String(err));
     }
-    // Bookkeeping must not join (and roll back with) a transaction the app holds open across an await.
-    await whenIdle(storage);
+    try {
+      await this.#outcome(row, response, failure);
+    } finally {
+      this.#sending.delete(row.id);
+    }
+  }
+
+  // Bookkeeping must not join (and roll back with) a transaction the app holds open across an await.
+  async #outcome(row: OutboxRow, response: unknown, failure: Error | null): Promise<void> {
+    const { storage, now } = this.#o;
     if (!failure) {
-      storage.transaction(() => {
+      await this.#record(() => {
         storage.update('tskit_outbox', row.id, {
           status: 'done',
           attempts: row.attempts + 1,
@@ -111,7 +146,7 @@ export class Outbox {
       const e = failure;
       const attempts = row.attempts + 1;
       const park = !isRetryable(e) || attempts >= this.#o.maxAttempts;
-      storage.transaction(() => {
+      await this.#record(() => {
         storage.update('tskit_outbox', row.id, {
           status: park ? 'parked' : 'pending',
           attempts,

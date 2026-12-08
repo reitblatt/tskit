@@ -156,6 +156,18 @@ export async function whenIdle(storage: Storage, timeoutMs = 5_000): Promise<voi
   }
 }
 
+/**
+ * Runs the synchronous `fn` once no app transaction is open. `busy()` is re-checked in the same
+ * tick as `fn`, so app code that opens a transaction between `whenIdle` resolving and `fn`
+ * running can't have `fn` read its uncommitted rows or write into it.
+ */
+export async function whenIdleThen<R>(storage: Storage, fn: () => R, timeoutMs = 5_000): Promise<R> {
+  for (;;) {
+    await whenIdle(storage, timeoutMs);
+    if (!storage.busy?.()) return fn();
+  }
+}
+
 type ColumnType = 'text' | 'int' | 'json' | 'bool';
 
 export const SCHEMA: { [T in TableName]: { columns: Record<keyof Tables[T] & string, ColumnType>; indexes: string[][] } } = {

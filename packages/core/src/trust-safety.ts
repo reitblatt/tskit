@@ -25,7 +25,7 @@ import {
   type ReportRow,
   type Storage,
   type WebhookEventRow,
-  whenIdle,
+  whenIdleThen,
 } from './storage.js';
 import {
   bodyHash,
@@ -252,9 +252,8 @@ export class TrustSafety<M = undefined> {
   }
 
   /** A library write in its own transaction, never inside one the app holds open across an await. */
-  async #write<R>(fn: () => R): Promise<R> {
-    await whenIdle(this.storage);
-    return this.storage.transaction(fn);
+  #write<R>(fn: () => R): Promise<R> {
+    return whenIdleThen(this.storage, () => this.storage.transaction(fn));
   }
 
   // ---------------------------------------------------------------- refs and data
@@ -578,8 +577,7 @@ export class TrustSafety<M = undefined> {
     const handler = this.#o.effects?.[effect];
     if (!handler) return;
     // App code on the shared connection: don't let it run inside another request's open transaction.
-    await whenIdle(this.storage);
-    await handler({ ...ctx, effect, ts: this });
+    await whenIdleThen(this.storage, () => handler({ ...ctx, effect, ts: this }));
   }
 
   /**

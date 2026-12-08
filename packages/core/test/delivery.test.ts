@@ -2,7 +2,7 @@
 // library writes on a shared connection.
 import { describe, expect, it, vi } from 'vitest';
 
-import { ConfigError, type EffectHandler, memoryStorage, sqliteStorage, type Storage, StorageBusyError, TsError, whenIdle } from '@tskit/core';
+import { ConfigError, type EffectHandler, memoryStorage, sqliteStorage, type Storage, StorageBusyError, TsError, whenIdle, whenIdleThen } from '@tskit/core';
 
 import { actionBody, deliver, makeApp, signBody } from './harness.js';
 
@@ -333,6 +333,21 @@ describe('submit', () => {
   });
 });
 
+/** The storage, with `transaction()` throwing StorageBusyError once after `failNext` is set. */
+function busyOnce<S extends Storage>(storage: S): S & { failNext: boolean } {
+  const wrapped = storage as S & { failNext: boolean };
+  const transaction = storage.transaction.bind(storage);
+  wrapped.failNext = false;
+  wrapped.transaction = ((fn: () => unknown) => {
+    if (wrapped.failNext) {
+      wrapped.failNext = false;
+      throw new StorageBusyError('busy (test)');
+    }
+    return transaction(fn);
+  }) as S['transaction'];
+  return wrapped;
+}
+
 describe('library writes on a shared sqlite connection', () => {
   it('a webhook arriving while the app holds a transaction across an await is not rolled back with it', async () => {
     const storage = sqliteStorage(':memory:');
@@ -365,6 +380,29 @@ describe('library writes on a shared sqlite connection', () => {
     await drained;
     expect(storage.find('tskit_outbox', {})[0]).toMatchObject({ status: 'done' });
     app.ts.close();
+  });
+
+  it('a send that reached Coop is recorded once the connection frees up, not sent again', async () => {
+    const warnings: string[] = [];
+    const storage = busyOnce(sqliteStorage(':memory:'));
+    const app = makeApp({ storage, overrides: { log: { info() {}, warn: (m: string) => void warnings.push(m), error() {} } } });
+    app.ts.submit(postRef);
+    storage.failNext = true;
+    await app.ts.outbox.drain();
+    await app.ts.outbox.drain();
+    expect(app.coop.calls).toHaveLength(1);
+    expect(storage.find('tskit_outbox', {})[0]).toMatchObject({ status: 'done', attempts: 1 });
+    expect(warnings).toContainEqual(expect.stringContaining('still waiting to record a delivery'));
+    app.ts.close();
+  });
+
+  it('whenIdleThen re-checks the connection in the same tick it runs', async () => {
+    // Idle when whenIdle looks, then an app transaction opens before the callback would run.
+    const answers = [false, true, true, false];
+    const storage = { busy: () => answers.shift() ?? false } as unknown as Storage;
+    let ranWith: number | undefined;
+    await whenIdleThen(storage, () => (ranWith = answers.length));
+    expect(ranWith).toBe(0);
   });
 
   it('whenIdle gives up with a clear error when a transaction stays open', async () => {
