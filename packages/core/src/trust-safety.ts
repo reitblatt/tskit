@@ -10,7 +10,7 @@ import {
   validateConfig,
 } from './config.js';
 import { CoopClient } from './coop.js';
-import { type EntityData, type MediaUrlFn, refValueId, toCoopItem } from './items.js';
+import { type EntityData, type MediaUrlFn, refValueId, sameItemVersion, toCoopItem } from './items.js';
 import { DEFAULT_MESSAGES, listNames, render } from './messages.js';
 import { Outbox, type OutboxOptions } from './outbox.js';
 import { type EntityRef, formatRef, fromCoopId, parseRef, ref as makeRef, toCoopId } from './refs.js';
@@ -181,35 +181,6 @@ const nowIso = () => new Date().toISOString();
 /** Outcome prefix for a delivery that repeats one already applied (answered `duplicate: true`). */
 const DUPLICATE = 'duplicate';
 // Rows written before `seq` existed fall back to their timestamps (`nextSeq()` is ms × 1000).
-/**
- * Whether Coop's copy of an item's data (an Ignore body) is the version in an outbox payload.
- * Only fields we sent and Coop returned are compared. Coop returns media as `{ url, hashes, ... }`,
- * and media URLs may be re-signed per submission, so media compares by URL without its query.
- */
-function sameVersion(payload: unknown, coopData: unknown): boolean {
-  const sent = (payload as { items?: { data?: Record<string, unknown> }[] } | undefined)?.items?.[0]?.data;
-  if (!sent || !coopData || typeof coopData !== 'object') return true;
-  const got = coopData as Record<string, unknown>;
-  return Object.entries(sent).every(([k, v]) => !Object.hasOwn(got, k) || canonical(v) === canonical(got[k]));
-}
-
-function canonical(v: unknown): string {
-  const media = v && typeof v === 'object' && typeof (v as { url?: unknown }).url === 'string' ? (v as { url: string }).url : v;
-  if (typeof media === 'string' && /^https?:\/\//i.test(media)) {
-    try {
-      const u = new URL(media);
-      return JSON.stringify(u.origin + u.pathname);
-    } catch {
-      return JSON.stringify(media);
-    }
-  }
-  if (Array.isArray(media)) return `[${media.map(canonical).join(',')}]`;
-  if (media && typeof media === 'object') {
-    return `{${Object.keys(media).sort().map((k) => `${JSON.stringify(k)}:${canonical((media as Record<string, unknown>)[k])}`).join(',')}}`;
-  }
-  return JSON.stringify(media ?? null);
-}
-
 const seqOf = (e: EnforcementRow) => e.seq ?? Date.parse(e.createdAt) * 1000;
 const reversedSeqOf = (e: EnforcementRow) => (e.reversedAt ? (e.reversedSeq ?? Date.parse(e.reversedAt) * 1000) : Infinity);
 
@@ -655,6 +626,18 @@ export class TrustSafety<M = undefined> {
     return this.outbox.lastSent(`item:${formatRef(ref)}`);
   }
 
+  /**
+   * Whether `coopData` (item data from an Ignore body) is the version in outbox row `row`. Whether
+   * the owner deleted the item doesn't make a new version: the moderator judged the same content.
+   */
+  #isVersion(ref: EntityRef, row: OutboxRow, coopData: unknown): boolean {
+    const entity = this.config.entities[ref.entity]!;
+    const sent = (row.payload as { items?: { data?: EntityData }[] } | undefined)?.items?.[0]?.data;
+    if (!sent || !coopData || typeof coopData !== 'object') return true;
+    const deleted = entity.roles?.isDeleted;
+    return sameItemVersion(entity, sent, coopData as EntityData, new Set(deleted ? [deleted] : []));
+  }
+
   /** A signed body that is not acted on, so operators can see it (it is still answered 200). */
   #refuse(event: ModerationEvent, row: WebhookEventRow, reason: string): string {
     this.#emit('webhook.refused', { event, reason, eventId: row.eventId, deliveryId: row.deliveryId ?? null });
@@ -795,7 +778,7 @@ export class TrustSafety<M = undefined> {
     // moderator ignored an older version (or the body is replayed): leave what is about the newer
     // version (holds and reports after it was submitted, rules on it) alone.
     const latest = this.#lastSubmitted(event.ref);
-    const newer = latest && !sameVersion(latest.payload, (event.raw as CoopIgnorePayload | undefined)?.data) ? latest.seq : null;
+    const newer = latest && !this.#isVersion(event.ref, latest, (event.raw as CoopIgnorePayload | undefined)?.data) ? latest.seq : null;
     if (newer !== null) this.#refuse(event, row, 'Ignore is for an older version of the item; only what came before the current version is dismissed');
     // A dismiss lifts review holds (photos: "Ignore" on a held photo publishes it). A gate block
     // is a known-bad match, not a hold: dismissing a job about the item doesn't publish it.

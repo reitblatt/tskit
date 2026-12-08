@@ -14,7 +14,14 @@ const user = (id: string) => ({ entity: 'user', id });
 const postRef = { entity: 'post', id: 'p_1' };
 const post = { id: 'p_1', typeId: 'T_post' };
 const photo = { id: 'ph_1', typeId: 'T_photo' };
-const ignoreBody = (item: { id: string; typeId: string }) => JSON.stringify({ ...item, data: { title: 'Cheap watches' } });
+// Coop's Ignore body carries the item data it stored for the job: here, the harness item as first submitted.
+const author = { id: 'u_author', typeId: 'T_user' };
+const coopData: Record<string, Record<string, unknown>> = {
+  T_post: { title: 'Cheap watches', body: 'buy now', author },
+  T_photo: { caption: 'sunset', owner: author, image: { url: 'http://app.test/media/ph_1.png', hashes: {}, matchedBanks: [] } },
+  T_user: { username: 'author' },
+};
+const ignoreBody = (item: { id: string; typeId: string }, data = coopData[item.typeId]) => JSON.stringify({ ...item, data });
 const appealBody = (appealId: string, item: { id: string; typeId: string }, decision = 'ACCEPT') =>
   JSON.stringify({ appealId, appealDecision: decision, item, appealedBy: { id: 'u_author', typeId: 'T_user' } });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -115,6 +122,44 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
         ...photo,
         data: { caption, owner: { id: 'u_author', typeId: 'T_user' }, image: { url: `http://app.test/media/ph_1.png?sig=${sig}`, hashes: { pdq: 'f0' }, matchedBanks: [] } },
       });
+
+    it.each(['2026-12-01T10:00:00Z', '2026-12-01T12:00:00+02:00', '2026-12-01 10:00:00', new Date(Date.UTC(2026, 11, 1, 10))])(
+      'a genuine Ignore on a post with a datetime given as %s is a full dismiss',
+      async (createdAt) => {
+        const app = setup();
+        const refused: string[] = [];
+        app.ts.on('webhook.refused', (e) => void refused.push(e.reason));
+        Object.assign(app.db.posts.get('p_1')!, { createdAt });
+        await submitted(app, postRef);
+        await app.ts.report({ reporter: user('u_rep'), target: postRef, policy: 'spam' });
+        await app.ts.outbox.drain();
+        // Coop stores the datetime as toISOString() and sends that back.
+        const ignore = ignoreBody(post, { ...coopData.T_post, createdAt: '2026-12-01T10:00:00.000Z' });
+        expect((await deliver(app.ts, ignore)).body.outcome).toBe('dismissed; resolved 1 report(s)');
+        expect(refused).toEqual([]);
+        expect((await deliver(app.ts, actionBody({ effect: 'remove', item: post, rule: 'Scam phrase' }))).body.outcome).toBe(
+          'ignored: moderator decision stands',
+        );
+      },
+    );
+
+    it("an Ignore about the version before the owner deleted the item is still the item's current version", async () => {
+      const app = setup();
+      await submitted(app, postRef);
+      app.db.posts.get('p_1')!.deleted = true;
+      await submitted(app, postRef);
+      expect((await deliver(app.ts, ignoreBody(post))).body.outcome).toBe('dismissed; resolved 0 report(s)');
+    });
+
+    it('an edit that only clears a field is a newer version', async () => {
+      const app = setup();
+      await submitted(app, photoRef);
+      Object.assign(app.db.photos.get('ph_1')!, { caption: null });
+      await submitted(app, photoRef);
+      await deliver(app.ts, actionBody({ effect: 'hold', item: photo, rule: 'Caption terms' }));
+      expect((await deliver(app.ts, coopIgnore('sunset', 'a'))).body.outcome).toBe('dismissed an older version; resolved 0 report(s)');
+      expect(app.ts.status(photoRef).state).toBe('held');
+    });
 
     it("an Ignore whose data is the item's current version is a full dismiss", async () => {
       const app = setup();
