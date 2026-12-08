@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createPublicKey, type KeyObject } from 'node:crypto';
 
 import {
@@ -202,6 +203,8 @@ export class TrustSafety<M = undefined> {
   readonly #effectByActionId: Map<string, string>;
   readonly #listeners = new Map<string, Set<(payload: never) => unknown>>();
   readonly #inFlight = new Map<string, { deliveryId: string | null; run: Promise<WebhookResult> }>();
+  /** Set while an effect handler runs: item versions it submits are the library's, not the app's. */
+  readonly #inEffect = new AsyncLocalStorage<true>();
   readonly #log: Pick<Console, 'info' | 'warn' | 'error'>;
   #pruneTimer: NodeJS.Timeout | undefined;
 
@@ -325,7 +328,7 @@ export class TrustSafety<M = undefined> {
     }
     if (!d) throw new TsError('not_found', `${formatRef(ref)} did not load: nothing to submit`);
     const item = toCoopItem(this.config, this.state, ref, d, this.#o.mediaUrl);
-    this.outbox.enqueue('item', `item:${formatRef(ref)}`, { items: [item] }, formatRef(ref));
+    this.outbox.enqueue('item', `item:${formatRef(ref)}`, { items: [item] }, formatRef(ref), { byEffect: this.#inEffect.getStore() === true });
     this.outbox.kick();
   }
 
@@ -588,7 +591,7 @@ export class TrustSafety<M = undefined> {
     const handler = this.#o.effects?.[effect];
     if (!handler) return;
     // App code on the shared connection: don't let it run inside another request's open transaction.
-    await whenIdleThen(this.storage, () => handler({ ...ctx, effect, ts: this }));
+    await whenIdleThen(this.storage, () => this.#inEffect.run(true, () => handler({ ...ctx, effect, ts: this })));
   }
 
   /**
@@ -632,7 +635,8 @@ export class TrustSafety<M = undefined> {
    * the next one (`next`). Null when it is about the latest version, or no version is known.
    */
   #olderVersion(event: ModerationEvent, refKey: string): { version: number; next: number } | null {
-    const versions = this.outbox.sentRows(`item:${refKey}`);
+    // Versions submitted by effects (a suspension setting `suspended`) aren't news to a moderator.
+    const versions = this.outbox.sentRows(`item:${refKey}`).filter((v) => !v.byEffect);
     const coopData = (event.raw as CoopIgnorePayload | undefined)?.data;
     const about = versions.findIndex((v) => this.#isVersion(event.ref, v, coopData));
     if (!versions.length || about === 0) return null;

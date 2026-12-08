@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { ConfigError, type EffectHandler, memoryStorage, sqliteStorage, type Storage, StorageBusyError, TsError, whenIdle, whenIdleThen } from '@tskit/core';
 
-import { actionBody, coopError, deliver, makeApp, signBody } from './harness.js';
+import { actionBody, config as harnessConfig, coopError, deliver, makeApp, signBody } from './harness.js';
 
 const storages: [string, () => Storage][] = [
   ['memory', () => memoryStorage()],
@@ -205,6 +205,30 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       await submitted(app, photoRef);
       expect((await deliver(app.ts, coopIgnore('sunset', 'a'))).body.outcome).toBe('dismissed an older version; resolved 0 report(s)');
       expect(app.ts.status(photoRef).state).toBe('held');
+    });
+
+    it("a version an effect submitted (a suspension) doesn't make a moderator's Ignore look stale", async () => {
+      const userRef = user('u_author');
+      const withSuspended = { ...harnessConfig, entities: { ...harnessConfig.entities, user: { kind: 'user' as const, fields: { username: 'string!', suspended: 'boolean' } } } };
+      const app: ReturnType<typeof setup> = setup({
+        config: withSuspended,
+        effects: effects([], {
+          // Like the forum: the effect records the suspension and re-submits the user.
+          suspend: (c) => {
+            app.db.users.get(c.ref.id)!.suspended = true;
+            c.ts.submit(c.ref);
+          },
+        }),
+      });
+      const refused: string[] = [];
+      app.ts.on('webhook.refused', (e) => void refused.push(e.reason));
+      await submitted(app, userRef);
+      await deliver(app.ts, actionBody({ effect: 'suspend', item: { id: 'u_author', typeId: 'T_user' }, moderator: true }));
+      await app.ts.outbox.drain();
+      expect(app.ts.storage.find('tskit_outbox', { key: 'item:user:u_author' }).map((r) => Boolean(r.byEffect))).toEqual([false, true]);
+      // A job on the user opened before the suspension, ignored after it.
+      expect((await deliver(app.ts, ignoreBody({ id: 'u_author', typeId: 'T_user' }))).body.outcome).toBe('dismissed; resolved 0 report(s)');
+      expect(refused).toEqual([]);
     });
 
     it("an Ignore whose data is the item's current version is a full dismiss", async () => {

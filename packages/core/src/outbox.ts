@@ -41,7 +41,7 @@ export class Outbox {
     this.#o = { backoffMs: DEFAULT_BACKOFF_MS, maxAttempts: 20, now: Date.now, log: console, ...given };
   }
 
-  enqueue(kind: OutboxRow['kind'], key: string, payload: unknown, refId: string | null = null): OutboxRow {
+  enqueue(kind: OutboxRow['kind'], key: string, payload: unknown, refId: string | null = null, opts: { byEffect?: boolean } = {}): OutboxRow {
     const now = this.#o.now();
     const row: OutboxRow = {
       id: newId('ob'),
@@ -56,6 +56,7 @@ export class Outbox {
       lastError: null,
       createdAt: new Date(now).toISOString(),
       deliveredAt: null,
+      byEffect: opts.byEffect ?? false,
     };
     this.#o.storage.insert('tskit_outbox', row);
     return row;

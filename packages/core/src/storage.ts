@@ -14,6 +14,8 @@ export interface OutboxRow {
   lastError: string | null;
   createdAt: string;
   deliveredAt: string | null;
+  /** An item version submitted by a library effect (e.g. `suspended` set), not by the app. */
+  byEffect?: boolean | null;
 }
 
 export interface WebhookEventRow {
@@ -174,7 +176,7 @@ export const SCHEMA: { [T in TableName]: { columns: Record<keyof Tables[T] & str
   tskit_outbox: {
     columns: {
       id: 'text', seq: 'int', kind: 'text', key: 'text', refId: 'text', payload: 'json', status: 'text', attempts: 'int',
-      nextAttemptAt: 'int', lastError: 'text', createdAt: 'text', deliveredAt: 'text',
+      nextAttemptAt: 'int', lastError: 'text', createdAt: 'text', deliveredAt: 'text', byEffect: 'bool',
     },
     indexes: [['status', 'seq'], ['key', 'seq']],
   },
