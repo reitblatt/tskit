@@ -1,6 +1,6 @@
 # tskit: a drop-in trust & safety SDK on ROOST tools
 
-Status: proposal (Phase 2). Working name `tskit`, packages `@tskit/*` (placeholder; see open questions).
+Status: accepted for Phase 3 (decisions in section 8). Working name `tskit`, packages `@tskit/*` (placeholder).
 
 Inputs: two apps built independently and directly against Coop and HMA, with no shared code:
 
@@ -330,13 +330,13 @@ Expected: roughly 1,100 → under 250 lines.
 | Library-owned storage via adapters (sqlite + memory now) | ledger is required for appeals and ordering; both apps built the same tables |
 | Web Components + SSR helpers for UI | both apps are server-rendered; works inside React too |
 | Config as code with `sync` diff/apply and a per-environment state file | both apps converged on it; ids differ per environment |
-| Coop stays unmodified; gaps become documented workarounds + upstream proposals | task constraint; pending mark's answer |
+| Coop stays unmodified except one local durable-delivery prototype; gaps become documented workarounds + upstream proposals | task constraint; mark's decision (section 8) |
 | Osprey out of v1, optional event sink later | per-item needs; heavy runtime; no Coop hand-off |
 | No classifier faked; classification = Coop signals available to the org | per task; R4 |
 | Test kit decides through GraphQL by default, console driving optional | fast and deterministic; console driving is kept in the example suites to prove the real path |
 
-## 8. Open questions for mark
+## 8. Decisions from mark (2026-12-08)
 
-1. **Coop changes in Phase 3.** Should Phase 3 stay library-only, with workarounds plus drafted upstream issues for R1–R3? Or may I prototype Coop patches on a local branch, not pushed, so the library can show durable delivery, a single signed event envelope and API-key config? Recommendation: library-only, with drafted issues, plus optionally one local Coop branch for R1, the gap no library can work around.
-2. **UI technology.** Web Components plus SSR helpers (my default), or React-first components the way Clerk does it? Recommendation: Web Components now, React wrappers later.
-3. **Name and positioning.** Should this be ROOST-branded (e.g. `@roostorg/trust-safety`) or a neutral community project? This only matters when publishing, so `@tskit/*` stays a placeholder until then.
+1. **Coop changes:** Phase 3 is library-only, with workarounds for every gap and drafted upstream issues for mark to file. In addition there is one prototype Coop patch for durable webhook delivery (R1), on a local unpushed Coop branch. The library and its tests must pass with or without that patch.
+2. **UI technology:** Web Components plus SSR helpers first; React wrappers later.
+3. **Name:** keep `@tskit/*` as a placeholder; decide the name before anything is published.
