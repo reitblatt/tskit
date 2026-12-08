@@ -190,7 +190,8 @@ if (process.env.ENABLE_DEBUG_ROUTES === '1') {
       ledger: ts.status(photoRef(p.id)),
       // HMA content `bank:` actions added for this photo, also after an appeal reversed them.
       banked: ts.storage.find('tskit_enforcements', { ref: `photo:${p.id}` }).flatMap((e) => (e.banked ? [{ ...e.banked, reversed: Boolean(e.reversedAt) }] : [])),
-      webhooks: webhooks.map(({ kind, outcome, error }) => ({ kind, outcome, error })),
+      // `rules`: the Coop rules that triggered an action, by name.
+      webhooks: webhooks.map(({ kind, outcome, error, body }) => ({ kind, outcome, error, rules: (JSON.parse(body).rules ?? []).map((r) => r.name) })),
     });
   });
 }

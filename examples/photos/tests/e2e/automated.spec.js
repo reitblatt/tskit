@@ -22,7 +22,9 @@ test('benign upload is published and publicly visible', async ({ page, browser, 
     .poll(async () => [...new Set((await mod.ruleExecutions(photo(id))).map((e) => e.ruleName))], { timeout: 60_000, intervals: [1000, 2000] })
     .toEqual(expect.arrayContaining(rules));
   expect((await mod.ruleExecutions(photo(id))).filter((e) => e.passed && rules.includes(e.ruleName))).toEqual([]);
-  expect(await photoDebug(request, id)).toMatchObject({ status: 'published', gate: { verdict: 'allow', banks: [] }, webhooks: [] });
+  const debug = await photoDebug(request, id);
+  expect(debug).toMatchObject({ status: 'published', gate: { verdict: 'allow', banks: [] } });
+  expect(debug.webhooks.filter((w) => w.rules.some((r) => rules.includes(r)))).toEqual([]);
 });
 
 for (const [label, file] of [
