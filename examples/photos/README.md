@@ -10,7 +10,8 @@ reports and appeals. See `INTEGRATION_LOG.md` (what it took, with evidence).
 
 ## One-time setup
 ```bash
-pnpm install --ignore-workspace
+pnpm install           # from the repo root (photos is a workspace member); or, standalone from here:
+                       # pnpm install --ignore-workspace
 # Create an org in Coop (prints an API key)
 (cd ~/coop/server && node --env-file-if-exists=.env ./build/bin/create-org-and-user.js \
   --name "Photos Example" --email photos-admin@example.com --website http://localhost:4200 \
