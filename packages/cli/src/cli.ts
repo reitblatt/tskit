@@ -14,6 +14,7 @@ import {
   type TrustSafetyConfig,
   type TrustSafetyState,
   validateConfig,
+  type WebhookEventRow,
 } from '@tskit/core';
 import { HmaClient } from '@tskit/media';
 
@@ -198,12 +199,12 @@ async function doctor(ctx: Context, opts: { db?: string; mediaUrl?: string }): P
   const storage = db ? sqliteStorage(db) : null;
   try {
     if (storage) {
-      // Every stored delivery passed signature verification (unsigned and forged ones are rejected
-      // before storage). A replay re-sends a stored body, so only a body's first arrival is Coop's.
       const recent = storage.find('tskit_webhook_events', {}, { orderBy: 'receivedAt', desc: true, limit: 50 });
-      const last = recent.find((e) => storage.find('tskit_webhook_events', { hash: e.hash }).every((o) => o.receivedAt >= e.receivedAt));
-      if (last) ok(`Coop reaches the webhook URL: newest delivery Coop signed arrived ${ago(last.receivedAt)} (${last.kind}${last.error ? ', failed in the app' : ''})`);
-      else warn(`no delivery from Coop recorded yet: make a decision in Coop to confirm Coop can reach ${config.webhookUrl}`);
+      const last = lastFromCoop(recent, (hash) => storage.find('tskit_webhook_events', { hash }));
+      if (last) {
+        const how = last.deliveryId ? `Coop-Delivery-Id ${last.deliveryId}` : 'first arrival of its body; a replay of a pruned delivery would look the same';
+        ok(`Coop reaches the webhook URL: newest delivery from Coop arrived ${ago(last.receivedAt)} (${last.kind}${last.error ? ', failed in the app' : ''}; ${how})`);
+      } else warn(`no delivery from Coop recorded yet: make a decision in Coop to confirm Coop can reach ${config.webhookUrl}`);
     } else {
       warn('not checked whether Coop reaches the webhook URL: pass --db <app sqlite> (or TSKIT_DB) to look for deliveries Coop signed');
     }
@@ -300,14 +301,25 @@ async function webhooks(ctx: Context, sub: string | undefined, id: string | unde
     const event = id === 'latest' ? events.find((e) => e.signature) : storage.find('tskit_webhook_events', { eventId: id })[0] ?? storage.get('tskit_webhook_events', id);
     if (!event?.signature) throw new Error(`no stored signed delivery ${id}`);
     const url = opts.url ?? ctx.config.webhookUrl;
-    // Coop's signature has no timestamp, so a stored delivery still verifies (R3). The app's
-    // ledger still refuses to re-apply a decision that has been reversed since.
+    // Coop's signature has no timestamp, so a stored delivery still verifies (R3). Sent without a
+    // Coop-Delivery-Id. The app's ledger refuses to re-apply a rule's decision reversed since, but
+    // applies a moderator's decision again (design §3.4).
     const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'coop-signature': event.signature }, body: event.body });
     console.log(`${event.eventId} (${event.kind} ${event.ref ?? ''}) → ${url}: ${res.status} ${await res.text()}`);
     return res.ok ? 0 : 1;
   } finally {
     storage.db.close();
   }
+}
+
+/**
+ * The newest stored delivery that Coop itself sent. Every stored delivery passed signature
+ * verification, but `tskit webhooks replay` re-sends stored bodies. Replays carry no
+ * Coop-Delivery-Id, so a row with one is Coop's; without ids, only a body's first arrival can be,
+ * which misreports a replay once pruning removed the original.
+ */
+export function lastFromCoop(recent: WebhookEventRow[], sameBody: (hash: string) => WebhookEventRow[]): WebhookEventRow | undefined {
+  return recent.find((e) => e.deliveryId) ?? recent.find((e) => sameBody(e.hash).every((o) => o.receivedAt >= e.receivedAt));
 }
 
 export async function main(argv = process.argv.slice(2)): Promise<number> {
