@@ -165,7 +165,9 @@ await ts.submit(ts.ref('post', id))                 // create/edit/delete → ou
 await ts.report({ reporter: ts.ref('user', uid), target: ts.ref('comment', cid), policy: 'spam', details,
                   context: 'auto' })                // thread/parent/author history from entity roles
 await ts.appeal({ user: ts.ref('user', uid), enforcementId, reason })   // ids/policies come from the ledger
-await ts.media.check({ bytes, ref? })               // → { verdict: 'allow'|'hold'|'block', banks: [...] }
+await ts.media.check({ bytes, ref? })               // → { verdict: 'allow'|'hold'|'block', banks: [...] }; with a ref, a hold/block is
+                                                    //   recorded against the item's owner and they are notified
+await ts.recordEnforcement({ ref, effect, state, by, notice })   // a decision made outside Coop (what the gate uses)
 ts.status(ref)                                      // { ref, state, enforcements }
 ts.me(userRef)                                      // { active, suspension, unread } for the UI
 ts.isActive(userRef)                                // false while suspended
@@ -178,7 +180,8 @@ Defaults the two apps had to hand-roll:
 - **Ids.** `ts.ref` namespaces Coop item ids with an optional `idPrefix` (e.g. `dev-<random>`), so resetting a dev DB never inherits old Coop history.
 - **Outbox.** Delivery is transactional when the storage adapter shares the app's DB. Backoff runs 1s, 5s, 30s, 2m and 10m. Retryable errors are 429, 5xx and network failures; other 4xx responses are parked with the error visible to `tskit doctor`.
 - **Report context.** It comes from roles: `threadId` gives the thread, `parentId` gives the parent, and `creatorId` gives the author's recent items, only for CONTENT kinds because Coop drops others.
-- **Strike-triggered actions.** These name the content item, not the user, so the effect's `ref` is resolved from `creator` when the action is configured `on: ['user']`.
+- **Strike-triggered actions.** These name the content item, not the user, so the effect's `ref` is resolved from `creator` when the action is configured `on: ['user']`. An action with `target: 'creator'` (e.g. "Suspend uploader" offered on photo jobs) always acts on the content's creator.
+- **Deleted items.** A decision on an item whose `isDeleted` role is set is applied and recorded like any other (it can still count against the author), unless the entity says `whenDeleted: 'ignore'`.
 
 ### 3.4 Webhooks: one endpoint, one event shape
 
@@ -197,10 +200,11 @@ Defaults the two apps had to hand-roll:
 4. **Dedupe** within a window. Effects must be idempotent anyway.
 5. **Ordering guard.** An event with `by: 'rule'` never overrides a moderator decision recorded later in the ledger for the same item. Ledger state machine: `published | held | removed | blocked | deleted`.
 6. **Dispatch.**
-   - Call `effects[effect]`. A `then` chain runs `ban → bank image in HMA → remove`.
+   - Call `effects[effect]`. A `then` chain runs `ban → bank image in HMA → remove`; the ledger keeps the HMA content id.
    - Write the ledger.
-   - On appeal accept, call the configured `undo` effect for each enforcement under appeal.
-   - On dismiss, resolve open reports for the item.
+   - On appeal accept, call the configured `undo` effect for each enforcement under appeal, take banked media out of the bank again, and lift gate decisions on the item.
+   - On dismiss, resolve open reports for the item, lift holds (running their `undo` or `media.gate.release`) and tell the owner (`messages.released`).
+   - An automated decision on an item the gate already held or blocked is recorded, but doesn't notify the owner a second time.
    - Emit events, write inbox notifications to the reporters and the author, using the policy's `userText`.
 7. **Respond.** 200 on applied, no-op or unknown item (Coop never retries 4xx, and a deleted item is final). 500 on handler error, so Coop's short retry gets a chance.
 
@@ -321,6 +325,8 @@ Kept:
 
 Expected: roughly 1,100 → under 250 lines.
 
+Result: done. T&S code went from ~1,090 lines (`setup-coop.js` + `coopGraphql.js` 364, `coopClient.js` + `outbox.js` + `hma.js` + `webhookVerify.js` + `moderation.js` 481, `media.js` + `config.js` 95, ~75 in `server.js`, ~22 in `views.js`, ~49 of T&S tables and columns in `db.js`) to ~224 (`tskit.config.js` 116, `src/trust-safety.js` 53, ~38 lines of `server.js`, ~16 of `views.js`, one `gate` column). Test plumbing went from ~132 to ~39 lines. `tskit sync` adopted the existing org with the same ids and adopted the existing bank seeds instead of re-adding them. All 11 E2E scenarios pass through the library, twice in a row, with moderator decisions still made in Coop's review console. Details and what is still app-side: `examples/photos/FINDINGS.md` §8.
+
 **Done means:**
 
 - both suites pass unchanged in intent, with the library doing the T&S work;
@@ -354,6 +360,15 @@ Expected: roughly 1,100 → under 250 lines.
 | `sync` adopts existing Coop objects by name and applies changes in three dependency stages (types/policies/banks → actions → rules/queues/callbacks/strikes) | the forum org already existed; ids for new objects are only known after the previous stage |
 | Test image fixtures are PNG only (built-in zlib encoder, no image library) | no new dependency; photos keeps its own JPEG fixtures |
 | Report button markup is phrasing content (`<span role=status>`) | a `<p>` inside the element broke out of a surrounding paragraph when parsed |
+| The gate records holds/blocks against the item's owner and notifies them (`messages.gateHold`, `gateBlock`); the item must load when `check` runs, so apps insert it unpublished first | photos told uploaders at upload time; the library needs the owner to address the notice |
+| An automated decision on an item the gate already acted on is recorded (Coop action id, policies: needed for appeals) but sends no second notice | the gate and Coop's rule match the same bank; photos' uploaders got two notices for one upload |
+| `messages.released` goes to the owner when a dismiss lifts a hold | photos told uploaders their held photo was published |
+| Accepted appeals remove media a `bank:` action added (HMA `DELETE /c/bank/{name}/content/{id}`, id kept in the ledger's `banked` column) and lift gate decisions | otherwise a reversed ban keeps blocking re-uploads, and the ledger kept the photo `blocked` |
+| `target: 'creator'` action key | photos offers "Suspend uploader" on photo jobs; the console sends it with the photo as the item |
+| `whenDeleted: 'record' \| 'ignore'` per entity, default `record` | forum records decisions on deleted posts (the author still gets the notice); photos treats them as no-ops |
+| `sqliteStorage` adds columns missing from existing `tskit_*` tables | the ledger gained a column; existing app databases must keep working |
+| `tskit sync` adopts a seed HMA already matches in its bank instead of adding it again | the photos org was seeded by the old script, whose record of that lived in a file the library doesn't read |
+| `Moderator.submitInConsole({ decision: [...] })` | photos' moderator picks "Remove photo" and "Suspend uploader" in one decision |
 
 ### Dependencies
 
