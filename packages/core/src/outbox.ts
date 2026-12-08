@@ -130,9 +130,12 @@ export class Outbox {
     return this.#running;
   }
 
-  /** Fire-and-forget drain. */
+  /**
+   * Fire-and-forget drain, deferred to a microtask so rows enqueued inside a synchronous app
+   * transaction are only read (and sent) after it commits.
+   */
   kick(): void {
-    this.drain().catch((e) => this.#o.log.error('[tskit outbox] drain failed', e));
+    queueMicrotask(() => this.drain().catch((e) => this.#o.log.error('[tskit outbox] drain failed', e)));
   }
 
   start(intervalMs = 1000): void {

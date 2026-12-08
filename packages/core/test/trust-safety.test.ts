@@ -338,6 +338,33 @@ describe('sqlite storage', () => {
     expect(storage.get('tskit_reports', 'r1')).toBeUndefined();
   });
 
+  it('submit() inside an app transaction commits or rolls back with it, and sends only after commit', async () => {
+    const storage = sqliteStorage(':memory:');
+    const app = makeApp({ storage });
+    const tx = (fn: () => void) => {
+      storage.db.exec('BEGIN IMMEDIATE');
+      try {
+        fn();
+        storage.db.exec('COMMIT');
+      } catch (e) {
+        storage.db.exec('ROLLBACK');
+        throw e;
+      }
+    };
+    expect(() =>
+      tx(() => {
+        void app.ts.submit({ entity: 'post', id: 'p_1' });
+        throw new Error('app write failed');
+      }),
+    ).toThrow('app write failed');
+    tx(() => {
+      void app.ts.submit({ entity: 'comment', id: 'c_1' });
+      expect(app.coop.calls).toHaveLength(0);
+    });
+    await app.ts.outbox.drain();
+    expect(app.coop.calls.map((c) => (c.payload as { items: { id: string }[] }).items[0]!.id)).toEqual(['c_1']);
+  });
+
   it('joins a transaction the app already opened on the same connection', () => {
     const storage = sqliteStorage(':memory:');
     storage.db.exec('BEGIN');
