@@ -338,5 +338,4 @@ of scope (can't restart shared services). PDQ handled the "slightly altered copy
 - Total effort: roughly 9-10 h equivalent; biggest sinks were Coop configuration discovery (1.1,
   2.1), the silent HMA media-fetch failure (2.8), the rootless browser setup (4.1) and the review
   console's job selection behaviour in tests (4.3).
-- `FINDINGS.md` was not written: the agent tool refused to create a report file from a subagent,
-  so the structured findings were delivered in the hand-off report instead.
+- `FINDINGS.md` was written by the orchestrating session from the subagent's hand-off report (the subagent tool refused report files).
