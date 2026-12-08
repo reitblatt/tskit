@@ -15,7 +15,14 @@ const ROOT = path.resolve(import.meta.dirname, '..');
 const PORT = Number(process.env.PORT ?? 4200);
 const APP_URL = (process.env.APP_URL ?? `http://localhost:${PORT}`).replace(/\/$/, '');
 const DATA_DIR = path.resolve(ROOT, process.env.DATA_DIR ?? '.data');
-const SESSION_SECRET = process.env.SESSION_SECRET ?? 'dev-only-session-secret';
+// No defaults: with a known secret anyone could forge a session cookie or a media URL.
+for (const name of ['SESSION_SECRET', 'MEDIA_URL_SECRET']) {
+  if ((process.env[name] ?? '').length < 32) {
+    console.error(`${name} must be set to at least 32 random characters (openssl rand -hex 32); see .env.example.`);
+    process.exit(1);
+  }
+}
+const SESSION_SECRET = process.env.SESSION_SECRET;
 
 const db = openDb(DATA_DIR);
 const mediaDir = path.join(DATA_DIR, 'media');
@@ -27,7 +34,7 @@ const media = {
 };
 // HMA runs in Docker and fetches these too, so the base URL must be reachable from its
 // container (and from moderators' browsers), not `localhost`.
-const signer = createMediaSigner({ secret: process.env.MEDIA_URL_SECRET ?? 'dev-only-media-secret', baseUrl: process.env.MEDIA_BASE_URL ?? APP_URL });
+const signer = createMediaSigner({ secret: process.env.MEDIA_URL_SECRET, baseUrl: process.env.MEDIA_BASE_URL ?? APP_URL });
 let ts;
 try {
   ts = makeTrustSafety({ db, media, signer });
@@ -43,12 +50,17 @@ app.disable('x-powered-by');
 
 // ------------------------------------------------------------------ sessions (signed cookie)
 const sign = (v) => `${v}.${crypto.createHmac('sha256', SESSION_SECRET).update(v).digest('base64url')}`;
+const safeEqual = (a, b) => {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+};
 function currentUser(req) {
   const raw = (req.headers.cookie ?? '').split(/;\s*/).find((c) => c.startsWith('sid='))?.slice(4);
   if (!raw) return null;
   const v = decodeURIComponent(raw);
   const id = v.slice(0, v.lastIndexOf('.'));
-  if (sign(id) !== v) return null;
+  if (!safeEqual(sign(id), v)) return null;
   return db.prepare('SELECT * FROM users WHERE id = ?').get(id) ?? null;
 }
 
@@ -74,7 +86,7 @@ app.use((req, res, next) => {
 const needUser = (req, res, next) => (req.user ? next() : res.redirect('/login'));
 const active = requireActive(ts, { getUser: (req) => req.user, onBlocked: (req, res) => res.page('Upload', V.uploadSuspended()) });
 const hashPw = (pw, salt = crypto.randomBytes(16).toString('hex')) => `${salt}:${crypto.scryptSync(pw, salt, 32).toString('hex')}`;
-const checkPw = (pw, stored) => hashPw(pw, stored.split(':')[0]) === stored;
+const checkPw = (pw, stored) => safeEqual(hashPw(pw, stored.split(':')[0]), stored);
 const login = (res, user) => res.set('set-cookie', `sid=${encodeURIComponent(sign(user.id))}; Path=/; HttpOnly; SameSite=Lax`);
 
 app.get('/signup', (req, res) => res.page('Sign up', V.authForm('signup')));
@@ -176,6 +188,8 @@ if (process.env.ENABLE_DEBUG_ROUTES === '1') {
       status: p.status,
       gate: JSON.parse(p.gate ?? 'null'),
       ledger: ts.status(photoRef(p.id)),
+      // HMA content `bank:` actions added for this photo, also after an appeal reversed them.
+      banked: ts.storage.find('tskit_enforcements', { ref: `photo:${p.id}` }).flatMap((e) => (e.banked ? [{ ...e.banked, reversed: Boolean(e.reversedAt) }] : [])),
       webhooks: webhooks.map(({ kind, outcome, error }) => ({ kind, outcome, error })),
     });
   });

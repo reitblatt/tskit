@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -28,7 +29,14 @@ export default defineConfig({
     command: 'rm -rf .data/e2e && node --env-file-if-exists=.env src/server.js',
     url: 'http://localhost:4200/healthz',
     reuseExistingServer: false,
-    env: { PORT: '4200', DATA_DIR: '.data/e2e', ENABLE_DEBUG_ROUTES: '1' },
+    // Fresh secrets per run unless .env sets them: the app refuses to start without them.
+    env: {
+      PORT: '4200',
+      DATA_DIR: '.data/e2e',
+      ENABLE_DEBUG_ROUTES: '1',
+      SESSION_SECRET: process.env.SESSION_SECRET || randomBytes(32).toString('hex'),
+      MEDIA_URL_SECRET: process.env.MEDIA_URL_SECRET || randomBytes(32).toString('hex'),
+    },
     stdout: 'pipe',
     timeout: 20_000,
   },
