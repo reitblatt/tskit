@@ -231,6 +231,31 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       expect(refused).toEqual([]);
     });
 
+    it('an Ignore about a version an effect submitted (a report on a suspended user) is a full dismiss', async () => {
+      const userRef = user('u_author');
+      const withSuspended = { ...harnessConfig, entities: { ...harnessConfig.entities, user: { kind: 'user' as const, fields: { username: 'string!', suspended: 'boolean' } } } };
+      const app: ReturnType<typeof setup> = setup({
+        config: withSuspended,
+        effects: effects([], {
+          suspend: (c) => {
+            app.db.users.get(c.ref.id)!.suspended = true;
+            c.ts.submit(c.ref);
+          },
+        }),
+      });
+      const refused: string[] = [];
+      app.ts.on('webhook.refused', (e) => void refused.push(e.reason));
+      await submitted(app, userRef);
+      await deliver(app.ts, actionBody({ effect: 'suspend', item: { id: 'u_author', typeId: 'T_user' }, moderator: true }));
+      await app.ts.outbox.drain();
+      await app.ts.report({ reporter: user('u_rep'), target: userRef, policy: 'spam' });
+      await app.ts.outbox.drain();
+      // Coop's job is about the suspended user, as the effect submitted it.
+      const ignore = ignoreBody({ id: 'u_author', typeId: 'T_user' }, { username: 'author', suspended: true });
+      expect((await deliver(app.ts, ignore)).body.outcome).toBe('dismissed; resolved 1 report(s)');
+      expect(refused).toEqual([]);
+    });
+
     it('an older-version Ignore that fails and is retried is reported as refused once', async () => {
       let fail = true;
       const app = setup({

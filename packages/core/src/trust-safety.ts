@@ -644,13 +644,16 @@ export class TrustSafety<M = undefined> {
    * the next one (`next`). Null when it is about the latest version, or no version is known.
    */
   #olderVersion(event: ModerationEvent, refKey: string): { version: number; next: number } | null {
-    // Versions submitted by effects (a suspension setting `suspended`) aren't news to a moderator.
-    const versions = this.outbox.sentRows(`item:${refKey}`).filter((v) => !v.byEffect);
+    // The Ignore can be about any version Coop has, one an effect submitted included (a report on a
+    // suspended user). Only versions the app submitted after it are newer: versions submitted by
+    // effects (a suspension setting `suspended`) aren't news to a moderator.
+    const versions = this.outbox.sentRows(`item:${refKey}`);
     const coopData = (event.raw as CoopIgnorePayload | undefined)?.data;
     const about = versions.findIndex((v) => this.#isVersion(event.ref, v, coopData));
-    if (!versions.length || about === 0) return null;
-    // Newest first: the version after the Ignore's is the one before it in the list.
-    return about > 0 ? { version: versions[about]!.seq, next: versions[about - 1]!.seq } : { version: -Infinity, next: versions[0]!.seq };
+    // Newest first: newer versions come before the Ignore's in the list.
+    const newer = (about >= 0 ? versions.slice(0, about) : versions).filter((v) => !v.byEffect);
+    if (!newer.length) return null;
+    return about >= 0 ? { version: versions[about]!.seq, next: newer.at(-1)!.seq } : { version: -Infinity, next: newer[0]!.seq };
   }
 
   /**
