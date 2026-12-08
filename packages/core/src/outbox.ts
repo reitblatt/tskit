@@ -80,13 +80,23 @@ export class Outbox {
   }
 
   /**
-   * The newest row for `key` that Coop may already have: delivered, attempted before, or being
-   * sent now. Coop can act on a row (run its rules) before the response is back.
+   * Rows for `key` that Coop may already have, newest first: delivered, being sent now, or
+   * attempted before. Coop can act on a row (run its rules) before the response is back. A row
+   * parked before running out of attempts was rejected (a non-retryable 4xx): Coop doesn't have it.
    */
-  lastSent(key: string): OutboxRow | undefined {
+  sentRows(key: string): OutboxRow[] {
     return this.#o.storage
       .find('tskit_outbox', { key }, { orderBy: 'seq', desc: true })
-      .find((r) => r.status === 'done' || r.attempts > 0 || this.#sending.has(r.id));
+      .filter((r) => {
+        if (r.status === 'done' || this.#sending.has(r.id)) return true;
+        if (r.status === 'parked') return r.attempts >= this.#o.maxAttempts;
+        return r.attempts > 0;
+      });
+  }
+
+  /** The newest of `sentRows(key)`. */
+  lastSent(key: string): OutboxRow | undefined {
+    return this.sentRows(key)[0];
   }
 
   /**

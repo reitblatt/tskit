@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { ConfigError, type EffectHandler, memoryStorage, sqliteStorage, type Storage, StorageBusyError, TsError, whenIdle, whenIdleThen } from '@tskit/core';
 
-import { actionBody, deliver, makeApp, signBody } from './harness.js';
+import { actionBody, coopError, deliver, makeApp, signBody } from './harness.js';
 
 const storages: [string, () => Storage][] = [
   ['memory', () => memoryStorage()],
@@ -159,6 +159,19 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       await deliver(app.ts, actionBody({ effect: 'hold', item: photo, rule: 'Caption terms' }));
       expect((await deliver(app.ts, coopIgnore('sunset', 'a'))).body.outcome).toBe('dismissed an older version; resolved 0 report(s)');
       expect(app.ts.status(photoRef).state).toBe('held');
+    });
+
+    it('a version Coop rejected is not the latest version: a genuine Ignore on the one before is a full dismiss', async () => {
+      const app = setup();
+      await submitted(app, photoRef);
+      app.db.photos.get('ph_1')!.caption = 'edited';
+      app.coop.failWith = coopError(400);
+      await submitted(app, photoRef);
+      app.coop.failWith = null;
+      expect(app.ts.outbox.parked()).toHaveLength(1);
+      await deliver(app.ts, actionBody({ effect: 'hold', item: photo, rule: 'Caption terms' }));
+      expect((await deliver(app.ts, coopIgnore('sunset', 'a'))).body.outcome).toBe('dismissed; resolved 0 report(s); lifted 1 hold(s)');
+      expect(app.ts.status(photoRef).state).toBe('published');
     });
 
     it("an Ignore whose data is the item's current version is a full dismiss", async () => {

@@ -76,6 +76,8 @@ describe('Outbox', () => {
     expect(storage.get('tskit_outbox', row.id)).toMatchObject({ status: 'parked', attempts: 1, lastError: 'HTTP 400' });
     expect(parked).toEqual(['r']);
     expect(outbox.parked()).toHaveLength(1);
+    // Coop rejected it: not a version Coop has.
+    expect(outbox.sentRows('r')).toEqual([]);
   });
 
   it('parks retryable failures after maxAttempts', async () => {
@@ -91,6 +93,8 @@ describe('Outbox', () => {
       advance(600_000);
     }
     expect(parked).toEqual(['x']);
+    // One of the failed attempts may have reached Coop.
+    expect(outbox.sentRows('x')).toHaveLength(1);
   });
 
   it('keeps the default maxAttempts (20) when the option is passed as undefined', async () => {
