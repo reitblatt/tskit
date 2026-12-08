@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { memoryStorage, sqliteStorage, type Storage, TsError } from '@tskit/core';
 
-import { actionBody, coopError, deliver, makeApp } from './harness.js';
+import { actionBody, config, coopError, deliver, makeApp } from './harness.js';
 
 const storages: [string, () => Storage][] = [
   ['memory', () => memoryStorage()],
@@ -208,8 +208,17 @@ describe.each(storages)('TrustSafety with %s storage', (_name, makeStorage) => {
       expect(app.unbanked).toEqual([]);
     });
 
-    it('ignores decisions on items their owner deleted', async () => {
+    it('a decision on an item its owner deleted is recorded by default', async () => {
       const app = setup();
+      app.db.posts.get('p_1')!.deleted = true;
+      const res = await deliver(app.ts, actionBody({ effect: 'remove', item: post, moderator: true }));
+      expect(res.body.outcome).toBe('applied remove');
+      expect(app.ts.inbox(user('u_author')).list()[0]!.kind).toBe('remove');
+    });
+
+    it("whenDeleted: 'ignore' drops decisions on items their owner deleted", async () => {
+      const entities = { ...config.entities, post: { ...config.entities.post, whenDeleted: 'ignore' as const } };
+      const app = makeApp({ storage: makeStorage(), overrides: { config: { ...config, entities } } });
       app.db.posts.get('p_1')!.deleted = true;
       const res = await deliver(app.ts, actionBody({ effect: 'remove', item: post, moderator: true }));
       expect(res.body.outcome).toBe('ignored: deleted by its owner');

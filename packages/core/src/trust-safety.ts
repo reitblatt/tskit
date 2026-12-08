@@ -522,9 +522,10 @@ export class TrustSafety<M = undefined> {
     return event.ref;
   }
 
-  #isDeleted(ref: EntityRef, data: EntityData): boolean {
-    const field = this.config.entities[ref.entity]?.roles?.isDeleted;
-    return Boolean(field && data[field]);
+  #ignoreAsDeleted(ref: EntityRef, data: EntityData): boolean {
+    const entity = this.config.entities[ref.entity];
+    const field = entity?.roles?.isDeleted;
+    return entity?.whenDeleted === 'ignore' && Boolean(field && data[field]);
   }
 
   #active(refKey: string): EnforcementRow[] {
@@ -543,8 +544,7 @@ export class TrustSafety<M = undefined> {
     }
     const data = await this.load(target);
     if (!data) return 'ignored: unknown item';
-    // Deletion by the owner is final: a decision arriving afterwards has nothing to act on.
-    if (this.#isDeleted(target, data)) return 'ignored: deleted by its owner';
+    if (this.#ignoreAsDeleted(target, data)) return 'ignored: deleted by its owner';
     const active = this.#active(refKey);
     const existing = action.state || action.undo ? active.find((e) => e.effect === effect) : undefined;
     // The gate already told the owner; Coop's rules matching the same bank shouldn't tell them again.

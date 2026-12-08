@@ -26,6 +26,12 @@ export interface EntityConfig {
   noun?: string;
   fields: Record<string, FieldSpec>;
   roles?: Partial<Record<UserRole | ContentRole, string>>;
+  /**
+   * A decision that arrives after the owner deleted the item (its `isDeleted` role is set):
+   * `'record'` (default) applies, records and notifies as usual, so it can still count against
+   * the author; `'ignore'` drops it.
+   */
+  whenDeleted?: 'record' | 'ignore';
 }
 
 export interface PolicyConfig {
@@ -232,6 +238,7 @@ export function validateConfig(config: TrustSafetyConfig): void {
     for (const f of fields.values()) {
       if (f.type === 'ref' && !entityKeys.has(f.ref!)) problems.push(`entities.${key}.fields.${f.name}: unknown entity '${f.ref}'`);
     }
+    if (entity.whenDeleted === 'ignore' && !entity.roles?.isDeleted) problems.push(`entities.${key}.whenDeleted: needs an isDeleted role`);
     for (const [role, field] of Object.entries(entity.roles ?? {})) {
       const f = fields.get(field!);
       if (!f) problems.push(`entities.${key}.roles.${role}: unknown field '${field}'`);
