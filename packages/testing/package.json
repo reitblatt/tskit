@@ -1,0 +1,19 @@
+{
+  "name": "@tskit/testing",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Moderator test kit, fixtures and browser bootstrap for tskit apps",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "name": "@tskit/cli",
+  "version": "0.1.0",
+  "private": true,
+  "description": "tskit command line: sync, doctor, webhooks replay",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ]
+}

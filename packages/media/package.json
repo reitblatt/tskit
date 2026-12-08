@@ -1,0 +1,19 @@
+{
+  "name": "@tskit/media",
+  "version": "0.1.0",
+  "private": true,
+  "description": "HMA media gate, bank management and signed media URLs for tskit",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "name": "ts-library",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc -b packages/core packages/media packages/express packages/ui packages/cli packages/testing",
+    "test": "vitest run",
+    "lint": "tsc -b packages/core packages/media packages/express packages/ui packages/cli packages/testing --pretty",
+    "typecheck": "pnpm run lint",
+    "clean": "rm -rf packages/*/dist packages/*/tsconfig.tsbuildinfo"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^24.19.4",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2"
+  }
+}

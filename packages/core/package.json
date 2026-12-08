@@ -1,0 +1,19 @@
+{
+  "name": "@tskit/core",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Trust & safety core: config, Coop client, outbox, webhooks, ledger, reports, appeals",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ]
+}

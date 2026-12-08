@@ -1,0 +1,275 @@
+{
+ "forum": {
+  "publicSigningKey": "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAn6DxHjO8kS8yJ8BwnRQZ+ggG+cWlIunFEFAdHOdxiVq/XhR4kCn/RPPLTWYcNFlZ8kM1fQULyCd/630pS8mAcJOCOVb4acTsf8pusyghjXjlpePsL259ImDCxkgIeQScpkIgjEaYUA1UVp2TLoL2aE6aJllFBKLxNyTYyR79s/NG59LK2bdKLzg5Xrkxn7iF0Ax5rGQcjIce3jgtVsKeTHny7tWIFoZqx/e+/g0nVM05pfJEu2hOxHbaz/ikoZI32vbceMyYTbU7zbmmXeJCkRtDmg2X6azL4gb9F5bEXmdXJK6q6chS3AVzUtqulRutcPysIrc8bWYiuU8dOgcWJQIDAQAB\n-----END PUBLIC KEY-----",
+  "itemTypes": {
+   "user": "83ddcacc4cc",
+   "post": "e8828b88a6f",
+   "comment": "8828b88a6f5"
+  },
+  "actions": {
+   "remove-content": "8a6f5b3fa3b",
+   "suspend-user": "a6f5b3fa3bb",
+   "warn-user": "6f5b3fa3bb3"
+  },
+  "policies": {
+   "spam": "828b88a6f5b",
+   "harassment": "28b88a6f5b3",
+   "hate": "8b88a6f5b3f",
+   "other": "88a6f5b3fa3"
+  },
+  "deliveries": {
+   "moderatorRemove": {
+    "body": "{\"action\":{\"id\":\"8a6f5b3fa3b\"},\"actorEmail\":\"forum-admin@example.com\",\"creator\":{\"id\":\"u_VCxVuSHfUpV6\",\"typeId\":\"83ddcacc4cc\"},\"custom\":{\"reason\":\"Looks like spam\",\"reportHistory\":[{\"reporter\":{\"id\":\"u_18VHMTyKyp59\",\"typeId\":\"83ddcacc4cc\"}}]},\"decisionReason\":\"Looks like spam\",\"item\":{\"id\":\"p_D4PThA5PYryf\",\"typeId\":\"e8828b88a6f\",\"typeName\":\"Post\"},\"policies\":[{\"id\":\"828b88a6f5b\",\"name\":\"Spam\",\"penalty\":\"NONE\"}],\"rules\":[],\"userStrikeCount\":0}",
+    "signature": "BMTrmFlQx54ZMgqkykkl/oMGVPpNKOXXZJoj+e2bW95dEkoSZG5/2ZERX9CzcbaWK7j3h7sV/WYBSloHdiYvSrKuin1SyRVT9ItWcqNsfMFqdFBxkBGl85ddEeJs+/A95QGLPU2rYVVKNYhS9GNr0kJhjU6Y39HTew6U/aByMjw7X3dHVtVVNFvIOZNHoJJT4Y7w7Hnoje6p98Qd4pL/KsEPhipsiEVe0tn2CZB9eEwOwxAF8NKjXROPW9fNerja1noGa4G1tsDoFj2iaijqtrzOsY5b+BbQldTOdTMre9V66VjIrVUjW46ieIlbDSjoCtQ7ptouz50yU7ErY8Hf8g=="
+   },
+   "ruleRemove": {
+    "body": "{\"action\":{\"id\":\"8a6f5b3fa3b\"},\"creator\":{\"id\":\"u_kHOSJcIjs9iG\",\"typeId\":\"83ddcacc4cc\"},\"custom\":{},\"item\":{\"id\":\"p_HJigCZoDO6RY\",\"typeId\":\"e8828b88a6f\",\"typeName\":\"Post\"},\"policies\":[{\"id\":\"828b88a6f5b\",\"name\":\"Spam\",\"penalty\":\"NONE\"}],\"rules\":[{\"id\":\"6b4902433d8\",\"name\":\"Auto-remove crypto giveaway scams\"}],\"userStrikeCount\":0}",
+    "signature": "Uk5LKG01QhN7kwIRg65ZZFbCSfCkv8wlwpwgEqrXDo/aGmWv5eVRjWDxIYCeSd5sQCdZn86bpRDKHO47iSxWRU0UpnsP4UAmW4yfaRDOstBOMxR/DDVNyswEvpS81QnoiNIuEAo15VlZLphG2LG3PKTGi2mfa7Kg7efkSFACIJRD2kOt2Z4a9RhNmUlTX+3rVAMkkPB+SiueNlQi441owpqm+h/chG+Qe0YErjTlHm+AHAr+t2uHSxCOucvuilNO1bYnJAoiiM1vFTtMf7jCiW2R7yRk6VFgAqJxxgc5fwelZcncz0dZkGV7plcXFo+NcT7CjXFA13XMOC4EqXcTyQ=="
+   },
+   "suspend": {
+    "body": "{\"action\":{\"id\":\"a6f5b3fa3bb\"},\"actorEmail\":\"forum-admin@example.com\",\"creator\":{\"id\":\"u_tiwoj29uYWse\",\"typeId\":\"83ddcacc4cc\"},\"custom\":{\"reason\":\"Spam account\",\"reportHistory\":[{\"reporter\":{\"id\":\"u_9jJy2wIy-yFs\",\"typeId\":\"83ddcacc4cc\"}}]},\"decisionReason\":\"Spam account\",\"item\":{\"id\":\"u_tiwoj29uYWse\",\"typeId\":\"83ddcacc4cc\",\"typeName\":\"User\"},\"policies\":[{\"id\":\"828b88a6f5b\",\"name\":\"Spam\",\"penalty\":\"NONE\"}],\"rules\":[],\"userStrikeCount\":0}",
+    "signature": "PiNVUTV1pe7I5PicRGs3S5ZRQYyGFdmlIPO7VCsZWHUwmK6diFhuPQNU3sTFobG8c0DQPiLyu5rIoh8Wtoql0AkJ4VwVzYQbYYMACgug3Aq52P7WXNzAlA26Js6wstGwXAqj2QCNNTVKXAAJL6W3i70XBafyXq1wO27f9O8r21lX9Xb1tZThMdeus/vPQ+ziFVIWiZbhCc0thb0p5OwKPl4LPGC1cYf6KPPZwb9cI51jtQMDRS28QMk92WEguc/+BkMfEVwXMLJaSxDrsTYq8C70f0FjG3A6jDLeFfAA9vUiHZrlGXE92brTVc2PhF4L8/y1maxqwr7dFY6YKuV8lg=="
+   },
+   "warnOnComment": {
+    "body": "{\"action\":{\"id\":\"6f5b3fa3bb3\"},\"actorEmail\":\"forum-admin@example.com\",\"creator\":{\"id\":\"u_8YuCTcKHVpSP\",\"typeId\":\"83ddcacc4cc\"},\"custom\":{\"reason\":\"Be civil\",\"reportHistory\":[{\"reporter\":{\"id\":\"u_jvnjWeYznwvG\",\"typeId\":\"83ddcacc4cc\"}}]},\"decisionReason\":\"Be civil\",\"item\":{\"id\":\"c_DpOhuFL6SHrE\",\"typeId\":\"8828b88a6f5\",\"typeName\":\"Comment\"},\"policies\":[{\"id\":\"28b88a6f5b3\",\"name\":\"Harassment\",\"penalty\":\"NONE\"}],\"rules\":[],\"userStrikeCount\":0}",
+    "signature": "FbBkFQuW+CTMP06i/TV/mra37TZKMUchB05znYcwwYRiUscX3gmwzBB5ututGLf0VLVXurfKkCjLLYynxdNEZvtyzOuBwHLiJSqFqVQ04m7LMMd+5eJrOwh/KsTCz4n9Mi4N7Ld9hMReoIIFihNHKOXGSpdUOj/rnNbyE/N09T4seG9ZiJ5T06EtjGzXRilS+Ii5FJEI4r4oiyDD0ywdpss0wsMD0ugA1GWnaZ7JeZZTkNIa53aCsLwanv9VM9hm15tuSwILhkRXGLpCryZTLyIpJ+cabwlNW0t8g3cWeqMNBy52ovlf1hLt4GF+n+EdwPVBvm9VROuHmhwqm2V7Aw=="
+   },
+   "ignore": {
+    "body": "{\"data\":{\"author\":{\"id\":\"u_OkF0DnlpRAOS\",\"typeId\":\"83ddcacc4cc\"},\"body\":\"Pineapple belongs on pizza mxe14ypatjnw\",\"createdAt\":\"2026-12-08T01:37:44.996Z\",\"deleted\":false,\"post\":{\"id\":\"p_pC8H3viKk84X\",\"typeId\":\"e8828b88a6f\"},\"url\":\"http://localhost:4100/posts/p_pC8H3viKk84X#c_RA64U-dgU1NN\"},\"id\":\"c_RA64U-dgU1NN\",\"typeId\":\"8828b88a6f5\"}",
+    "signature": "dkGgds51Bm4lyTARrDoIC+DA6tSCyboIpoYSCuuN71QIHyXPlC3I87Rr1ZN4pVj29/QAP1tT6BDY9YmkvvTIyxIaj2Uy+dT98dL6BQ4Zx8xLRGRTLimd5lOqbLcDWAav4Fs7PwjQWDEe+ScmczPw7rHEv0Qex2SbegAfc1IKPt4dHQ5OihqKuiwAxAaHYav5k/Xa96PZbPRq3sqJnGXz54jCsg3Et5GRp5ElnG9+GGtLOQ4CbFYIeqnuyHYmAkwKQAiJhA1KeKlPcVjChlGdHBAS/4gWbNNDQF8yWM+bUpunA6pexOZbnLi6lLcp+7xARPv5qnmOkl7K0WlLdsBK6g=="
+   },
+   "appealAccept": {
+    "body": "{\"appealDecision\":\"ACCEPT\",\"appealId\":\"ap_g6-6kJKKTtLV\",\"appealedBy\":{\"id\":\"u_VCxVuSHfUpV6\",\"typeId\":\"83ddcacc4cc\"},\"custom\":{},\"item\":{\"id\":\"p_D4PThA5PYryf\",\"typeId\":\"e8828b88a6f\"}}",
+    "signature": "hdhgSXTlKylWhbTsjoR48JWg+pRfUCqWHaGeWl/ou/XCUVPRW2dhN07YHbPcWsMOiua+Ju3YcLL5QeY2pKhcTGA9OkHdvz3UjJARgbmI3V4fin1vyaZDfLSitMotwR7WSDvXlHT/HDeXg83wrQCref7XrzXZipfT5sI5wAKA7GMi2J6lsQALZ8TR2TlkCoppJqyBA0zCiRatXzLg4BmSPEHWD3fRrm2UhA0xos3XzXRcMxIL/b3aHqSyHpMKFhQ+7FQ3AI+yj4iw5cojTdrPBuacIq+ghSVcDu1n+OsGlnU/a5O3pKCYnvKTRdyCIPh/AUUAhuQQGD2RPZHlUX2esw=="
+   },
+   "appealReject": {
+    "body": "{\"appealDecision\":\"REJECT\",\"appealId\":\"ap_dNNdDm1qscZe\",\"appealedBy\":{\"id\":\"u_tiwoj29uYWse\",\"typeId\":\"83ddcacc4cc\"},\"custom\":{},\"item\":{\"id\":\"u_tiwoj29uYWse\",\"typeId\":\"83ddcacc4cc\"}}",
+    "signature": "nZz3wcVczlXQj6UKljuAhXMonjAEUSca0IclFup4ivlVjA/q4LJW4pRkW4Ci7ccJaEIiDxE2S9jFuAAVZPv3Tn9yP50dOFXzOY613CzJD+uPLQE7JiRCjBw2GCGwWSS3l4GPyeF5B6nOFItTe+QjhfK8QRzvt4txpLnLs2AHi3NUClzN296yDJDBw+4O7QgZmFDgD6vplQs7M21sUWRz3U/ZTJW0xiG7L/L4op6GwXZRg8TAcUVeJ/X5O+cnBNR4smAp3PWs8vyJauh1iDz8AP8yCienPdJfT8pSLCUrf3TStgviKcXWuMzeA61n90Ef63kktdeI8mIqJyIhFfdXiw=="
+   }
+  }
+ },
+ "photos": {
+  "itemTypes": {
+   "user": "48e349474d4",
+   "photo": "f5b3fa3bb3d"
+  },
+  "actions": {
+   "remove": "fa3bb3d96b4",
+   "removeAndBan": "a3bb3d96b49",
+   "hold": "3bb3d96b490",
+   "approve": "bb3d96b4902",
+   "suspendUploader": "b3d96b49024"
+  },
+  "payloads": {
+   "ruleHold": {
+    "action": {
+     "id": "3bb3d96b490"
+    },
+    "creator": {
+     "id": "u_141e1550487678ef",
+     "typeId": "48e349474d4"
+    },
+    "custom": {
+     "effect": "hold"
+    },
+    "item": {
+     "id": "p_24e2b47ac48b3180",
+     "typeId": "f5b3fa3bb3d",
+     "typeName": "Photo"
+    },
+    "policies": [
+     {
+      "id": "3fa3bb3d96b",
+      "name": "Spam and scams",
+      "penalty": "NONE"
+     }
+    ],
+    "rules": [
+     {
+      "id": "96b4902433d",
+      "name": "Caption review terms"
+     }
+    ],
+    "userStrikeCount": 0
+   },
+   "ruleRemove": {
+    "action": {
+     "id": "fa3bb3d96b4"
+    },
+    "creator": {
+     "id": "u_141e1550487678ef",
+     "typeId": "48e349474d4"
+    },
+    "custom": {
+     "effect": "remove"
+    },
+    "item": {
+     "id": "p_40dce720f6ac9682",
+     "typeId": "f5b3fa3bb3d",
+     "typeName": "Photo"
+    },
+    "policies": [
+     {
+      "id": "5b3fa3bb3d9",
+      "name": "Prohibited imagery",
+      "penalty": "NONE"
+     }
+    ],
+    "rules": [
+     {
+      "id": "3d96b490243",
+      "name": "Known-bad image match"
+     }
+    ],
+    "userStrikeCount": 1
+   },
+   "moderatorRemove": {
+    "action": {
+     "id": "fa3bb3d96b4"
+    },
+    "actorEmail": "photos-admin@example.com",
+    "creator": {
+     "id": "u_5a4916eb008a83ae",
+     "typeId": "48e349474d4"
+    },
+    "custom": {
+     "effect": "remove",
+     "reason": "solicitation",
+     "reportHistory": []
+    },
+    "decisionReason": "solicitation",
+    "item": {
+     "id": "p_53fea1f3abdba663",
+     "typeId": "f5b3fa3bb3d",
+     "typeName": "Photo"
+    },
+    "policies": [
+     {
+      "id": "3fa3bb3d96b",
+      "name": "Spam and scams",
+      "penalty": "NONE"
+     }
+    ],
+    "rules": [],
+    "userStrikeCount": 1
+   },
+   "moderatorBan": {
+    "action": {
+     "id": "a3bb3d96b49"
+    },
+    "actorEmail": "photos-admin@example.com",
+    "creator": {
+     "id": "u_32a5d5e312002440",
+     "typeId": "48e349474d4"
+    },
+    "custom": {
+     "effect": "removeAndBan",
+     "reportHistory": []
+    },
+    "item": {
+     "id": "p_53b0bdf7dea82ee1",
+     "typeId": "f5b3fa3bb3d",
+     "typeName": "Photo"
+    },
+    "policies": [
+     {
+      "id": "5b3fa3bb3d9",
+      "name": "Prohibited imagery",
+      "penalty": "NONE"
+     }
+    ],
+    "rules": [],
+    "userStrikeCount": 1
+   },
+   "strikesSuspend": {
+    "action": {
+     "id": "b3d96b49024"
+    },
+    "creator": {
+     "id": "u_a7add3cd293a1c24",
+     "typeId": "48e349474d4"
+    },
+    "custom": {
+     "effect": "suspendUploader"
+    },
+    "item": {
+     "id": "p_3f16d769f62941bb",
+     "typeId": "f5b3fa3bb3d",
+     "typeName": "Photo"
+    },
+    "policies": [],
+    "rules": [],
+    "userStrikeCount": 3
+   },
+   "relatedSuspend": {
+    "action": {
+     "id": "b3d96b49024"
+    },
+    "actorEmail": "photos-admin@example.com",
+    "creator": {
+     "id": "u_f5037edff2b5edf3",
+     "typeId": "48e349474d4"
+    },
+    "custom": {
+     "effect": "suspendUploader",
+     "reportHistory": [
+      {
+       "reason": "this is stolen from my portfolio",
+       "reporter": {
+        "id": "u_d6e237a9a55abf2d",
+        "typeId": "48e349474d4"
+       }
+      }
+     ]
+    },
+    "item": {
+     "id": "p_36c2dcc8f24f4462",
+     "typeId": "f5b3fa3bb3d",
+     "typeName": "Photo"
+    },
+    "policies": [
+     {
+      "id": "5b3fa3bb3d9",
+      "name": "Prohibited imagery",
+      "penalty": "NONE"
+     }
+    ],
+    "rules": [],
+    "userStrikeCount": 1
+   },
+   "ignore": {
+    "data": {
+     "caption": "harmless dc5f7c61",
+     "image": {
+      "hashes": {
+       "pdq": "f85f14fcff7231c0c1c50fe3c2073fce00197fb0301dbce273f33800b5ff6003"
+      },
+      "matchedBanks": [
+       "Photos needs-review"
+      ],
+      "url": "http://172.18.0.1:4200/media/p_f4c48580a04fd4aa.png?exp=1799284670906&sig=5Yz3-vWQbmJ-9_MBLUp1wis83HwZTPIouONFL01rodE"
+     },
+     "owner": {
+      "id": "u_2617feb93e56b10b",
+      "typeId": "48e349474d4"
+     },
+     "uploadedAt": "2026-12-08T01:17:50.846Z"
+    },
+    "id": "p_f4c48580a04fd4aa",
+    "typeId": "f5b3fa3bb3d"
+   },
+   "appealAccept": {
+    "appealDecision": "ACCEPT",
+    "appealId": "a_2a0446ecc21eea43",
+    "appealedBy": {
+     "id": "u_5a4916eb008a83ae",
+     "typeId": "48e349474d4"
+    },
+    "item": {
+     "id": "p_53fea1f3abdba663",
+     "typeId": "f5b3fa3bb3d"
+    }
+   }
+  }
+ }
+}
