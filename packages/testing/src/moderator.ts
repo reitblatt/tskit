@@ -114,6 +114,20 @@ export class Moderator {
     return d.getExistingJobsForItem;
   }
 
+  /**
+   * Rules Coop has evaluated against the item (its rule-execution history). Coop sends nothing
+   * when no rule matches; a non-empty list with `passed: false` everywhere is the positive
+   * evidence that it looked and found nothing.
+   */
+  async ruleExecutions(ref: EntityRef): Promise<{ ruleName: string; passed: boolean; ts: string }[]> {
+    if (!this.admin.user) await this.admin.login();
+    const d = await this.admin.gql<{ itemWithHistory: { executions?: { ruleName: string; passed: boolean; ts: string }[] } }>(
+      `query($i: ItemIdentifierInput!) { itemWithHistory(itemIdentifier: $i) { ... on ItemHistoryResult { executions { ruleName passed ts } } } }`,
+      { i: this.coopItem(ref) },
+    );
+    return d.itemWithHistory.executions ?? [];
+  }
+
   /** Waits until Coop has a review job for the item (reports and rule enqueues are async). */
   async waitForJob(ref: EntityRef, opts: { queue?: string; appeals?: boolean; match?: (p: JobPayload) => boolean; timeoutMs?: number } = {}): Promise<ExistingJob> {
     const queueId = opts.queue || opts.appeals !== undefined ? this.queueId(opts.queue, opts.appeals) : undefined;
@@ -162,8 +176,10 @@ export class Moderator {
       } finally {
         for (const r of held) await this.#release(queueId, r.job.id, r.lockToken);
       }
-      // A job this reviewer already holds is not handed out again for 10 minutes; Coop's
-      // convention is lockToken === reviewer id, so it can be reopened directly.
+      // A job this reviewer already holds is not handed out again for 10 minutes. Coop locks
+      // dequeued jobs with the reviewer's user id as the token (manualReviewToolService
+      // dequeueNextJobWithLock({ lockToken: userId }); QueueOperations documents the
+      // `lockToken === userId` convention), so it can be reopened directly.
       return { queueId, jobId: existing.job.id, lockToken: this.admin.user!.id, payload: existing.job.payload };
     }
     throw new Error(`no job for ${ref.entity}:${ref.id} in queue ${queueId} within ${opts.timeoutMs ?? 30_000}ms`);
