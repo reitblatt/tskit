@@ -48,6 +48,15 @@ Additive and versioned, so existing receivers keep working:
 - Fail the delivery (and retry it, per R1) when signing fails instead of sending it unsigned.
 - Invalidate the Ignore URL cache when the setting changes.
 
+## Known limits in tskit that this would remove
+
+tskit judges replays and ordering from item versions (its outbox rows) because Coop sends no decision id or timestamp. These gaps are accepted as they are until Coop sends them:
+
+- A row parked on a 4xx after earlier retryable failures may already have reached Coop, but is no longer counted as a version Coop has.
+- The mark on item versions submitted by effects (AsyncLocalStorage) also covers timers and queues an effect starts, so a later app submission scheduled from inside an effect counts as the library's.
+- A rule-triggered action repeated after an accepted appeal on an unchanged item is refused: tskit assumes rules fire once per version, but a report rule fires once per report.
+- Values that differ only in whitespace-only blanks (`' '` vs missing for a string field) can make a genuine Ignore look like it is about an older version.
+
 ## Why it matters for SDK integrations
 
 An SDK's webhook middleware should be "verify, dedupe by id, dispatch on type". Without ids, timestamps and one shape, every integration re-implements hash dedupe, replay windows, three parsers and an ordering guard, and still can't tell a retry from a second decision or link the "remove post" and "suspend author" halves of one decision for a single user notification.
