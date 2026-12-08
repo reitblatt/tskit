@@ -19,7 +19,7 @@ test('proactive: a post matching a Coop rule is removed automatically (no human)
   await expectNotification(scammer.page, `Our automated filters removed your post "${title}" for violating Spam`);
 });
 
-test('webhooks: unsigned or forged requests are rejected; a replayed signed request is deduped', async ({ browser, request }) => {
+test('webhooks: unsigned or forged requests are rejected', async ({ browser, request }) => {
   const author = await newForumUser(browser, 'victim');
   const postId = await createPost(author.page, { title: 'Innocent', body: 'Nothing to see here' });
 
@@ -33,19 +33,44 @@ test('webhooks: unsigned or forged requests are rejected; a replayed signed requ
   expect(badSig.status()).toBe(401);
   await author.page.goto(`/posts/${postId}`);
   await expect(author.page.getByTestId('post-body')).toBeVisible();
+});
 
-  // Replay the most recent genuine, signed Coop webhook byte-for-byte. Coop's
-  // signature has no timestamp/nonce, so it verifies; only our dedupe window
-  // stops it from being applied twice.
+test('webhooks: a replayed signed decision is a duplicate, and cannot re-apply it after an accepted appeal', async ({ browser, request }) => {
+  const author = await newForumUser(browser, 'replayed');
+  const reader = await newForumUser(browser, 'reader');
+  const postId = await createPost(author.page, { title: `Giveaway ${uniq('')}`, body: 'Claim yours at free-crypto-giveaway dot example' });
+  const post = { entity: 'post', id: postId };
+
+  // Coop's rule removes it, which gives this test its own genuine signed webhook to replay.
+  const removed = async () => {
+    await reader.page.goto(`/posts/${postId}`);
+    await expect(reader.page.getByTestId('post-removed')).toBeVisible({ timeout: 1000 });
+  };
+  await expect(removed).toPass({ timeout: 45_000 });
   const { webhooks } = await debugState(request);
-  const genuine = webhooks.find((w) => w.signature && w.kind.startsWith('action:') && w.outcome);
-  test.skip(!genuine, 'needs a prior real webhook in this run (run the whole suite)');
-  const replay = await request.post('/tskit/webhook', {
-    data: genuine.body,
-    headers: { 'content-type': 'application/json', 'coop-signature': genuine.signature },
-  });
-  expect(replay.status()).toBe(200);
-  expect(await replay.json()).toMatchObject({ duplicate: true });
+  const genuine = webhooks.find((w) => w.ref === `post:${postId}` && w.kind === 'action:remove' && w.outcome === 'applied remove');
+  expect(genuine?.signature).toBeTruthy();
+  // Coop's signature has no timestamp or nonce, so the stored request still verifies.
+  const replay = () =>
+    request.post('/tskit/webhook', { data: genuine.body, headers: { 'content-type': 'application/json', 'coop-signature': genuine.signature } });
+
+  const duplicate = await replay();
+  expect(duplicate.status()).toBe(200);
+  expect(await duplicate.json()).toMatchObject({ duplicate: true, outcome: 'duplicate: already applied remove' });
+
+  // The author appeals and a moderator overturns the removal.
+  const res = await author.page.request.get('/tskit/api/me/enforcements');
+  const enforcement = (await res.json()).enforcements.find((e) => e.ref === `post:${postId}` && e.effect === 'remove');
+  expect((await author.page.request.post('/tskit/api/appeals', { data: { enforcement: enforcement.id, reason: 'It was a joke' } })).status()).toBe(201);
+  await mod.decideAppeal(post, 'accept', { timeoutMs: 90_000 });
+  await expectNotification(author.page, 'Your appeal was accepted');
+
+  // Replaying the original removal now (it would verify at any time) must not take the post down again.
+  const late = await replay();
+  expect(late.status()).toBe(200);
+  expect(await late.json()).toMatchObject({ outcome: 'ignored: this decision was reversed' });
+  await reader.page.goto(`/posts/${postId}`);
+  await expect(reader.page.getByTestId('post-body')).toBeVisible();
 });
 
 test('two reporters, one Coop job: one decision resolves both reports', async ({ browser }) => {
