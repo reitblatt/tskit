@@ -63,6 +63,16 @@ export class HmaClient {
     return (await res.json()) as { id?: number };
   }
 
+  /** DELETE /c/bank/{name}/content/{id}. */
+  async removeContent(bankName: string, contentId: number | string): Promise<{ deleted?: number }> {
+    const res = await fetch(`${this.url}/c/bank/${encodeURIComponent(bankName)}/content/${encodeURIComponent(String(contentId))}`, {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(this.#timeoutMs),
+    });
+    if (!res.ok) throw new HmaError(`HMA remove-from-bank failed: ${res.status} ${(await res.text()).slice(0, 300)}`);
+    return (await res.json()) as { deleted?: number };
+  }
+
   /** Index build status. New bank content only matches after the next rebuild (R10). */
   async indexStatus(): Promise<unknown> {
     const res = await fetch(`${this.url}/m/index/status`, { signal: AbortSignal.timeout(this.#timeoutMs) });

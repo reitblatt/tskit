@@ -29,6 +29,8 @@ export interface NotificationItem {
   kind: string;
   message: string;
   link: string | null;
+  /** The item the notification is about, e.g. `photo:p_1`. */
+  ref?: string | null;
   createdAt: string;
   readAt: string | null;
 }
@@ -125,7 +127,7 @@ export function notificationList(items: NotificationItem[], opts: { emptyText?: 
   if (!items.length) return `<p class="ts-empty">${esc(opts.emptyText ?? 'Nothing yet.')}</p>`;
   return `<ul class="ts-list">${items
     .map(
-      (n) => `<li class="ts-item" data-kind="${esc(n.kind)}"${n.readAt ? '' : ' data-unread'}>
+      (n) => `<li class="ts-item" data-kind="${esc(n.kind)}"${n.ref ? ` data-ref="${esc(n.ref)}"` : ''}${n.readAt ? '' : ' data-unread'}>
     ${n.readAt ? '' : '<strong class="ts-new">New</strong> · '}<span class="ts-message">${esc(n.message)}</span>${
       n.link ? ` <a href="${esc(n.link)}">View</a>` : ''
     } ${time(n.createdAt)}

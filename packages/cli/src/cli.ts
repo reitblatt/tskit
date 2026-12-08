@@ -15,6 +15,7 @@ import {
 } from '@tskit/core';
 import { HmaClient } from '@tskit/media';
 
+import { seedBanks } from './seed.js';
 import { type Change, formatPlan, isPending, planSync, REMOTE_QUERY, type RemoteOrg, stateFromRemote } from './plan.js';
 
 const USAGE = `Usage: tskit <command> [options]
@@ -84,41 +85,10 @@ async function applyChange(admin: CoopAdmin, change: Change): Promise<void> {
   }
 }
 
-async function seedBanks(ctx: Context, state: TrustSafetyState, apply: boolean, waitIndex: boolean): Promise<void> {
-  const banks = Object.entries(ctx.config.banks ?? {}).filter(([, b]) => b.seed?.length);
-  if (!banks.length) return;
+async function seedBanksFor(ctx: Context, state: TrustSafetyState, apply: boolean, waitIndex: boolean): Promise<void> {
+  if (!Object.values(ctx.config.banks ?? {}).some((b) => b.seed?.length)) return;
   if (!ctx.config.hma?.url) throw new Error('banks have seeds but hma.url is not configured');
-  const hma = new HmaClient({ url: ctx.config.hma.url, timeoutMs: 15_000 });
-  state.seeded ??= {};
-  const seeds: { hmaName: string; bytes: Uint8Array }[] = [];
-  for (const [key, bank] of banks) {
-    const hmaName = state.banks[key]!.hmaName;
-    for (const seed of bank.seed!) {
-      const bytes = await seed.bytes();
-      seeds.push({ hmaName, bytes });
-      const seedKey = `${hmaName}:${seed.id}`;
-      if (state.seeded[seedKey]) continue;
-      if (!apply) {
-        console.log(`+ seed bank ${bank.name} with ${seed.id}`);
-        continue;
-      }
-      const res = await hma.addContent(hmaName, bytes, { content_id: `seed:${seed.id}` });
-      state.seeded[seedKey] = res.id ?? true;
-      console.log(`  seeded ${bank.name} with ${seed.id}`);
-    }
-  }
-  if (apply && waitIndex) {
-    // HMA matches new bank content only after its periodic index rebuild (R10).
-    const deadline = Date.now() + 6 * 60_000;
-    for (const s of seeds) {
-      while (!(await hma.lookup(s.bytes, [s.hmaName])).matchedBanks.length) {
-        if (Date.now() > deadline) throw new Error(`HMA index never picked up a seed in ${s.hmaName}`);
-        console.log(`  waiting for HMA's index to include ${s.hmaName}...`);
-        await new Promise((r) => setTimeout(r, 10_000));
-      }
-    }
-    console.log("  HMA's index includes every seed");
-  }
+  await seedBanks({ config: ctx.config, state, hma: new HmaClient({ url: ctx.config.hma.url, timeoutMs: 15_000 }), apply, waitIndex });
 }
 
 async function sync(ctx: Context, opts: { yes: boolean; waitIndex: boolean }): Promise<number> {
@@ -148,7 +118,7 @@ async function sync(ctx: Context, opts: { yes: boolean; waitIndex: boolean }): P
     previous = undefined;
   }
   const state = stateFromRemote(ctx.config, remote, ctx.config.coop.url, previous);
-  await seedBanks(ctx, state, opts.yes, opts.waitIndex);
+  await seedBanksFor(ctx, state, opts.yes, opts.waitIndex);
   if (opts.yes || !previous || JSON.stringify({ ...previous, syncedAt: '' }) !== JSON.stringify({ ...state, syncedAt: '' })) {
     saveState(ctx.statePath, state);
     console.log(`Wrote ${ctx.statePath}`);

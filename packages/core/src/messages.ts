@@ -10,6 +10,9 @@ export const DEFAULT_MESSAGES: Messages = {
   actorModerator: 'A moderator',
   actorAutomated: 'Our automated filters',
   noPolicy: 'our community guidelines',
+  gateBlock: 'We did not publish {target}: it matches content that is not allowed.',
+  gateHold: 'We are reviewing {target}; until then only you can see it.',
+  released: 'We reviewed {target} and it is now visible.',
 };
 
 export function render(template: string, vars: Record<string, string>): string {

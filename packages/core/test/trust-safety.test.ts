@@ -175,10 +175,98 @@ describe.each(storages)('TrustSafety with %s storage', (_name, makeStorage) => {
     it('bank actions add the media to the bank, then run the chained effect', async () => {
       const app = setup();
       const res = await deliver(app.ts, actionBody({ effect: 'ban', item: { id: 'ph_1', typeId: 'T_photo' }, moderator: true }));
-      expect(res.body.outcome).toBe('applied ban');
+      expect(res.body.outcome).toBe('applied ban; banked in knownBad');
       expect(app.banked).toEqual(['knownBad:ph_1']);
       expect(app.effectLog).toEqual(['ban photo:ph_1', 'remove photo:ph_1']);
       expect(app.ts.status({ entity: 'photo', id: 'ph_1' }).state).toBe('removed');
+    });
+
+    it('an accepted appeal takes banked media out of the bank again', async () => {
+      const app = setup();
+      const photo = { id: 'ph_1', typeId: 'T_photo' };
+      await deliver(app.ts, actionBody({ effect: 'ban', item: photo, moderator: true }));
+      // A second ban decision on the same item doesn't bank it twice.
+      await deliver(app.ts, actionBody({ effect: 'ban', item: photo, moderator: true, reason: 'again' }));
+      expect(app.banked).toEqual(['knownBad:ph_1']);
+      const enf = app.ts.enforcementsFor(user('u_author'))[0]!;
+      const appeal = await app.ts.appeal({ user: user('u_author'), enforcementId: enf.id, reason: 'my own photo' });
+      await app.ts.outbox.drain();
+      const body = JSON.stringify({ appealDecision: 'ACCEPT', appealId: appeal.id, item: photo, custom: {} });
+      expect((await deliver(app.ts, body)).body.outcome).toBe('appeal accepted; reversed; removed from knownBad');
+      expect(app.unbanked).toEqual(['knownBad:41']);
+      expect(app.effectLog.at(-1)).toBe('restore photo:ph_1');
+    });
+
+    it('a rejected appeal leaves banked media in the bank', async () => {
+      const app = setup();
+      const photo = { id: 'ph_1', typeId: 'T_photo' };
+      await deliver(app.ts, actionBody({ effect: 'ban', item: photo, moderator: true }));
+      const enf = app.ts.enforcementsFor(user('u_author'))[0]!;
+      const appeal = await app.ts.appeal({ user: user('u_author'), enforcementId: enf.id, reason: 'x' });
+      await app.ts.outbox.drain();
+      await deliver(app.ts, JSON.stringify({ appealDecision: 'REJECT', appealId: appeal.id, item: photo, custom: {} }));
+      expect(app.unbanked).toEqual([]);
+    });
+
+    it('ignores decisions on items their owner deleted', async () => {
+      const app = setup();
+      app.db.posts.get('p_1')!.deleted = true;
+      const res = await deliver(app.ts, actionBody({ effect: 'remove', item: post, moderator: true }));
+      expect(res.body.outcome).toBe('ignored: deleted by its owner');
+      expect(app.effectLog).toEqual([]);
+      expect(app.ts.inbox(user('u_author')).list()).toEqual([]);
+      expect(app.ts.enforcementsFor(user('u_author'))).toEqual([]);
+    });
+
+    it("target: 'creator' applies a content-job action to the item's creator", async () => {
+      const app = setup();
+      const photo = { id: 'ph_1', typeId: 'T_photo' };
+      const res = await deliver(app.ts, actionBody({ effect: 'suspendUploader', item: photo, moderator: true, creator: 'u_author' }));
+      expect(res.body.outcome).toBe('applied suspendUploader');
+      expect(app.ts.isActive(user('u_author'))).toBe(false);
+      expect(app.ts.status({ entity: 'photo', id: 'ph_1' }).state).toBe('published');
+      expect(app.ts.enforcementsFor(user('u_author'))[0]).toMatchObject({ ref: 'user:u_author', effect: 'suspendUploader' });
+      // Without `creator` in the payload, the owner comes from the item's creatorId role.
+      const other = setup();
+      await deliver(other.ts, actionBody({ effect: 'suspendUploader', item: photo, moderator: true, reason: 'no creator' }));
+      expect(other.ts.isActive(user('u_author'))).toBe(false);
+      // Applied to the user item itself (strike threshold), it acts on that user.
+      const third = setup();
+      await deliver(third.ts, actionBody({ effect: 'suspendUploader', item: { id: 'u_rep', typeId: 'T_user' } }));
+      expect(third.ts.isActive(user('u_rep'))).toBe(false);
+    });
+
+    it('a rule hit on an item the gate already acted on is recorded, but the owner hears only from the gate', async () => {
+      const app = setup();
+      const ref = { entity: 'photo', id: 'ph_1' };
+      const gate = await app.ts.recordEnforcement({ ref, effect: 'gate:block', state: 'blocked', by: 'gate', notice: app.ts.messages.gateBlock });
+      expect(gate.subject).toBe('u_author');
+      expect(app.ts.inbox(user('u_author')).list().map((n) => [n.kind, n.ref, n.message])).toEqual([
+        ['gate:block', 'photo:ph_1', 'We did not publish your photo: it matches content that is not allowed.'],
+      ]);
+      const res = await deliver(app.ts, actionBody({ effect: 'remove', item: { id: 'ph_1', typeId: 'T_photo' }, rule: 'Known-bad image' }));
+      expect(res.body.outcome).toBe('applied remove; owner already notified by the gate');
+      expect(app.ts.inbox(user('u_author')).list()).toHaveLength(1);
+      // The rule's decision is what the owner can appeal.
+      const appealable = app.ts.enforcementsFor(user('u_author')).filter((e) => e.canAppeal);
+      expect(appealable.map((e) => e.effect)).toEqual(['remove']);
+      expect(app.ts.enforcementsFor(user('u_author')).find((e) => e.effect === 'gate:block')!.label).toBe('Blocked on upload');
+      // A moderator's decision is news to the owner.
+      await deliver(app.ts, actionBody({ effect: 'ban', item: { id: 'ph_1', typeId: 'T_photo' }, moderator: true }));
+      expect(app.ts.inbox(user('u_author')).list()[0]!.kind).toBe('ban');
+    });
+
+    it('an accepted appeal also lifts what the gate did', async () => {
+      const app = setup();
+      const ref = { entity: 'photo', id: 'ph_1' };
+      await app.ts.recordEnforcement({ ref, effect: 'gate:block', state: 'blocked', by: 'gate' });
+      await deliver(app.ts, actionBody({ effect: 'remove', item: { id: 'ph_1', typeId: 'T_photo' }, rule: 'Known-bad image' }));
+      expect(app.ts.status(ref).state).toBe('removed');
+      const enf = app.ts.enforcementsFor(user('u_author')).find((e) => e.effect === 'remove')!;
+      const appeal = await app.ts.appeal({ user: user('u_author'), enforcementId: enf.id, reason: 'false match' });
+      await app.ts.outbox.drain();
+      await deliver(app.ts, JSON.stringify({ appealDecision: 'ACCEPT', appealId: appeal.id, item: { id: 'ph_1', typeId: 'T_photo' }, custom: {} }));
+      expect(app.ts.status(ref)).toMatchObject({ state: 'published', enforcements: [] });
     });
 
     it('dismiss resolves reports as no violation and lifts review holds', async () => {
@@ -194,6 +282,8 @@ describe.each(storages)('TrustSafety with %s storage', (_name, makeStorage) => {
       expect(app.ts.inbox(user('u_rep')).list()[0]!.message).toBe(
         'Thanks for your report. We reviewed a photo and found it does not violate our guidelines.',
       );
+      // The owner learns their held photo is visible again.
+      expect(app.ts.inbox(user('u_author')).list().map((n) => [n.kind, n.message])).toEqual([['released', 'We reviewed your photo and it is now visible.']]);
       // A dismiss is a moderator decision: later rule hits on the same item are ignored.
       const late = await deliver(app.ts, actionBody({ effect: 'hold', item: { id: 'ph_1', typeId: 'T_photo' }, rule: 'needs review again' }));
       expect(late.body.outcome).toBe('ignored: moderator decision stands');
@@ -324,6 +414,17 @@ describe.each(storages)('TrustSafety with %s storage', (_name, makeStorage) => {
 });
 
 describe('sqlite storage', () => {
+  it('adds columns missing from tables an older version created', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE tskit_enforcements ("id" TEXT PRIMARY KEY, "ref" TEXT, "effect" TEXT)');
+    db.exec(`INSERT INTO tskit_enforcements (id, ref, effect) VALUES ('enf_old', 'post:p_1', 'remove')`);
+    const storage = sqliteStorage(db);
+    expect(storage.get('tskit_enforcements', 'enf_old')).toMatchObject({ ref: 'post:p_1', banked: null });
+    storage.update('tskit_enforcements', 'enf_old', { banked: { bank: 'knownBad', contentId: 3 } });
+    expect(storage.get('tskit_enforcements', 'enf_old')!.banked).toEqual({ bank: 'knownBad', contentId: 3 });
+  });
+
   it('rolls back library writes with the surrounding transaction', () => {
     const storage = sqliteStorage(':memory:');
     expect(() =>

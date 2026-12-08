@@ -26,11 +26,15 @@ export interface MediaApi extends Required<MediaHooks> {
   readonly hma: HmaClient;
   /**
    * Pre-publish gate: synchronous HMA lookup against the gate's banks only.
-   * With `ref`, a hold or block is recorded in the ledger (`by: 'gate'`) until a moderator decides.
+   * With `ref`, a hold or block is recorded in the ledger (`by: 'gate'`) until a moderator decides,
+   * and the item's owner is notified (`messages.gateHold` / `gateBlock`). The item must already
+   * load, so its owner is known: insert it (unpublished) before checking.
    */
   check(input: { bytes: Uint8Array; ref?: EntityRef; filename?: string }): Promise<GateResult>;
   /** Add bytes (or an entity's media, via `read`) to a configured bank. */
   addToBank(bankKey: string, target: EntityRef | Uint8Array, metadata?: { contentId?: string }): Promise<{ id?: number }>;
+  /** Remove content (by the HMA id `addToBank` returned) from a configured bank. */
+  removeFromBank(bankKey: string, contentId: number | string): Promise<unknown>;
   /** HMA bank name for a configured bank key (from the state file). */
   hmaName(bankKey: string): string;
   indexStatus(): Promise<unknown>;
@@ -79,12 +83,13 @@ export function hmaMedia(opts: MediaOptions = {}): (ts: AnyTrustSafety) => Media
           }
         }
         if (ref && result.verdict !== 'allow') {
-          ts.recordEnforcement({
+          await ts.recordEnforcement({
             ref,
             effect: `gate:${result.verdict}`,
             state: result.verdict === 'block' ? 'blocked' : 'held',
             by: 'gate',
             reason: result.error ? `media check failed: ${result.error}` : `matched ${result.banks.join(', ')}`,
+            notice: result.verdict === 'block' ? ts.messages.gateBlock : ts.messages.gateHold,
           });
         }
         return result;
@@ -101,6 +106,8 @@ export function hmaMedia(opts: MediaOptions = {}): (ts: AnyTrustSafety) => Media
         }
         return requireHma().addContent(hmaName(bankKey), bytes, contentId ? { content_id: contentId } : {});
       },
+
+      removeFromBank: (bankKey, contentId) => requireHma().removeContent(hmaName(bankKey), contentId),
 
       indexStatus: () => requireHma().indexStatus(),
     };

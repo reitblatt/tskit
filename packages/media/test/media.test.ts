@@ -13,6 +13,7 @@ let server: Server;
 let hmaUrl = '';
 const lookups: string[] = [];
 const added: { bank: string; bytes: string; metadata: string }[] = [];
+const deleted: string[] = [];
 let down = false;
 
 beforeAll(async () => {
@@ -22,6 +23,12 @@ beforeAll(async () => {
     const raw = Buffer.concat(chunks);
     const url = new URL(req.url!, 'http://hma');
     if (down) return res.writeHead(503).end('down');
+    const del = req.method === 'DELETE' && url.pathname.match(/^\/c\/bank\/([^/]+)\/content\/(\d+)$/);
+    if (del) {
+      deleted.push(`${decodeURIComponent(del[1]!)}:${del[2]}`);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ deleted: 1 }));
+    }
     const form = await new Request('http://x', { method: 'POST', body: raw, headers: { 'content-type': req.headers['content-type']! } }).formData();
     const bytes = Buffer.from(await (form.get('photo') as Blob).arrayBuffer()).toString();
     if (url.pathname === '/m/lookup') {
@@ -134,6 +141,21 @@ describe('media gate', () => {
     expect(effects).toEqual(['approve ph_9']);
   });
 
+  it('tells the owner about a hold or block, once', async () => {
+    const { ts } = setup();
+    await ts.media.check({ bytes: Buffer.from('KNOWN_BAD x'), ref: ts.ref('photo', 'ph_7') });
+    await ts.media.check({ bytes: Buffer.from('NEEDS_REVIEW x'), ref: ts.ref('photo', 'ph_6') });
+    await ts.media.check({ bytes: Buffer.from('benign'), ref: ts.ref('photo', 'ph_5') });
+    expect(ts.inbox(ts.ref('user', 'u1')).list().map((n) => [n.kind, n.ref, n.message])).toEqual([
+      ['gate:hold', 'photo:ph_6', 'We are reviewing your photo; until then only you can see it.'],
+      ['gate:block', 'photo:ph_7', 'We did not publish your photo: it matches content that is not allowed.'],
+    ]);
+    expect(ts.enforcementsFor(ts.ref('user', 'u1')).map((e) => [e.ref, e.label, e.canAppeal])).toEqual([
+      ['photo:ph_6', 'Held for review on upload', false],
+      ['photo:ph_7', 'Blocked on upload', false],
+    ]);
+  });
+
   it('a moderator action replaces a gate block', async () => {
     const { ts } = setup();
     const ref = ts.ref('photo', 'ph_8');
@@ -149,9 +171,22 @@ describe('bank effects', () => {
     const { ts, effects } = setup();
     added.length = 0;
     const res = await deliver(ts as never, actionBody({ effect: 'ban', item: { id: 'ph_1', typeId: 'T_photo' }, moderator: true }));
-    expect(res.body.outcome).toBe('applied ban');
+    expect(res.body.outcome).toBe('applied ban; banked in knownBad');
     expect(added).toEqual([{ bank: 'KNOWN_BAD', bytes: 'bytes-of-ph_1', metadata: '{"content_id":"photo:ph_1"}' }]);
     expect(effects).toEqual(['remove ph_1']);
+  });
+
+  it('an accepted appeal removes the banked image from HMA', async () => {
+    const { ts, effects } = setup();
+    added.length = 0;
+    deleted.length = 0;
+    await deliver(ts as never, actionBody({ effect: 'ban', item: { id: 'ph_3', typeId: 'T_photo' }, moderator: true }));
+    const enf = ts.enforcementsFor(ts.ref('user', 'u1')).find((e) => e.ref === 'photo:ph_3')!;
+    const appeal = await ts.appeal({ user: ts.ref('user', 'u1'), enforcementId: enf.id, reason: 'mine' });
+    const res = await deliver(ts as never, JSON.stringify({ appealDecision: 'ACCEPT', appealId: appeal.id, item: { id: 'ph_3', typeId: 'T_photo' }, custom: {} }));
+    expect(res.body.outcome).toBe('appeal accepted; reversed; removed from knownBad');
+    expect(deleted).toEqual([`KNOWN_BAD:${added.length}`]);
+    expect(effects).toEqual(['remove ph_3']);
   });
 
   it('a failed add-to-bank answers 500 so Coop retries', async () => {

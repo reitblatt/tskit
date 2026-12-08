@@ -26,6 +26,11 @@ export function sqliteStorage(dbOrPath: DatabaseSync | string): Storage & { db: 
       return `${quote(name)} ${sqlType}${name === 'id' ? ' PRIMARY KEY' : ''}`;
     });
     db.exec(`CREATE TABLE IF NOT EXISTS ${table} (${cols.join(', ')})`);
+    // Tables created by an older version: add the columns it didn't have.
+    const have = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name));
+    for (const [name, type] of Object.entries(columns)) {
+      if (!have.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${quote(name)} ${type === 'int' || type === 'bool' ? 'INTEGER' : 'TEXT'}`);
+    }
     for (const idx of indexes) {
       db.exec(`CREATE INDEX IF NOT EXISTS ${table}_${idx.join('_')} ON ${table} (${idx.map(quote).join(', ')})`);
     }

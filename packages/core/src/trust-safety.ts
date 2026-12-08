@@ -94,8 +94,12 @@ export interface TrustSafetyOptions<M = undefined> {
 
 export interface MediaHooks {
   /** Add the item's media to an HMA bank (`bank:` actions). */
-  addToBank?: (bankKey: string, ref: EntityRef) => Promise<unknown>;
+  addToBank?: (bankKey: string, ref: EntityRef) => Promise<{ id?: number | string } | unknown>;
+  /** Take banked content out again (an appeal reversed the decision that banked it). */
+  removeFromBank?: (bankKey: string, contentId: number | string) => Promise<unknown>;
 }
+
+const GATE_LABELS: Record<string, string> = { 'gate:block': 'Blocked on upload', 'gate:hold': 'Held for review on upload' };
 
 export interface EnforcementView {
   id: string;
@@ -507,10 +511,20 @@ export class TrustSafety<M = undefined> {
   }
 
   /** Strike thresholds and author actions name the content item; act on its creator when the action is for users. */
-  #targetFor(action: ActionConfig, event: ModerationEvent): EntityRef {
+  async #targetFor(action: ActionConfig, event: ModerationEvent): Promise<EntityRef> {
+    if (action.target === 'creator' && this.config.entities[event.ref.entity]?.kind === 'content') {
+      if (event.creator?.entity === this.userEntity) return event.creator;
+      const owner = await this.ownerOf(event.ref).catch(() => null);
+      if (owner) return makeRef(this.userEntity, owner);
+    }
     if (action.on.includes(event.ref.entity)) return event.ref;
     if (event.creator && action.on.includes(event.creator.entity)) return event.creator;
     return event.ref;
+  }
+
+  #isDeleted(ref: EntityRef, data: EntityData): boolean {
+    const field = this.config.entities[ref.entity]?.roles?.isDeleted;
+    return Boolean(field && data[field]);
   }
 
   #active(refKey: string): EnforcementRow[] {
@@ -521,7 +535,7 @@ export class TrustSafety<M = undefined> {
     const effect = event.effect;
     const action = effect ? this.config.actions[effect] : undefined;
     if (!effect || !action) return `ignored: unknown effect ${effect ?? '(none)'}`;
-    const target = this.#targetFor(action, event);
+    const target = await this.#targetFor(action, event);
     const refKey = formatRef(target);
     // Coop sends no ordering information: a rule firing late must not undo a human decision.
     if (event.by === 'rule' && this.storage.find('tskit_enforcements', { ref: refKey, by: 'moderator' }).length) {
@@ -529,16 +543,23 @@ export class TrustSafety<M = undefined> {
     }
     const data = await this.load(target);
     if (!data) return 'ignored: unknown item';
-    const existing = action.state || action.undo ? this.#active(refKey).find((e) => e.effect === effect) : undefined;
+    // Deletion by the owner is final: a decision arriving afterwards has nothing to act on.
+    if (this.#isDeleted(target, data)) return 'ignored: deleted by its owner';
+    const active = this.#active(refKey);
+    const existing = action.state || action.undo ? active.find((e) => e.effect === effect) : undefined;
+    // The gate already told the owner; Coop's rules matching the same bank shouldn't tell them again.
+    const gated = event.by !== 'moderator' && active.some((e) => e.by === 'gate');
     const subject =
       this.config.entities[target.entity]!.kind === 'user'
         ? target.id
         : (event.creator?.entity === this.userEntity ? event.creator.id : null) ?? (await this.ownerOf(target, data));
 
-    if (action.bank) {
+    let banked: EnforcementRow['banked'] = existing?.banked ?? null;
+    if (action.bank && !banked) {
       const addToBank = (this.media as MediaHooks | undefined)?.addToBank;
       if (!addToBank) throw new Error(`action '${effect}' banks media but no media plugin is configured`);
-      await addToBank(action.bank, target);
+      const res = (await addToBank(action.bank, target)) as { id?: number | string } | undefined;
+      banked = { bank: action.bank, contentId: res?.id ?? null };
     }
     await this.#runEffect(effect, { ref: target, event, reversal: false });
     if (action.then) await this.#runEffect(action.then, { ref: target, event, reversal: false });
@@ -555,12 +576,13 @@ export class TrustSafety<M = undefined> {
       subject,
       state: action.state ?? null,
       appealable: isAppealable(action),
+      banked,
       createdAt: nowIso(),
       reversedAt: null,
     };
     const policies = this.#policyNames(event.policies);
     const notice =
-      !existing && subject && action.message !== false
+      !existing && !gated && subject && action.message !== false
         ? render(action.message ?? this.messages.decision, {
             actor: event.by === 'moderator' ? this.messages.actorModerator : this.messages.actorAutomated,
             target: await this.#describe(target, 'own', data),
@@ -584,7 +606,8 @@ export class TrustSafety<M = undefined> {
     });
     this.#emit('decision.applied', { event, ref: target, enforcement, isNew: !existing });
     for (const report of resolved) this.#emit('report.resolved', { report, event });
-    return existing ? `already applied ${effect}` : `applied ${effect}`;
+    if (existing) return `already applied ${effect}`;
+    return `applied ${effect}${banked ? `; banked in ${banked.bank}` : ''}${gated && subject && action.message !== false ? '; owner already notified by the gate' : ''}`;
   }
 
   async #applyDismiss(event: ModerationEvent): Promise<string> {
@@ -597,8 +620,11 @@ export class TrustSafety<M = undefined> {
       if (undo && data) await this.#runEffect(undo, { ref: event.ref, event, enforcement: hold, reversal: true });
     }
     const reported = await this.#describe(event.ref, 'other', data);
+    const owner = holds.find((h) => h.subject)?.subject ?? null;
+    const released = owner && data ? render(this.messages.released, { target: await this.#describe(event.ref, 'own', data) }) : null;
     const resolved = this.storage.transaction(() => {
       for (const hold of holds) this.storage.update('tskit_enforcements', hold.id, { reversedAt: nowIso() });
+      if (released) this.notify(makeRef(this.userEntity, owner!), { kind: 'released', message: released, ref: refKey });
       this.storage.insert('tskit_enforcements', {
         id: newId('enf'),
         ref: refKey,
@@ -628,13 +654,22 @@ export class TrustSafety<M = undefined> {
     const ref = parseRef(enforcement.ref)!;
     const accepted = event.appeal!.decision === 'accept';
     if (accepted && !enforcement.reversedAt) {
+      if (enforcement.banked?.contentId != null) {
+        const removeFromBank = (this.media as MediaHooks | undefined)?.removeFromBank;
+        if (!removeFromBank) throw new Error(`enforcement ${enforcement.id} banked media but no media plugin is configured`);
+        await removeFromBank(enforcement.banked.bank, enforcement.banked.contentId);
+      }
       const undo = this.config.actions[enforcement.effect]?.undo;
       if (undo) await this.#runEffect(undo, { ref, event, enforcement, reversal: true });
     }
     const target = await this.#describe(ref, 'own');
     const decided = this.storage.transaction(() => {
       const now = nowIso();
-      if (accepted && !enforcement.reversedAt) this.storage.update('tskit_enforcements', enforcement.id, { reversedAt: now });
+      if (accepted && !enforcement.reversedAt) {
+        this.storage.update('tskit_enforcements', enforcement.id, { reversedAt: now });
+        // An accepted appeal is a moderator decision: it also lifts what the upload gate did.
+        for (const e of this.#active(enforcement.ref)) if (e.by === 'gate') this.storage.update('tskit_enforcements', e.id, { reversedAt: now });
+      }
       this.storage.update('tskit_appeals', appeal.id, { status: accepted ? 'accepted' : 'rejected', decidedAt: now });
       this.notify(makeRef(this.userEntity, appeal.user), {
         kind: accepted ? 'appeal_accepted' : 'appeal_rejected',
@@ -645,7 +680,7 @@ export class TrustSafety<M = undefined> {
       return this.storage.get('tskit_appeals', appeal.id)!;
     });
     this.#emit('appeal.decided', { appeal: decided, enforcement: this.storage.get('tskit_enforcements', enforcement.id)!, event });
-    return accepted ? 'appeal accepted; reversed' : 'appeal rejected';
+    return accepted ? `appeal accepted; reversed${enforcement.banked?.contentId != null && !enforcement.reversedAt ? `; removed from ${enforcement.banked.bank}` : ''}` : 'appeal rejected';
   }
 
   /**
@@ -697,7 +732,7 @@ export class TrustSafety<M = undefined> {
       ref: e.ref,
       entity: parseRef(e.ref)!.entity,
       effect: e.effect,
-      label: action?.label ?? action?.name ?? e.effect,
+      label: action?.label ?? action?.name ?? GATE_LABELS[e.effect] ?? e.effect,
       state: e.state,
       policies: e.policies.map((p) => p.name ?? p.id),
       reason: e.reason,
@@ -771,8 +806,23 @@ export class TrustSafety<M = undefined> {
     }));
   }
 
-  /** Record a decision made outside Coop (e.g. the media gate). */
-  recordEnforcement(input: { ref: EntityRef; effect: string; state?: string; by?: EnforcementRow['by']; policies?: EnforcementRow['policies']; reason?: string }): EnforcementRow {
+  /**
+   * Record a decision made outside Coop (e.g. the media gate). `subject` defaults to the item's
+   * owner; `notice` (placeholder {target}) is sent to them as a notification of kind `effect`.
+   */
+  async recordEnforcement(input: {
+    ref: EntityRef;
+    effect: string;
+    state?: string;
+    by?: EnforcementRow['by'];
+    policies?: EnforcementRow['policies'];
+    reason?: string;
+    subject?: string | null;
+    notice?: string | false;
+  }): Promise<EnforcementRow> {
+    const data = input.subject === undefined || input.notice ? await this.load(input.ref).catch(() => null) : null;
+    const subject = input.subject !== undefined ? input.subject : data ? await this.ownerOf(input.ref, data) : null;
+    const message = input.notice && subject ? render(input.notice, { target: await this.#describe(input.ref, 'own', data) }) : null;
     const row: EnforcementRow = {
       id: newId('enf'),
       ref: formatRef(input.ref),
@@ -782,13 +832,16 @@ export class TrustSafety<M = undefined> {
       by: input.by ?? 'gate',
       actor: null,
       reason: input.reason ?? null,
-      subject: null,
+      subject,
       state: input.state ?? null,
       appealable: false,
       createdAt: nowIso(),
       reversedAt: null,
     };
-    this.storage.insert('tskit_enforcements', row);
+    this.storage.transaction(() => {
+      this.storage.insert('tskit_enforcements', row);
+      if (message) this.notify(makeRef(this.userEntity, subject!), { kind: input.effect, message, ref: row.ref });
+    });
     return row;
   }
 

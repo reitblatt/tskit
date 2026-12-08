@@ -44,6 +44,8 @@ export interface EnforcementRow {
   subject: string | null;
   state: string | null;
   appealable: boolean;
+  /** HMA content this decision added to a bank, removed again if the decision is reversed on appeal. */
+  banked?: { bank: string; contentId: number | string | null } | null;
   createdAt: string;
   reversedAt: string | null;
 }
@@ -133,7 +135,7 @@ export const SCHEMA: { [T in TableName]: { columns: Record<keyof Tables[T] & str
   tskit_enforcements: {
     columns: {
       id: 'text', ref: 'text', effect: 'text', coopActionId: 'text', policies: 'json', by: 'text', actor: 'text', reason: 'text',
-      subject: 'text', state: 'text', appealable: 'bool', createdAt: 'text', reversedAt: 'text',
+      subject: 'text', state: 'text', appealable: 'bool', banked: 'json', createdAt: 'text', reversedAt: 'text',
     },
     indexes: [['ref'], ['subject']],
   },

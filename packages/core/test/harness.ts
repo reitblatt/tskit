@@ -43,6 +43,7 @@ export const config = defineConfig({
     hold: { name: 'Hold photo', on: ['photo'], review: true, state: 'held', undo: 'approve', message: false },
     approve: { name: 'Approve photo', on: ['photo'], message: false },
     ban: { name: 'Remove and ban image', on: ['photo'], strikes: true, bank: 'knownBad', then: 'remove', undo: 'restore', state: 'removed' },
+    suspendUploader: { name: 'Suspend uploader', on: ['photo', 'user'], target: 'creator', undo: 'unsuspend', state: 'suspended' },
   },
   banks: { knownBad: { name: 'Known bad' } },
   notifications: { links: { appeal: '/account', reports: '/reports' } },
@@ -55,7 +56,7 @@ export const state: TrustSafetyState = {
   publicSigningKey: publicKeyPem,
   itemTypes: { user: 'T_user', post: 'T_post', comment: 'T_comment', photo: 'T_photo' },
   policies: { spam: 'P_spam', harassment: 'P_harassment' },
-  actions: { remove: 'A_remove', suspend: 'A_suspend', warn: 'A_warn', hold: 'A_hold', approve: 'A_approve', ban: 'A_ban' },
+  actions: { remove: 'A_remove', suspend: 'A_suspend', warn: 'A_warn', hold: 'A_hold', approve: 'A_approve', ban: 'A_ban', suspendUploader: 'A_suspendUploader' },
   banks: { knownBad: { id: '1', name: 'Known bad', hmaName: 'COOP_ORG1_KNOWN_BAD' } },
   queues: {},
   rules: {},
@@ -82,12 +83,13 @@ export const coopError = (status: number) =>
 export function makeApp(opts: { storage?: Storage; overrides?: Partial<TrustSafetyOptions<unknown>> } = {}) {
   const db = {
     users: new Map<string, { username: string; suspended?: boolean }>(),
-    posts: new Map<string, { title: string; body: string; author: string; removed?: boolean }>(),
+    posts: new Map<string, { title: string; body: string; author: string; removed?: boolean; deleted?: boolean }>(),
     comments: new Map<string, { body: string; author: string; post: string }>(),
     photos: new Map<string, { caption: string; owner: string; status: string }>(),
   };
   const effectLog: string[] = [];
   const banked: string[] = [];
+  const unbanked: string[] = [];
   const record = (name: string, apply?: (ctx: EffectContext) => void) => (ctx: EffectContext) => {
     effectLog.push(`${name} ${ctx.ref.entity}:${ctx.ref.id}`);
     apply?.(ctx);
@@ -131,6 +133,10 @@ export function makeApp(opts: { storage?: Storage; overrides?: Partial<TrustSafe
     media: () => ({
       addToBank: async (bank: string, ref: { id: string }) => {
         banked.push(`${bank}:${ref.id}`);
+        return { id: 40 + banked.length };
+      },
+      removeFromBank: async (bank: string, contentId: number | string) => {
+        unbanked.push(`${bank}:${contentId}`);
       },
     }),
     ...opts.overrides,
@@ -142,7 +148,7 @@ export function makeApp(opts: { storage?: Storage; overrides?: Partial<TrustSafe
   db.comments.set('c_1', { body: 'first', author: 'u_rep', post: 'p_1' });
   db.comments.set('c_2', { body: 'rude', author: 'u_author', post: 'p_1' });
   db.photos.set('ph_1', { caption: 'sunset', owner: 'u_author', status: 'published' });
-  return { ts, db, coop, effectLog, banked };
+  return { ts, db, coop, effectLog, banked, unbanked };
 }
 
 /** Builds an action webhook body the way Coop's ActionPublisher does. */

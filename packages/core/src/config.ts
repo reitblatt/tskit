@@ -45,6 +45,11 @@ export interface ActionConfig {
   on: string[];
   /** Adds a user strike to the content's creator. */
   strikes?: boolean;
+  /**
+   * `'creator'`: applied to a content item, the effect acts on the item's creator (e.g. a
+   * "Suspend uploader" action offered on photo jobs). Default `'item'`.
+   */
+  target?: 'item' | 'creator';
   /** Effect run when an appeal against this action is accepted (or a dismiss lifts a review hold). */
   undo?: string;
   /** Effect run after this one (e.g. `ban` → bank → `remove`). */
@@ -130,6 +135,11 @@ export interface Messages {
   actorModerator: string;
   actorAutomated: string;
   noPolicy: string;
+  /** Media gate notices to the owner. Placeholder: {target}. */
+  gateBlock: string;
+  gateHold: string;
+  /** A moderator dismissed an item that was held for review. Placeholder: {target}. */
+  released: string;
 }
 
 export interface TrustSafetyConfig {
@@ -234,6 +244,9 @@ export function validateConfig(config: TrustSafetyConfig): void {
     for (const e of action.on) if (!entityKeys.has(e)) problems.push(`actions.${key}.on: unknown entity '${e}'`);
     if (action.then === key) problems.push(`actions.${key}.then: cannot chain to itself`);
     if (action.bank && !bankKeys.has(action.bank)) problems.push(`actions.${key}.bank: unknown bank '${action.bank}'`);
+    if (action.target === 'creator' && !action.on.some((e) => config.entities[e]?.kind === 'user')) {
+      problems.push(`actions.${key}.target: 'creator' needs the user entity in \`on\``);
+    }
   }
   for (const rule of config.rules ?? []) {
     for (const effect of rule.do) if (!actionKeys.has(effect)) problems.push(`rules['${rule.name}'].do: unknown action '${effect}'`);
