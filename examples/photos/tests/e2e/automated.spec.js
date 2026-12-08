@@ -1,6 +1,6 @@
 // Automated outcomes: no moderator involved.
 import { test, expect } from '@playwright/test';
-import { signup, upload, images, expectMyStatus, expectNotification, expectWebhook, photoDebug, runId } from './helpers.js';
+import { signup, upload, images, expectMyStatus, expectNotification, expectWebhook, photoDebug, runId, mod, photo } from './helpers.js';
 
 test('benign upload is published and publicly visible', async ({ page, browser, request }) => {
   await signup(page, 'benign');
@@ -13,9 +13,14 @@ test('benign upload is published and publicly visible', async ({ page, browser, 
   expect((await anon.request.get(`/p/${id}/image`)).status()).toBe(200);
   await anon.close();
 
-  // The gate checked it and let it through. Coop sends no "all clear", so the best we can
-  // assert is that no decision came back within a few seconds.
-  await page.waitForTimeout(5_000);
+  // The gate checked it and let it through. Coop sends no "all clear", so wait until its
+  // rule-execution history shows every configured rule evaluated and none matched: only then
+  // is "no webhook" a result rather than "not yet".
+  const rules = mod.config.rules.map((r) => r.name).sort();
+  await expect
+    .poll(async () => [...new Set((await mod.ruleExecutions(photo(id))).map((e) => e.ruleName))].sort(), { timeout: 60_000, intervals: [1000, 2000] })
+    .toEqual(rules);
+  expect((await mod.ruleExecutions(photo(id))).filter((e) => e.passed)).toEqual([]);
   expect(await photoDebug(request, id)).toMatchObject({ status: 'published', gate: { verdict: 'allow', banks: [] }, webhooks: [] });
 });
 

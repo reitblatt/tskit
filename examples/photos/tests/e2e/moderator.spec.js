@@ -1,7 +1,7 @@
 // Moderator decisions made in Coop's real review console (localhost:3000) flow back to the app.
 import { test, expect } from '@playwright/test';
 import {
-  signup, upload, images, myPhoto, expectMyStatus, expectNotification, expectWebhook, runId, photo, mod, consolePage,
+  signup, upload, images, myPhoto, expectMyStatus, expectNotification, expectWebhook, runId, photo, mod, consolePage, photoDebug,
 } from './helpers.js';
 
 test.beforeEach(async () => {
@@ -106,7 +106,7 @@ test('user report -> moderator removes and suspends the uploader in Coop', async
   await expect(page.getByTestId('upload-suspended')).toBeVisible();
 });
 
-test('moderator "remove and ban" adds the image to the HMA bank; re-uploads are then blocked', async ({ page, browser, request }) => {
+test('moderator "remove and ban" adds the image to the HMA bank; re-uploads are then blocked; an accepted appeal un-banks it', async ({ page, browser, request }) => {
   test.setTimeout(8 * 60_000);
   const tag = runId();
   await signup(page, 'ban');
@@ -133,4 +133,19 @@ test('moderator "remove and ban" adds the image to the HMA bank; re-uploads are 
   const blockedId = await upload(other, altered, 'look what I found');
   await expectMyStatus(other, blockedId, 'blocked', 1_000);
   await expectNotification(other, blockedId, 'gate:block', 1_000);
+
+  // The uploader appeals the ban and the moderator accepts: the photo is restored and its
+  // image is taken out of the HMA bank again (which also keeps the shared bank clean).
+  const { banked } = await photoDebug(request, id);
+  expect(banked).toEqual([{ bank: 'knownBad', contentId: expect.any(Number), reversed: false }]);
+  await page.goto('/me');
+  const card = myPhoto(page, id);
+  await card.locator('textarea[name=reason]').fill('It is my own photo');
+  await card.getByRole('button', { name: 'Submit appeal' }).click();
+  await expect(card.locator('.ts-appeal-status')).toHaveText(/pending|submitted/);
+  await mod.decideAppeal(photo(id), 'accept', { timeoutMs: 90_000 });
+  await expectWebhook(request, id, { kind: 'appeal', outcome: 'appeal accepted; reversed; removed from knownBad' });
+  await expectMyStatus(page, id, 'published');
+  const content = await fetch(`${mod.config.hma.url}/c/bank/${mod.state.banks.knownBad.hmaName}/content/${banked[0].contentId}`);
+  expect(content.status).toBe(404);
 });
