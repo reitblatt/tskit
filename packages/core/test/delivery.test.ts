@@ -331,6 +331,18 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       expect(app.ts.status({ entity: 'photo', id: 'ph_1' }).state).toBe('published');
     });
 
+    it('an API-key action (no actorEmail, no rules) repeated on an unchanged item after a reversal is applied again', async () => {
+      const app = setup();
+      // Coop's REST /actions with an API key: no actorEmail; rules [] like a strike threshold.
+      const body = actionBody({ effect: 'remove', item: post });
+      expect(JSON.parse(body)).toMatchObject({ rules: [] });
+      expect(JSON.parse(body).actorEmail).toBeUndefined();
+      await deliver(app.ts, body);
+      await appealAccepted(app, post, 'remove');
+      expect((await deliver(app.ts, body)).body.outcome).toBe('applied remove');
+      expect(app.ts.status(postRef).state).toBe('removed');
+    });
+
     it('refused bodies are reported through webhook.refused and the log', async () => {
       const warnings: string[] = [];
       const app = setup({ log: { info() {}, warn: (m: string) => void warnings.push(m), error() {} } });

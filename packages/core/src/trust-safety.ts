@@ -699,11 +699,13 @@ export class TrustSafety<M = undefined> {
     // A byte-identical body is the same decision (a retry, or a replay: Coop's signature has no timestamp).
     const same = this.storage.find('tskit_enforcements', { ref: refKey }).filter((e) => e.eventHashes?.includes(row.hash));
     if (same.some((e) => !e.reversedAt)) return `${DUPLICATE}: already applied ${effect}`;
-    // Rules fire once per submitted version, so a rule's body re-applied after it was reversed (on
-    // appeal, by a dismiss, by a later decision) needs a newer version of the item. A moderator can
-    // legitimately make the same decision again on an unchanged item, and Coop's body for it is
-    // byte-identical, so moderator bodies are applied (the replay risk is in the design, R3).
-    if (event.by !== 'moderator' && same.length && !same.some((e) => submitted > reversedSeqOf(e))) {
+    // Rules fire once per submitted version, so a rule's body (it names the rules that fired)
+    // re-applied after it was reversed (on appeal, by a dismiss, by a later decision) needs a newer
+    // version of the item. Anything else can legitimately be decided again on an unchanged item
+    // with a byte-identical body: a moderator, a REST /actions call with an API key (no
+    // actorEmail), a strike threshold (Coop's body for it looks the same as an API call). Those are
+    // applied (the replay risk is in the design, R3).
+    if (event.by === 'rule' && same.length && !same.some((e) => submitted > reversedSeqOf(e))) {
       return this.#refuse(event, row, 'this decision was reversed');
     }
 
