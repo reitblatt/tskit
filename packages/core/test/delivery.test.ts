@@ -74,6 +74,37 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
         'ignored: moderator decision stands',
       );
     });
+
+    it('a rule hit on an edited version that arrives while the version is still being sent applies', async () => {
+      const app = setup();
+      await submitted(app, postRef);
+      await deliver(app.ts, ignoreBody(post));
+      let release!: () => void;
+      const submitItems = app.coop.submitItems.bind(app.coop);
+      // Coop answers /items/async after queueing; its rules can call back before the answer arrives.
+      app.coop.submitItems = async (input) => {
+        await new Promise<void>((r) => (release = r));
+        return submitItems(input);
+      };
+      app.db.posts.get('p_1')!.body = 'free-crypto-giveaway';
+      app.ts.submit(postRef);
+      const drained = app.ts.outbox.drain();
+      await sleep(5);
+      expect((await deliver(app.ts, actionBody({ effect: 'remove', item: post, rule: 'Scam phrase' }))).body.outcome).toBe('applied remove');
+      release();
+      await drained;
+    });
+
+    it("an Ignore on the user holds back strike actions from posts Coop had before it, not from later ones", async () => {
+      const app = setup();
+      await submitted(app, postRef);
+      await deliver(app.ts, ignoreBody({ id: 'u_author', typeId: 'T_user' }));
+      const strikes = actionBody({ effect: 'suspend', item: post, rule: 'Strikes' });
+      expect((await deliver(app.ts, strikes)).body.outcome).toBe('ignored: moderator decision stands');
+      await submitted(app, postRef);
+      expect((await deliver(app.ts, strikes)).body.outcome).toBe('applied suspend');
+      expect(app.db.users.get('u_author')!.suspended).toBe(true);
+    });
   });
 
   describe('dedupe and replay', () => {

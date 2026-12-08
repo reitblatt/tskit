@@ -615,9 +615,12 @@ export class TrustSafety<M = undefined> {
     return this.storage.find('tskit_enforcements', { ref: refKey, reversedAt: null }, { orderBy: 'createdAt' });
   }
 
-  /** Sequence number of the item's latest version Coop has accepted (0 if none is known). */
-  #lastSubmission(ref: EntityRef): number {
-    return this.storage.find('tskit_outbox', { key: `item:${formatRef(ref)}`, status: 'done' }, { orderBy: 'seq', desc: true, limit: 1 })[0]?.seq ?? 0;
+  /**
+   * The item's latest version Coop may have: delivered, or handed to Coop at least once (Coop
+   * can run rules on it before answering). Undefined if none is known.
+   */
+  #lastSubmitted(ref: EntityRef): OutboxRow | undefined {
+    return this.outbox.lastSent(`item:${formatRef(ref)}`);
   }
 
   #reverse(e: EnforcementRow): void {
@@ -635,7 +638,7 @@ export class TrustSafety<M = undefined> {
     const target = await this.#targetFor(action, event);
     if (!target) return `ignored: ${effect} is for users, and neither Coop nor the item names one`;
     const refKey = formatRef(target);
-    const submitted = this.#lastSubmission(event.ref);
+    const submitted = this.#lastSubmitted(event.ref)?.seq ?? 0;
 
     // A byte-identical body is the same decision (a retry, or a replay: Coop's signature has no timestamp).
     const same = this.storage.find('tskit_enforcements', { ref: refKey }).filter((e) => e.eventHashes?.includes(row.hash));
