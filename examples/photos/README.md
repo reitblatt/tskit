@@ -2,7 +2,7 @@
 
 A small Express + SQLite photo-sharing app with trust & safety wired **directly** to ROOST tools
 (no shared library): HMA for perceptual-hash matching, Coop for rules, review, actions, strikes,
-reports and appeals. See `INTEGRATION_LOG.md` (what it took) and `FINDINGS.md` (summary).
+reports and appeals. See `INTEGRATION_LOG.md` (what it took, with evidence).
 
 ## Prerequisites
 - Node 24, pnpm 11

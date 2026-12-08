@@ -331,3 +331,12 @@ uploads 20 photos in a minute"), which Coop's per-item rules can't express well.
 Requires building the 3.9 GB CLIP HMA image and restarting HMA with `HMA_CLIP_ENABLED` on Coop; out
 of scope (can't restart shared services). PDQ handled the "slightly altered copy" case
 (brightness -8 %, noise, JPEG q70 re-encode: PDQ Hamming distance 2-4 of 256 bits, vs ~120 between unrelated images; HMA default threshold is 31).
+
+## 7. Final state
+- `pnpm test:e2e`: 11/11 passing against real app + Coop (API, worker, review UI) + HMA, 2.5 min
+  (the ban test is ~2 min of it, waiting for HMA's index).
+- Total effort: roughly 9-10 h equivalent; biggest sinks were Coop configuration discovery (1.1,
+  2.1), the silent HMA media-fetch failure (2.8), the rootless browser setup (4.1) and the review
+  console's job selection behaviour in tests (4.3).
+- `FINDINGS.md` was not written: the agent tool refused to create a report file from a subagent,
+  so the structured findings were delivered in the hand-off report instead.
