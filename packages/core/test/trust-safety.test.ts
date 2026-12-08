@@ -104,14 +104,15 @@ describe.each(storages)('TrustSafety with %s storage', (_name, makeStorage) => {
       }
     });
 
-    it('dedupes a byte-identical redelivery but still answers 200', async () => {
+    it('dedupes a byte-identical redelivery of an action but still answers 200', async () => {
       const app = setup();
       const body = actionBody({ effect: 'warn', item: post, moderator: true });
       expect((await deliver(app.ts, body)).body.outcome).toBe('applied warn');
-      expect((await deliver(app.ts, body)).body).toMatchObject({ ok: true, duplicate: true });
+      expect((await deliver(app.ts, body)).body).toMatchObject({ ok: true, duplicate: true, outcome: 'duplicate: already applied warn' });
       expect(app.effectLog).toEqual(['warn post:p_1']);
       expect(app.ts.inbox(user('u_author')).list()).toHaveLength(1);
-      expect(app.ts.webhookEvents()).toHaveLength(1);
+      // Both deliveries are on record.
+      expect(app.ts.webhookEvents()).toHaveLength(2);
     });
 
     it('dedupes concurrent identical deliveries', async () => {
@@ -131,7 +132,7 @@ describe.each(storages)('TrustSafety with %s storage', (_name, makeStorage) => {
       expect(app.ts.enforcementsFor(user('u_author'))).toHaveLength(1);
     });
 
-    it('ordering guard: a rule never overrides a moderator decision', async () => {
+    it('ordering guard: a rule hit on a version a moderator already ruled on is ignored', async () => {
       const app = setup();
       const photo = { id: 'ph_1', typeId: 'T_photo' };
       await deliver(app.ts, actionBody({ effect: 'approve', item: photo, moderator: true }));
@@ -293,7 +294,7 @@ describe.each(storages)('TrustSafety with %s storage', (_name, makeStorage) => {
       );
       // The owner learns their held photo is visible again.
       expect(app.ts.inbox(user('u_author')).list().map((n) => [n.kind, n.message])).toEqual([['released', 'We reviewed your photo and it is now visible.']]);
-      // A dismiss is a moderator decision: later rule hits on the same item are ignored.
+      // A dismiss is a moderator decision: a late rule hit on the version they reviewed is ignored.
       const late = await deliver(app.ts, actionBody({ effect: 'hold', item: { id: 'ph_1', typeId: 'T_photo' }, rule: 'needs review again' }));
       expect(late.body.outcome).toBe('ignored: moderator decision stands');
     });
@@ -386,10 +387,7 @@ describe.each(storages)('TrustSafety with %s storage', (_name, makeStorage) => {
         'Your appeal was accepted and your post "Cheap watches" has been restored.',
       );
       expect(decided).toEqual(['accepted']);
-      // Same decision delivered again later (outside the dedupe window) is a no-op.
-      app.ts.storage.transaction(() => {
-        for (const e of app.ts.webhookEvents()) app.ts.storage.update('tskit_webhook_events', e.id, { receivedAt: 0 });
-      });
+      // The same decision delivered again, at any time, is a no-op.
       expect((await deliver(app.ts, body)).body.outcome).toBe('already accepted');
       expect(app.effectLog).toHaveLength(2);
     });

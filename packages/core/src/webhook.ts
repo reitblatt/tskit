@@ -63,7 +63,7 @@ export function classifyPayload(body: unknown): PayloadShape {
 export type DecisionSource = 'moderator' | 'rule' | 'strikes';
 
 export interface ModerationEvent {
-  /** Body hash + received-time bucket. */
+  /** `Coop-Delivery-Id`, or body hash + receive time. */
   id: string;
   kind: 'action' | 'dismiss' | 'appeal';
   effect?: string;
@@ -147,12 +147,11 @@ export function normalizePayload(body: unknown, ctx: NormalizeContext): Moderati
   return null;
 }
 
-export const DEDUPE_WINDOW_MS = 10 * 60_000;
-
 export function bodyHash(rawBody: Uint8Array): string {
   return createHash('sha256').update(rawBody).digest('hex');
 }
 
-export function eventIdFor(hash: string, receivedAt: number, windowMs = DEDUPE_WINDOW_MS): string {
-  return `${hash.slice(0, 24)}.${Math.floor(receivedAt / windowMs)}`;
+/** Event id when Coop sends no `Coop-Delivery-Id`: body hash + receive time. */
+export function eventIdFor(hash: string, receivedAt: number): string {
+  return `${hash.slice(0, 24)}.${receivedAt.toString(36)}`;
 }

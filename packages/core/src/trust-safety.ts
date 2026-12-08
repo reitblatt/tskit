@@ -2,6 +2,7 @@ import { createPublicKey, type KeyObject } from 'node:crypto';
 
 import {
   type ActionConfig,
+  ConfigError,
   isAppealable,
   type Messages,
   type TrustSafetyConfig,
@@ -24,11 +25,11 @@ import {
   type ReportRow,
   type Storage,
   type WebhookEventRow,
+  whenIdle,
 } from './storage.js';
 import {
   bodyHash,
   classifyPayload,
-  DEDUPE_WINDOW_MS,
   eventIdFor,
   type ModerationEvent,
   normalizePayload,
@@ -81,16 +82,32 @@ export interface TrustSafetyOptions<M = undefined> {
   };
   /** Display name of an entity in user-facing messages, e.g. `user: (u) => '@' + u.username`. */
   describe?: Record<string, (data: EntityData) => string | undefined>;
-  /** Whether a user may report an item (e.g. only what they can see). Default: anything that loads. */
-  canReport?: (input: { reporter: EntityRef; target: EntityRef; data: EntityData }) => MaybePromise<boolean>;
+  /**
+   * Whether a user may report an item: only what they can see. Required, so hidden items can't
+   * be probed through the report API (a refused report answers like a missing item).
+   */
+  canReport: (input: { reporter: EntityRef; target: EntityRef; data: EntityData }) => MaybePromise<boolean>;
+  /**
+   * Whether a signed-in user other than the owner may learn an item's moderation state
+   * (`GET /tskit/api/status/:ref`). Default: only the owner.
+   */
+  canView?: (input: { viewer: EntityRef; target: EntityRef; data: EntityData }) => MaybePromise<boolean>;
   /** URL Coop, HMA and moderators fetch a media field from. */
   mediaUrl?: MediaUrlFn;
   media?: (ts: AnyTrustSafety) => M;
   /** Override the REST client (tests). */
   coop?: Pick<CoopClient, 'submitItems' | 'submitReport' | 'submitAppeal'>;
   outbox?: Pick<OutboxOptions, 'backoffMs' | 'maxAttempts'> & { intervalMs?: number; autoStart?: boolean };
+  /**
+   * How long stored webhook deliveries (signed bodies, replayable) and delivered outbox rows are
+   * kept. Pruned hourly while the outbox runs, or with `ts.prune()`. Default 7 days each: longer
+   * than Coop's webhook retries (24 h), so `Coop-Delivery-Id` dedupe still sees the first attempt.
+   */
+  retention?: { webhookEventsMs?: number; deliveredOutboxMs?: number };
   log?: Pick<Console, 'info' | 'warn' | 'error'>;
 }
+
+const DAY_MS = 24 * 3600 * 1000;
 
 export interface MediaHooks {
   /** Add the item's media to an HMA bank (`bank:` actions). */
@@ -158,6 +175,11 @@ export interface WebhookResult {
 }
 
 const nowIso = () => new Date().toISOString();
+/** Outcome prefix for a delivery that repeats one already applied (answered `duplicate: true`). */
+const DUPLICATE = 'duplicate';
+// Rows written before `seq` existed fall back to their timestamps (`nextSeq()` is ms × 1000).
+const seqOf = (e: EnforcementRow) => e.seq ?? Date.parse(e.createdAt) * 1000;
+const reversedSeqOf = (e: EnforcementRow) => (e.reversedAt ? (e.reversedSeq ?? Date.parse(e.reversedAt) * 1000) : Infinity);
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- plugins and effects accept any media type
 export type AnyTrustSafety = TrustSafety<any>;
@@ -178,9 +200,25 @@ export class TrustSafety<M = undefined> {
   readonly #listeners = new Map<string, Set<(payload: never) => unknown>>();
   readonly #inFlight = new Map<string, Promise<WebhookResult>>();
   readonly #log: Pick<Console, 'info' | 'warn' | 'error'>;
+  #pruneTimer: NodeJS.Timeout | undefined;
 
   constructor(opts: TrustSafetyOptions<M>) {
     validateConfig(opts.config);
+    if (typeof opts.canReport !== 'function') {
+      throw new ConfigError('canReport is required: return whether the reporter can see the item (e.g. `({ data }) => !data.hidden`)');
+    }
+    // Reversals and chained effects only exist to be run: a typo would silently do nothing.
+    const named = [
+      ...Object.entries(opts.config.actions).flatMap(([key, a]) => [
+        ...(a.undo ? [[`actions.${key}.undo`, a.undo]] : []),
+        ...(a.then ? [[`actions.${key}.then`, a.then]] : []),
+      ]),
+      ...(opts.config.media?.gate?.release ? [['media.gate.release', opts.config.media.gate.release]] : []),
+    ];
+    const missing = named.filter(([, effect]) => typeof opts.effects?.[effect!] !== 'function');
+    if (missing.length) {
+      throw new ConfigError(`no effect handler for: ${missing.map(([where, effect]) => `${where} '${effect}'`).join(', ')}`);
+    }
     this.#o = opts;
     this.config = opts.config;
     this.state = opts.state ?? loadState(stateFilePath(opts.config, opts.configDir));
@@ -206,7 +244,17 @@ export class TrustSafety<M = undefined> {
       onParked: (row, error) => this.#onParked(row, error),
     });
     this.media = (opts.media?.(this) ?? undefined) as M;
-    if (opts.outbox?.autoStart !== false) this.outbox.start(opts.outbox?.intervalMs);
+    if (opts.outbox?.autoStart !== false) {
+      this.outbox.start(opts.outbox?.intervalMs);
+      this.#pruneTimer = setInterval(() => this.prune().catch((e) => this.#log.warn('[tskit] prune failed', e)), 3600_000);
+      this.#pruneTimer.unref();
+    }
+  }
+
+  /** A library write in its own transaction, never inside one the app holds open across an await. */
+  async #write<R>(fn: () => R): Promise<R> {
+    await whenIdle(this.storage);
+    return this.storage.transaction(fn);
   }
 
   // ---------------------------------------------------------------- refs and data
@@ -255,26 +303,28 @@ export class TrustSafety<M = undefined> {
   // ---------------------------------------------------------------- outbound
 
   /**
-   * Send the item's current state to Coop (create, edit, delete). Durable once this resolves.
-   * With a synchronous loader (or `data`) the outbox row is written before this returns, so
-   * it commits or rolls back with a transaction the app has open on the same connection.
+   * Send the item's current state to Coop (create, edit, delete). Synchronous: the outbox row is
+   * written on the storage connection before this returns, so called inside the app's transaction
+   * it commits or rolls back with the app's own write, and every failure (unknown entity, missing
+   * field, storage error) throws here and rolls that transaction back. Delivery starts only once
+   * no transaction is open on the connection. Needs `data` or a synchronous `load` for the entity.
    */
-  submit(ref: EntityRef, data?: EntityData): Promise<void> {
-    const enqueue = (d: EntityData | null | undefined) => {
-      if (!d) return;
-      const item = toCoopItem(this.config, this.state, ref, d, this.#o.mediaUrl);
-      this.outbox.enqueue('item', `item:${formatRef(ref)}`, { items: [item] }, formatRef(ref));
-      this.outbox.kick();
-    };
-    if (data) return Promise.resolve(enqueue(data));
-    const loader = this.#o.load[ref.entity];
-    if (!loader) return Promise.reject(new Error(`no load.${ref.entity}() configured`));
-    try {
+  submit(ref: EntityRef, data?: EntityData): void {
+    if (!this.config.entities[ref.entity]) throw new TsError('invalid', `unknown entity '${ref.entity}'`);
+    let d: EntityData | null | undefined = data;
+    if (!d) {
+      const loader = this.#o.load[ref.entity];
+      if (!loader) throw new Error(`no load.${ref.entity}() configured`);
       const loaded = loader(ref.id);
-      return loaded instanceof Promise ? loaded.then(enqueue) : Promise.resolve(enqueue(loaded));
-    } catch (e) {
-      return Promise.reject(e);
+      if (loaded && typeof (loaded as Promise<unknown>).then === 'function') {
+        throw new TypeError(`load.${ref.entity}() is async: pass the item's data, ts.submit(ref, data), so the write stays in your transaction`);
+      }
+      d = loaded as EntityData | null | undefined;
     }
+    if (!d) throw new TsError('not_found', `${formatRef(ref)} did not load: nothing to submit`);
+    const item = toCoopItem(this.config, this.state, ref, d, this.#o.mediaUrl);
+    this.outbox.enqueue('item', `item:${formatRef(ref)}`, { items: [item] }, formatRef(ref));
+    this.outbox.kick();
   }
 
   policyList(): { key: string; label: string; name: string }[] {
@@ -295,10 +345,13 @@ export class TrustSafety<M = undefined> {
     }
     if ((await this.ownerOf(target, data)) === reporter.id) throw new TsError('self_report', 'You cannot report yourself.');
     const targetKey = formatRef(target);
-    const open = this.storage
-      .find('tskit_reports', { reporter: reporter.id, target: targetKey })
-      .find((r) => r.status === 'pending' || r.status === 'submitted');
-    if (open) throw new TsError('duplicate', 'You already reported this; it is under review.');
+    const assertNotOpen = () => {
+      const open = this.storage
+        .find('tskit_reports', { reporter: reporter.id, target: targetKey })
+        .find((r) => r.status === 'pending' || r.status === 'submitted');
+      if (open) throw new TsError('duplicate', 'You already reported this; it is under review.');
+    };
+    assertNotOpen();
 
     const details = (input.details ?? '').trim().slice(0, 1000);
     const report: ReportRow = {
@@ -321,7 +374,9 @@ export class TrustSafety<M = undefined> {
       reportedItem: await this.toCoopItem(target, data),
       ...(input.context === 'none' ? {} : await this.#reportContext(target, data)),
     };
-    this.storage.transaction(() => {
+    // Checked again in the same transaction as the insert: a concurrent report passed the first check too.
+    await this.#write(() => {
+      assertNotOpen();
       this.storage.insert('tskit_reports', report);
       this.outbox.enqueue('report', `report:${report.id}`, payload, report.id);
     });
@@ -367,9 +422,12 @@ export class TrustSafety<M = undefined> {
     const enforcement = this.storage.get('tskit_enforcements', input.enforcementId);
     if (!enforcement || enforcement.subject !== input.user.id) throw new TsError('not_found', 'Nothing to appeal.');
     if (!enforcement.appealable || enforcement.reversedAt) throw new TsError('not_appealable', 'This decision cannot be appealed.');
-    if (this.storage.find('tskit_appeals', { enforcementId: enforcement.id }).length) {
-      throw new TsError('duplicate', 'You already appealed this decision.');
-    }
+    const assertNotAppealed = () => {
+      if (this.storage.find('tskit_appeals', { enforcementId: enforcement.id }).length) {
+        throw new TsError('duplicate', 'You already appealed this decision.');
+      }
+    };
+    assertNotAppealed();
     const reason = (input.reason ?? '').trim().slice(0, 2000);
     if (!reason) throw new TsError('invalid', 'Please explain your appeal');
     const appeal: AppealRow = {
@@ -391,7 +449,8 @@ export class TrustSafety<M = undefined> {
       appealReason: reason,
       violatingPolicies: enforcement.policies.map((p) => ({ id: p.id })),
     };
-    this.storage.transaction(() => {
+    await this.#write(() => {
+      assertNotAppealed();
       this.storage.insert('tskit_appeals', appeal);
       this.outbox.enqueue('appeal', `appeal:${appeal.id}`, payload, appeal.id);
     });
@@ -427,8 +486,11 @@ export class TrustSafety<M = undefined> {
 
   // ---------------------------------------------------------------- inbound
 
-  /** Verify → classify → normalize → dedupe → ordering guard → effects. Framework-agnostic. */
-  async handleWebhook(input: { rawBody: Uint8Array; signature?: string | null }): Promise<WebhookResult> {
+  /**
+   * Verify → dedupe → classify → normalize → replay and ordering guards → effects. Framework-agnostic.
+   * `deliveryId` is Coop's `Coop-Delivery-Id` header (same on every retry of a delivery), when sent.
+   */
+  async handleWebhook(input: { rawBody: Uint8Array; signature?: string | null; deliveryId?: string | null }): Promise<WebhookResult> {
     const raw = input.rawBody ?? new Uint8Array();
     if (!verifySignature(this.#publicKey, raw, input.signature)) {
       this.#emit('webhook.rejected', { reason: input.signature ? 'invalid signature' : 'missing signature', signature: input.signature ?? undefined });
@@ -436,22 +498,25 @@ export class TrustSafety<M = undefined> {
       return { status: 401, body: { error: 'invalid signature' } };
     }
     const hash = bodyHash(raw);
-    const inFlight = this.#inFlight.get(hash);
+    const deliveryId = typeof input.deliveryId === 'string' && input.deliveryId.trim() ? input.deliveryId.trim().slice(0, 200) : null;
+    const key = deliveryId ? `delivery:${deliveryId}` : `body:${hash}`;
+    const inFlight = this.#inFlight.get(key);
     if (inFlight) {
-      await inFlight;
-      return { status: 200, body: { ok: true, duplicate: true } };
+      // The original's answer: a duplicate of a delivery that fails must fail too, so Coop retries it.
+      const result = await inFlight;
+      return result.status === 200 ? { status: 200, body: { ...result.body, duplicate: true } } : result;
     }
-    const run = this.#processWebhook(raw, hash, input.signature!);
-    this.#inFlight.set(hash, run);
+    const run = this.#processWebhook(raw, hash, input.signature!, deliveryId);
+    this.#inFlight.set(key, run);
     try {
       return await run;
     } finally {
-      this.#inFlight.delete(hash);
+      this.#inFlight.delete(key);
       this.outbox.kick();
     }
   }
 
-  async #processWebhook(raw: Uint8Array, hash: string, signature: string): Promise<WebhookResult> {
+  async #processWebhook(raw: Uint8Array, hash: string, signature: string, deliveryId: string | null): Promise<WebhookResult> {
     let body: unknown;
     try {
       body = JSON.parse(Buffer.from(raw).toString('utf8'));
@@ -459,12 +524,7 @@ export class TrustSafety<M = undefined> {
       return { status: 400, body: { error: 'invalid JSON' } };
     }
     const receivedAt = Date.now();
-    const dup = this.storage
-      .find('tskit_webhook_events', { hash })
-      .find((e) => e.outcome !== null && e.error === null && e.receivedAt > receivedAt - DEDUPE_WINDOW_MS);
-    if (dup) return { status: 200, body: { ok: true, duplicate: true, eventId: dup.eventId } };
-
-    const eventId = eventIdFor(hash, receivedAt);
+    const eventId = deliveryId ?? eventIdFor(hash, receivedAt);
     const event = normalizePayload(body, {
       toRef: (item) => this.fromCoopItem(item),
       effectForAction: (id) => this.#effectByActionId.get(id),
@@ -475,6 +535,7 @@ export class TrustSafety<M = undefined> {
       id: newId('wh'),
       eventId,
       hash,
+      deliveryId,
       kind: event ? `${event.kind}${event.effect ? `:${event.effect}` : ''}` : classifyPayload(body),
       ref: event ? formatRef(event.ref) : null,
       body: Buffer.from(raw).toString('utf8'),
@@ -483,39 +544,55 @@ export class TrustSafety<M = undefined> {
       processedAt: null,
       outcome: null,
       error: null,
+      banked: null,
     };
-    this.storage.insert('tskit_webhook_events', row);
+    // Exact dedupe by delivery id. Without one there is no window: Ignore bodies legitimately repeat
+    // byte for byte, and the ledger makes actions and appeals idempotent (see #applyAction).
+    const seen = await this.#write(() => {
+      const done = deliveryId ? this.storage.find('tskit_webhook_events', { deliveryId }).find((e) => e.outcome !== null && e.error === null) : undefined;
+      if (!done) this.storage.insert('tskit_webhook_events', row);
+      return done;
+    });
+    if (seen) return { status: 200, body: { ok: true, duplicate: true, eventId: seen.eventId } };
     try {
       // 200 for no-ops and items that aren't ours: Coop never retries 4xx, and a deleted item is final.
-      const outcome = event ? await this.#dispatch(event) : 'ignored: not an item of this app';
-      this.storage.update('tskit_webhook_events', row.id, { processedAt: Date.now(), outcome });
+      const outcome = event ? await this.#dispatch(event, row) : 'ignored: not an item of this app';
+      await this.#write(() => this.storage.update('tskit_webhook_events', row.id, { processedAt: Date.now(), outcome }));
       this.#log.info(`[tskit webhook] ${row.kind} ${row.ref ?? ''}: ${outcome}`);
-      return { status: 200, body: { ok: true, outcome, eventId } };
+      return { status: 200, body: { ok: true, outcome, eventId, ...(outcome.startsWith(DUPLICATE) ? { duplicate: true } : {}) } };
     } catch (e) {
-      this.storage.update('tskit_webhook_events', row.id, { error: String((e as Error)?.stack ?? e) });
+      await this.#write(() => this.storage.update('tskit_webhook_events', row.id, { error: String((e as Error)?.stack ?? e) })).catch(() => {});
       this.#log.error(`[tskit webhook] ${row.kind} ${row.ref ?? ''} failed`, e);
-      // 5xx so Coop's short in-process retry gets a chance.
+      // 5xx so Coop retries.
       return { status: 500, body: { error: 'processing failed' } };
     }
   }
 
-  #dispatch(event: ModerationEvent): Promise<string> {
-    if (event.kind === 'action') return this.#applyAction(event);
+  #dispatch(event: ModerationEvent, row: WebhookEventRow): Promise<string> {
+    if (event.kind === 'action') return this.#applyAction(event, row);
     if (event.kind === 'dismiss') return this.#applyDismiss(event);
     return this.#applyAppeal(event);
   }
 
   async #runEffect(effect: string, ctx: Omit<EffectContext, 'effect' | 'ts'>): Promise<void> {
     const handler = this.#o.effects?.[effect];
-    if (handler) await handler({ ...ctx, effect, ts: this });
+    if (!handler) return;
+    // App code on the shared connection: don't let it run inside another request's open transaction.
+    await whenIdle(this.storage);
+    await handler({ ...ctx, effect, ts: this });
   }
 
-  /** Strike thresholds and author actions name the content item; act on its creator when the action is for users. */
-  async #targetFor(action: ActionConfig, event: ModerationEvent): Promise<EntityRef> {
-    if (action.target === 'creator' && this.config.entities[event.ref.entity]?.kind === 'content') {
+  /**
+   * Strike thresholds and author actions name the content item; act on its creator when the action
+   * is for users. Null when it's for users but no user can be found.
+   */
+  async #targetFor(action: ActionConfig, event: ModerationEvent): Promise<EntityRef | null> {
+    const forCreator = action.target === 'creator' || !action.on.includes(event.ref.entity);
+    if (forCreator && action.on.includes(this.userEntity) && this.config.entities[event.ref.entity]?.kind === 'content') {
       if (event.creator?.entity === this.userEntity) return event.creator;
+      // Coop's creator lookup is best-effort; the item's creatorId role knows too.
       const owner = await this.ownerOf(event.ref).catch(() => null);
-      if (owner) return makeRef(this.userEntity, owner);
+      return owner ? makeRef(this.userEntity, owner) : null;
     }
     if (action.on.includes(event.ref.entity)) return event.ref;
     if (event.creator && action.on.includes(event.creator.entity)) return event.creator;
@@ -532,15 +609,40 @@ export class TrustSafety<M = undefined> {
     return this.storage.find('tskit_enforcements', { ref: refKey, reversedAt: null }, { orderBy: 'createdAt' });
   }
 
-  async #applyAction(event: ModerationEvent): Promise<string> {
+  /** Sequence number of the item's latest version Coop has accepted (0 if none is known). */
+  #lastSubmission(ref: EntityRef): number {
+    return this.storage.find('tskit_outbox', { key: `item:${formatRef(ref)}`, status: 'done' }, { orderBy: 'seq', desc: true, limit: 1 })[0]?.seq ?? 0;
+  }
+
+  #reverse(e: EnforcementRow): void {
+    this.storage.update('tskit_enforcements', e.id, { reversedAt: nowIso(), reversedSeq: nextSeq() });
+  }
+
+  #isProvisional(e: EnforcementRow): boolean {
+    return e.by === 'gate' || Boolean(this.config.actions[e.effect]?.review);
+  }
+
+  async #applyAction(event: ModerationEvent, row: WebhookEventRow): Promise<string> {
     const effect = event.effect;
     const action = effect ? this.config.actions[effect] : undefined;
     if (!effect || !action) return `ignored: unknown effect ${effect ?? '(none)'}`;
     const target = await this.#targetFor(action, event);
+    if (!target) return `ignored: ${effect} is for users, and neither Coop nor the item names one`;
     const refKey = formatRef(target);
-    // Coop sends no ordering information: a rule firing late must not undo a human decision.
-    if (event.by === 'rule' && this.storage.find('tskit_enforcements', { ref: refKey, by: 'moderator' }).length) {
-      return 'ignored: moderator decision stands';
+    const submitted = this.#lastSubmission(event.ref);
+
+    // A byte-identical body is the same decision (a retry, or a replay: Coop's signature has no timestamp).
+    const same = this.storage.find('tskit_enforcements', { ref: refKey }).filter((e) => e.eventHashes?.includes(row.hash));
+    if (same.some((e) => !e.reversedAt)) return `${DUPLICATE}: already applied ${effect}`;
+    // Re-applying it after it was reversed (on appeal, by a dismiss, by a later decision) needs a newer version of the item.
+    if (same.length && !same.some((e) => submitted > reversedSeqOf(e))) return 'ignored: this decision was reversed';
+
+    // Coop sends no ordering information. A rule hit on a version of the item that a moderator
+    // has since ruled on must not override them; a hit on a version submitted after their
+    // decision is news, and applies.
+    if (event.by === 'rule') {
+      const decided = this.#active(refKey).filter((e) => e.by === 'moderator');
+      if (decided.length && !decided.every((e) => submitted > seqOf(e))) return 'ignored: moderator decision stands';
     }
     const data = await this.load(target);
     if (!data) return 'ignored: unknown item';
@@ -556,10 +658,15 @@ export class TrustSafety<M = undefined> {
 
     let banked: EnforcementRow['banked'] = existing?.banked ?? null;
     if (action.bank && !banked) {
-      const addToBank = (this.media as MediaHooks | undefined)?.addToBank;
-      if (!addToBank) throw new Error(`action '${effect}' banks media but no media plugin is configured`);
-      const res = (await addToBank(action.bank, target)) as { id?: number | string } | undefined;
-      banked = { bank: action.bank, contentId: res?.id ?? null };
+      // A retry of a delivery that failed after banking reuses that content instead of banking a second copy.
+      banked = this.storage.find('tskit_webhook_events', { hash: row.hash }).find((e) => e.id !== row.id && e.error !== null && e.banked)?.banked ?? null;
+      if (!banked) {
+        const addToBank = (this.media as MediaHooks | undefined)?.addToBank;
+        if (!addToBank) throw new Error(`action '${effect}' banks media but no media plugin is configured`);
+        const res = (await addToBank(action.bank, target)) as { id?: number | string } | undefined;
+        banked = { bank: action.bank, contentId: res?.id ?? null };
+        await this.#write(() => this.storage.update('tskit_webhook_events', row.id, { banked }));
+      }
     }
     await this.#runEffect(effect, { ref: target, event, reversal: false });
     if (action.then) await this.#runEffect(action.then, { ref: target, event, reversal: false });
@@ -577,8 +684,11 @@ export class TrustSafety<M = undefined> {
       state: action.state ?? null,
       appealable: isAppealable(action),
       banked,
+      eventHashes: [row.hash],
       createdAt: nowIso(),
       reversedAt: null,
+      seq: nextSeq(),
+      reversedSeq: null,
     };
     const policies = this.#policyNames(event.policies);
     const notice =
@@ -591,15 +701,15 @@ export class TrustSafety<M = undefined> {
         : null;
     const reported = await this.#describe(target, 'other', data);
 
-    const resolved = this.storage.transaction(() => {
+    const resolved = await this.#write(() => {
       for (const e of this.#active(refKey)) {
-        // The pre-publish gate is provisional: a moderator's decision replaces it.
-        const supersededGate = e.by === 'gate' && event.by === 'moderator';
-        if (e.id !== existing?.id && (supersededGate || this.config.actions[e.effect]?.undo === effect)) {
-          this.storage.update('tskit_enforcements', e.id, { reversedAt: nowIso() });
-        }
+        if (e.id === existing?.id) continue;
+        // Holds (the upload gate, review actions) are provisional: a moderator's decision replaces them.
+        const superseded = event.by === 'moderator' && !action.review && this.#isProvisional(e);
+        if (superseded || this.config.actions[e.effect]?.undo === effect) this.#reverse(e);
       }
-      if (!existing) this.storage.insert('tskit_enforcements', enforcement);
+      if (existing) this.storage.update('tskit_enforcements', existing.id, { eventHashes: [...(existing.eventHashes ?? []), row.hash] });
+      else this.storage.insert('tskit_enforcements', enforcement);
       if (notice) this.notify(makeRef(this.userEntity, subject!), { kind: effect, message: notice, link: enforcement.appealable ? this.#links.appeal : null, ref: refKey });
       // A review hold sends the item to moderators; their decision resolves the reports.
       return action.review ? [] : this.#resolveReports(refKey, 'actioned', render(this.messages.reportActioned, { reported, policies }));
@@ -613,8 +723,9 @@ export class TrustSafety<M = undefined> {
   async #applyDismiss(event: ModerationEvent): Promise<string> {
     const refKey = formatRef(event.ref);
     const data = await this.load(event.ref);
-    // A dismiss lifts review holds (photos: "Ignore" on a held photo publishes it).
-    const holds = this.#active(refKey).filter((e) => this.config.actions[e.effect]?.review || e.by === 'gate');
+    // A dismiss lifts review holds (photos: "Ignore" on a held photo publishes it). A gate block
+    // is a known-bad match, not a hold: dismissing a job about the item doesn't publish it.
+    const holds = this.#active(refKey).filter((e) => this.config.actions[e.effect]?.review || (e.by === 'gate' && e.effect === 'gate:hold'));
     for (const hold of holds) {
       const undo = hold.by === 'gate' ? this.config.media?.gate?.release : this.config.actions[hold.effect]?.undo;
       if (undo && data) await this.#runEffect(undo, { ref: event.ref, event, enforcement: hold, reversal: true });
@@ -622,8 +733,8 @@ export class TrustSafety<M = undefined> {
     const reported = await this.#describe(event.ref, 'other', data);
     const owner = holds.find((h) => h.subject)?.subject ?? null;
     const released = owner && data ? render(this.messages.released, { target: await this.#describe(event.ref, 'own', data) }) : null;
-    const resolved = this.storage.transaction(() => {
-      for (const hold of holds) this.storage.update('tskit_enforcements', hold.id, { reversedAt: nowIso() });
+    const resolved = await this.#write(() => {
+      for (const hold of holds) this.#reverse(hold);
       if (released) this.notify(makeRef(this.userEntity, owner!), { kind: 'released', message: released, ref: refKey });
       this.storage.insert('tskit_enforcements', {
         id: newId('enf'),
@@ -639,6 +750,8 @@ export class TrustSafety<M = undefined> {
         appealable: false,
         createdAt: nowIso(),
         reversedAt: null,
+        seq: nextSeq(),
+        reversedSeq: null,
       });
       return this.#resolveReports(refKey, 'no_violation', render(this.messages.reportDismissed, { reported }));
     });
@@ -647,6 +760,7 @@ export class TrustSafety<M = undefined> {
   }
 
   async #applyAppeal(event: ModerationEvent): Promise<string> {
+    // Idempotent through the ledger: a retried or replayed appeal decision finds the appeal decided.
     const appeal = this.storage.get('tskit_appeals', event.appeal!.id);
     if (!appeal) return 'ignored: unknown appeal';
     if (appeal.status === 'accepted' || appeal.status === 'rejected') return `already ${appeal.status}`;
@@ -663,12 +777,12 @@ export class TrustSafety<M = undefined> {
       if (undo) await this.#runEffect(undo, { ref, event, enforcement, reversal: true });
     }
     const target = await this.#describe(ref, 'own');
-    const decided = this.storage.transaction(() => {
+    const decided = await this.#write(() => {
       const now = nowIso();
       if (accepted && !enforcement.reversedAt) {
-        this.storage.update('tskit_enforcements', enforcement.id, { reversedAt: now });
+        this.#reverse(enforcement);
         // An accepted appeal is a moderator decision: it also lifts what the upload gate did.
-        for (const e of this.#active(enforcement.ref)) if (e.by === 'gate') this.storage.update('tskit_enforcements', e.id, { reversedAt: now });
+        for (const e of this.#active(enforcement.ref)) if (e.by === 'gate') this.#reverse(e);
       }
       this.storage.update('tskit_appeals', appeal.id, { status: accepted ? 'accepted' : 'rejected', decidedAt: now });
       this.notify(makeRef(this.userEntity, appeal.user), {
@@ -837,8 +951,10 @@ export class TrustSafety<M = undefined> {
       appealable: false,
       createdAt: nowIso(),
       reversedAt: null,
+      seq: nextSeq(),
+      reversedSeq: null,
     };
-    this.storage.transaction(() => {
+    await this.#write(() => {
       this.storage.insert('tskit_enforcements', row);
       if (message) this.notify(makeRef(this.userEntity, subject!), { kind: input.effect, message, ref: row.ref });
     });
@@ -865,10 +981,14 @@ export class TrustSafety<M = undefined> {
   inbox(user: EntityRef) {
     const storage = this.storage;
     return {
-      list: (limit = 100) => storage.find('tskit_notifications', { user: user.id }, { orderBy: 'seq', desc: true, limit }),
+      /** Newest first; `limit` is clamped to 1–100. */
+      list: (limit = 100) => {
+        const n = Math.min(100, Math.max(1, Math.trunc(Number(limit)) || 100));
+        return storage.find('tskit_notifications', { user: user.id }, { orderBy: 'seq', desc: true, limit: n });
+      },
       unreadCount: () => storage.find('tskit_notifications', { user: user.id, readAt: null }).length,
       markAllRead: () =>
-        storage.transaction(() => {
+        this.#write(() => {
           const now = nowIso();
           for (const n of storage.find('tskit_notifications', { user: user.id, readAt: null })) {
             storage.update('tskit_notifications', n.id, { readAt: now });
@@ -879,6 +999,27 @@ export class TrustSafety<M = undefined> {
 
   webhookEvents(limit = 50): WebhookEventRow[] {
     return this.storage.find('tskit_webhook_events', {}, { orderBy: 'receivedAt', desc: true, limit });
+  }
+
+  /**
+   * Drops stored webhook deliveries (signed, replayable bodies) and delivered outbox rows older
+   * than `retention`. The ledger, reports, appeals and notifications are kept.
+   */
+  async prune(now = Date.now()): Promise<{ webhookEvents: number; outbox: number }> {
+    const keepEvents = this.#o.retention?.webhookEventsMs ?? 7 * DAY_MS;
+    const keepOutbox = this.#o.retention?.deliveredOutboxMs ?? 7 * DAY_MS;
+    return this.#write(() => ({
+      webhookEvents: this.storage.deleteBefore('tskit_webhook_events', 'receivedAt', now - keepEvents),
+      outbox: this.storage.deleteBefore('tskit_outbox', 'deliveredAt', new Date(now - keepOutbox).toISOString(), { status: 'done' }),
+    }));
+  }
+
+  /** Whether `viewer` may see `target`'s moderation state: its owner, or whom `canView` allows. */
+  async canView(viewer: EntityRef, target: EntityRef): Promise<'owner' | 'viewer' | false> {
+    const data = await this.load(target);
+    if (!data) return false;
+    if ((await this.ownerOf(target, data)) === viewer.id) return 'owner';
+    return (await this.#o.canView?.({ viewer, target, data })) ? 'viewer' : false;
   }
 
   // ---------------------------------------------------------------- events
@@ -903,6 +1044,7 @@ export class TrustSafety<M = undefined> {
 
   close(): void {
     this.outbox.stop();
+    clearInterval(this.#pruneTimer);
   }
 }
 

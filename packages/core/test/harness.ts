@@ -130,6 +130,7 @@ export function makeApp(opts: { storage?: Storage; overrides?: Partial<TrustSafe
       ban: record('ban'),
     },
     describe: { user: (u) => `@${u.username}` },
+    canReport: () => true,
     media: () => ({
       addToBank: async (bank: string, ref: { id: string }) => {
         banked.push(`${bank}:${ref.id}`);

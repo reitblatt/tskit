@@ -1,0 +1,389 @@
+// Webhook delivery semantics (dedupe, replay, ordering) and the transactional contract of
+// library writes on a shared connection.
+import { describe, expect, it, vi } from 'vitest';
+
+import { ConfigError, type EffectHandler, memoryStorage, sqliteStorage, type Storage, StorageBusyError, TsError, whenIdle } from '@tskit/core';
+
+import { actionBody, deliver, makeApp, signBody } from './harness.js';
+
+const storages: [string, () => Storage][] = [
+  ['memory', () => memoryStorage()],
+  ['sqlite', () => sqliteStorage(':memory:')],
+];
+const user = (id: string) => ({ entity: 'user', id });
+const postRef = { entity: 'post', id: 'p_1' };
+const post = { id: 'p_1', typeId: 'T_post' };
+const photo = { id: 'ph_1', typeId: 'T_photo' };
+const ignoreBody = (item: { id: string; typeId: string }) => JSON.stringify({ ...item, data: { title: 'Cheap watches' } });
+const appealBody = (appealId: string, item: { id: string; typeId: string }, decision = 'ACCEPT') =>
+  JSON.stringify({ appealId, appealDecision: decision, item, appealedBy: { id: 'u_author', typeId: 'T_user' } });
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Every effect the harness config names, recording calls; `wrap` can replace any of them. */
+function effects(log: string[], wrap: Record<string, EffectHandler> = {}): Record<string, EffectHandler> {
+  const names = ['remove', 'restore', 'suspend', 'unsuspend', 'warn', 'hold', 'approve', 'ban'];
+  return Object.fromEntries(names.map((n) => [n, wrap[n] ?? ((c) => void log.push(`${n} ${c.ref.entity}:${c.ref.id}`))]));
+}
+
+describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage) => {
+  const setup = (overrides = {}) => makeApp({ storage: makeStorage(), overrides });
+
+  async function submitted(app: ReturnType<typeof setup>, ref: { entity: string; id: string }) {
+    app.ts.submit(ref);
+    await app.ts.outbox.drain();
+  }
+
+  async function appealAccepted(app: ReturnType<typeof setup>, item: { id: string; typeId: string }, effect: string) {
+    const enf = app.ts.enforcementsFor(user('u_author')).find((e) => e.effect === effect && !e.reversedAt)!;
+    const appeal = await app.ts.appeal({ user: user('u_author'), enforcementId: enf.id, reason: 'please' });
+    await app.ts.outbox.drain();
+    expect((await deliver(app.ts, appealBody(appeal.id, item))).body.outcome).toMatch(/^appeal accepted/);
+  }
+
+  describe('ordering guard: rules vs. moderator decisions', () => {
+    it('after a dismiss, a rule hit on a newer version of the item applies', async () => {
+      const app = setup();
+      await submitted(app, postRef);
+      await deliver(app.ts, ignoreBody(post));
+      const scam = actionBody({ effect: 'remove', item: post, rule: 'Scam phrase' });
+      // Same version the moderator reviewed: their decision stands.
+      expect((await deliver(app.ts, scam)).body.outcome).toBe('ignored: moderator decision stands');
+      // The author edits the post afterwards; Coop's rule fires on the new version.
+      app.db.posts.get('p_1')!.body = 'free-crypto-giveaway';
+      await submitted(app, postRef);
+      expect((await deliver(app.ts, scam)).body.outcome).toBe('applied remove');
+      expect(app.db.posts.get('p_1')!.removed).toBe(true);
+    });
+
+    it('after a moderator decision is reversed on appeal, rules act on newer versions again', async () => {
+      const app = setup();
+      await deliver(app.ts, actionBody({ effect: 'remove', item: post, moderator: true }));
+      await appealAccepted(app, post, 'remove');
+      app.db.posts.get('p_1')!.body = 'free-crypto-giveaway';
+      await submitted(app, postRef);
+      const rule = actionBody({ effect: 'remove', item: post, rule: 'Scam phrase', policies: [{ id: 'P_harassment', name: 'Harassment' }] });
+      expect((await deliver(app.ts, rule)).body.outcome).toBe('applied remove');
+      expect(app.ts.status(postRef).state).toBe('removed');
+    });
+
+    it('a version submitted before the moderator decided does not let a late rule hit through', async () => {
+      const app = setup();
+      await submitted(app, postRef);
+      await deliver(app.ts, actionBody({ effect: 'warn', item: post, moderator: true }));
+      expect((await deliver(app.ts, actionBody({ effect: 'remove', item: post, rule: 'Scam phrase' }))).body.outcome).toBe(
+        'ignored: moderator decision stands',
+      );
+    });
+  });
+
+  describe('dedupe and replay', () => {
+    it('a second Ignore on an unchanged item (byte-identical body) resolves the second report too', async () => {
+      const app = setup();
+      await app.ts.report({ reporter: user('u_rep'), target: postRef, policy: 'spam' });
+      await app.ts.outbox.drain();
+      expect((await deliver(app.ts, ignoreBody(post))).body.outcome).toBe('dismissed; resolved 1 report(s)');
+      await app.ts.report({ reporter: user('u_rep2'), target: postRef, policy: 'spam' });
+      await app.ts.outbox.drain();
+      expect((await deliver(app.ts, ignoreBody(post))).body).toMatchObject({ outcome: 'dismissed; resolved 1 report(s)' });
+      expect(app.ts.reportsBy(user('u_rep2'))[0]).toMatchObject({ status: 'resolved', statusLabel: 'No violation found' });
+    });
+
+    it('a replayed action body does not re-apply a decision reversed on appeal, however late', async () => {
+      const app = setup();
+      const body = actionBody({ effect: 'remove', item: post, moderator: true });
+      await deliver(app.ts, body);
+      await appealAccepted(app, post, 'remove');
+      const notices = app.ts.inbox(user('u_author')).list().length;
+      const realNow = Date.now;
+      const later = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 30 * 24 * 3600_000);
+      try {
+        expect((await deliver(app.ts, body)).body).toMatchObject({ outcome: 'ignored: this decision was reversed' });
+      } finally {
+        later.mockRestore();
+      }
+      expect(app.effectLog).toEqual(['remove post:p_1', 'restore post:p_1']);
+      expect(app.ts.status(postRef).state).toBe('published');
+      expect(app.ts.inbox(user('u_author')).list()).toHaveLength(notices);
+    });
+
+    it('a replayed rule body does not re-apply a hold a dismiss lifted', async () => {
+      const app = setup();
+      const hold = actionBody({ effect: 'hold', item: photo, rule: 'needs review' });
+      await deliver(app.ts, hold);
+      await deliver(app.ts, ignoreBody(photo));
+      expect((await deliver(app.ts, hold)).body.outcome).toBe('ignored: this decision was reversed');
+      expect(app.ts.status({ entity: 'photo', id: 'ph_1' }).state).toBe('published');
+    });
+
+    it('the same body applies again once the item has a newer version', async () => {
+      const app = setup();
+      const body = actionBody({ effect: 'remove', item: post, rule: 'Scam phrase' });
+      await deliver(app.ts, body);
+      await appealAccepted(app, post, 'remove');
+      await submitted(app, postRef);
+      expect((await deliver(app.ts, body)).body.outcome).toBe('applied remove');
+    });
+
+    it('Coop-Delivery-Id: a retry of a processed delivery is a duplicate; other deliveries of the same body are not', async () => {
+      const app = setup();
+      await app.ts.report({ reporter: user('u_rep'), target: postRef, policy: 'spam' });
+      await app.ts.outbox.drain();
+      const body = ignoreBody(post);
+      const send = (deliveryId: string) => app.ts.handleWebhook({ rawBody: Buffer.from(body), signature: signBody(body), deliveryId });
+      expect((await send('d-1')).body).toMatchObject({ outcome: 'dismissed; resolved 1 report(s)', eventId: 'd-1' });
+      expect((await send('d-1')).body).toMatchObject({ duplicate: true, eventId: 'd-1' });
+      await app.ts.report({ reporter: user('u_rep2'), target: postRef, policy: 'spam' });
+      await app.ts.outbox.drain();
+      expect((await send('d-2')).body.outcome).toBe('dismissed; resolved 1 report(s)');
+      expect(app.ts.webhookEvents().map((e) => e.deliveryId).sort()).toEqual(['d-1', 'd-2']);
+    });
+
+    it('Coop-Delivery-Id: a delivery that failed is processed again on retry', async () => {
+      let fail = true;
+      const log: string[] = [];
+      const app = setup({
+        effects: effects(log, {
+          warn: () => {
+            if (fail) throw new Error('db locked');
+            log.push('warn');
+          },
+        }),
+      });
+      const body = actionBody({ effect: 'warn', item: post, moderator: true });
+      const send = () => app.ts.handleWebhook({ rawBody: Buffer.from(body), signature: signBody(body), deliveryId: 'd-9' });
+      expect((await send()).status).toBe(500);
+      fail = false;
+      expect((await send()).body.outcome).toBe('applied warn');
+      expect(log).toEqual(['warn']);
+    });
+
+    it('a concurrent duplicate of a delivery that fails also fails, so it is retried', async () => {
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const app = setup({
+        effects: effects([], {
+          warn: async () => {
+            await gate;
+            throw new Error('effect failed');
+          },
+        }),
+      });
+      const body = actionBody({ effect: 'warn', item: post, moderator: true });
+      const first = deliver(app.ts, body);
+      const second = deliver(app.ts, body);
+      release();
+      expect((await Promise.all([first, second])).map((r) => r.status)).toEqual([500, 500]);
+    });
+  });
+
+  describe('targets, holds and banks', () => {
+    it('a user-only action on content without a Coop creator acts on the item owner', async () => {
+      const app = setup();
+      const res = await deliver(app.ts, actionBody({ effect: 'suspend', item: post, policies: [] }));
+      expect(res.body.outcome).toBe('applied suspend');
+      expect(app.effectLog).toEqual(['suspend user:u_author']);
+      expect(app.ts.enforcementsFor(user('u_author'))[0]).toMatchObject({ ref: 'user:u_author', effect: 'suspend' });
+      expect(app.ts.status(postRef).state).toBe('published');
+    });
+
+    it('a user-only action on content with no known owner is not applied to the content', async () => {
+      const app = setup();
+      app.db.posts.set('p_anon', { title: 't', body: 'b', author: undefined as never });
+      const res = await deliver(app.ts, actionBody({ effect: 'suspend', item: { id: 'p_anon', typeId: 'T_post' }, policies: [] }));
+      expect(res.body.outcome).toBe('ignored: suspend is for users, and neither Coop nor the item names one');
+      expect(app.effectLog).toEqual([]);
+      expect(app.ts.status({ entity: 'post', id: 'p_anon' }).enforcements).toEqual([]);
+    });
+
+    it("a moderator's decision supersedes a rule's review hold", async () => {
+      const app = setup();
+      const ref = { entity: 'photo', id: 'ph_1' };
+      await deliver(app.ts, actionBody({ effect: 'hold', item: photo, rule: 'Caption terms' }));
+      await deliver(app.ts, actionBody({ effect: 'remove', item: photo, moderator: true }));
+      expect(app.ts.status(ref).enforcements.map((e) => e.effect)).toEqual(['remove']);
+      await appealAccepted(app, photo, 'remove');
+      expect(app.ts.status(ref)).toMatchObject({ state: 'published', enforcements: [] });
+    });
+
+    it('a retry after an effect failed reuses the banked content instead of banking it twice', async () => {
+      let fail = true;
+      const log: string[] = [];
+      const app = setup({
+        effects: effects(log, {
+          remove: () => {
+            if (fail) {
+              fail = false;
+              throw new Error('db locked');
+            }
+            log.push('remove');
+          },
+        }),
+      });
+      const body = actionBody({ effect: 'ban', item: photo, moderator: true });
+      expect((await deliver(app.ts, body)).status).toBe(500);
+      expect((await deliver(app.ts, body)).body.outcome).toBe('applied ban; banked in knownBad');
+      expect(app.banked).toEqual(['knownBad:ph_1']);
+      await appealAccepted(app, photo, 'ban');
+      expect(app.unbanked).toEqual(['knownBad:41']);
+    });
+
+    it('Ignore lifts gate holds but not gate blocks', async () => {
+      const app = setup();
+      const held = { entity: 'photo', id: 'ph_1' };
+      app.db.photos.set('ph_2', { caption: 'x', owner: 'u_author', status: 'blocked' });
+      const blocked = { entity: 'photo', id: 'ph_2' };
+      await app.ts.recordEnforcement({ ref: held, effect: 'gate:hold', state: 'held', by: 'gate' });
+      await app.ts.recordEnforcement({ ref: blocked, effect: 'gate:block', state: 'blocked', by: 'gate' });
+      expect((await deliver(app.ts, ignoreBody(photo))).body.outcome).toBe('dismissed; resolved 0 report(s); lifted 1 hold(s)');
+      expect((await deliver(app.ts, ignoreBody({ id: 'ph_2', typeId: 'T_photo' }))).body.outcome).toBe('dismissed; resolved 0 report(s)');
+      expect(app.ts.status(held).state).toBe('published');
+      expect(app.ts.status(blocked).state).toBe('blocked');
+    });
+  });
+
+  describe('reports and appeals', () => {
+    it('concurrent identical appeals and reports: one succeeds, the other is a duplicate', async () => {
+      const app = setup();
+      await deliver(app.ts, actionBody({ effect: 'remove', item: post, moderator: true }));
+      const enf = app.ts.enforcementsFor(user('u_author'))[0]!;
+      const code = (p: Promise<unknown>) => p.then(() => 'ok', (e: TsError) => e.code);
+      const appeals = await Promise.all([1, 2].map(() => code(app.ts.appeal({ user: user('u_author'), enforcementId: enf.id, reason: 'x' }))));
+      expect(appeals.sort()).toEqual(['duplicate', 'ok']);
+      const target = { entity: 'comment', id: 'c_2' };
+      const reports = await Promise.all([1, 2].map(() => code(app.ts.report({ reporter: user('u_rep'), target, policy: 'spam' }))));
+      expect(reports.sort()).toEqual(['duplicate', 'ok']);
+      await app.ts.outbox.drain();
+      expect(app.coop.calls.map((c) => c.kind).sort()).toEqual(['appeal', 'report']);
+    });
+  });
+
+  describe('retention', () => {
+    it('prunes old webhook deliveries and delivered outbox rows, and keeps the rest', async () => {
+      const app = setup();
+      await deliver(app.ts, actionBody({ effect: 'warn', item: post, moderator: true }));
+      await submitted(app, postRef);
+      app.coop.failWith = new Error('down');
+      app.ts.submit({ entity: 'comment', id: 'c_1' });
+      await app.ts.outbox.drain();
+      expect(await app.ts.prune()).toEqual({ webhookEvents: 0, outbox: 0 });
+      expect(await app.ts.prune(Date.now() + 8 * 24 * 3600_000)).toEqual({ webhookEvents: 1, outbox: 1 });
+      expect(app.ts.webhookEvents()).toEqual([]);
+      expect(app.ts.outbox.parked()).toHaveLength(1);
+      expect(app.ts.enforcementsFor(user('u_author'))).toHaveLength(1);
+    });
+  });
+});
+
+describe('submit', () => {
+  it('throws synchronously, rolling back the app transaction, when the item cannot be sent', () => {
+    const storage = sqliteStorage(':memory:');
+    const app = makeApp({ storage });
+    storage.db.exec('CREATE TABLE app_rows (id TEXT)');
+    const tx = (fn: () => void) => {
+      storage.db.exec('BEGIN IMMEDIATE');
+      try {
+        fn();
+        storage.db.exec('COMMIT');
+      } catch (e) {
+        storage.db.exec('ROLLBACK');
+        throw e;
+      }
+    };
+    const insertAndSubmit = (ref: { entity: string; id: string }) => () =>
+      tx(() => {
+        storage.db.prepare('INSERT INTO app_rows (id) VALUES (?)').run(ref.id);
+        app.ts.submit(ref);
+      });
+    expect(insertAndSubmit({ entity: 'nope', id: 'x' })).toThrow(TsError);
+    expect(insertAndSubmit({ entity: 'post', id: 'missing' })).toThrow('did not load');
+    // A media field that is neither a URL nor mappable (no mediaUrl() configured).
+    expect(() => tx(() => app.ts.submit({ entity: 'photo', id: 'ph_1' }, { image: 'ph_1.png', owner: 'u_author' }))).toThrow('no mediaUrl() configured');
+    expect(storage.db.prepare('SELECT count(*) AS n FROM app_rows').get()).toEqual({ n: 0 });
+    expect(storage.find('tskit_outbox', {})).toEqual([]);
+    app.ts.close();
+  });
+
+  it('refuses an async loader instead of writing outside the caller’s transaction', () => {
+    const app = makeApp({ overrides: { load: { user: () => null, post: async () => ({ title: 't', body: 'b', author: 'u' }), comment: () => null, photo: () => null } } });
+    expect(() => app.ts.submit(postRef)).toThrow(/async/);
+    app.ts.submit(postRef, { title: 't', body: 'b', author: 'u_author' });
+    expect(app.ts.outbox.pending()).toHaveLength(1);
+  });
+
+  it('awaited inside an open app transaction, sends nothing until it commits, and nothing after a rollback', async () => {
+    const storage = sqliteStorage(':memory:');
+    const app = makeApp({ storage });
+    storage.db.exec('BEGIN IMMEDIATE');
+    await app.ts.submit(postRef);
+    await sleep(30);
+    expect(app.coop.calls).toHaveLength(0);
+    storage.db.exec('ROLLBACK');
+    await app.ts.outbox.drain();
+    expect(app.coop.calls).toHaveLength(0);
+    expect(storage.find('tskit_outbox', {})).toEqual([]);
+
+    storage.db.exec('BEGIN IMMEDIATE');
+    await app.ts.submit(postRef);
+    await sleep(30);
+    expect(app.coop.calls).toHaveLength(0);
+    storage.db.exec('COMMIT');
+    // The kick from submit() delivers it once the transaction is gone; no explicit drain.
+    await vi.waitFor(() => expect(app.coop.calls).toHaveLength(1));
+    app.ts.close();
+  });
+});
+
+describe('library writes on a shared sqlite connection', () => {
+  it('a webhook arriving while the app holds a transaction across an await is not rolled back with it', async () => {
+    const storage = sqliteStorage(':memory:');
+    const app = makeApp({ storage });
+    storage.db.exec('BEGIN IMMEDIATE');
+    const res = deliver(app.ts, actionBody({ effect: 'remove', item: post, moderator: true }));
+    await sleep(30);
+    storage.db.exec('ROLLBACK');
+    expect((await res).body.outcome).toBe('applied remove');
+    expect(app.ts.status(postRef).state).toBe('removed');
+    expect(app.ts.webhookEvents()).toHaveLength(1);
+    app.ts.close();
+  });
+
+  it('delivery bookkeeping waits for the app transaction to end', async () => {
+    const storage = sqliteStorage(':memory:');
+    const app = makeApp({ storage });
+    app.ts.submit(postRef);
+    let release!: () => void;
+    app.coop.submitItems = async () => {
+      storage.db.exec('BEGIN IMMEDIATE');
+      await new Promise<void>((r) => (release = r));
+      return {};
+    };
+    const drained = app.ts.outbox.drain();
+    await sleep(10);
+    release();
+    await sleep(10);
+    storage.db.exec('ROLLBACK');
+    await drained;
+    expect(storage.find('tskit_outbox', {})[0]).toMatchObject({ status: 'done' });
+    app.ts.close();
+  });
+
+  it('whenIdle gives up with a clear error when a transaction stays open', async () => {
+    const storage = sqliteStorage(':memory:');
+    storage.db.exec('BEGIN');
+    await expect(whenIdle(storage, 20)).rejects.toBeInstanceOf(StorageBusyError);
+    storage.db.exec('ROLLBACK');
+    await whenIdle(storage, 20);
+  });
+});
+
+describe('construction', () => {
+  it('requires canReport', () => {
+    expect(() => makeApp({ overrides: { canReport: undefined as never } })).toThrow(ConfigError);
+  });
+
+  it('refuses undo, then and gate release names with no effect handler', () => {
+    const log: string[] = [];
+    const { restore: _restore, ...withoutRestore } = effects(log);
+    expect(() => makeApp({ overrides: { effects: withoutRestore } })).toThrow(/actions\.remove\.undo 'restore'/);
+  });
+});
