@@ -138,6 +138,30 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       expect(app.ts.webhookEvents().map((e) => e.deliveryId).sort()).toEqual(['d-1', 'd-2']);
     });
 
+    it('Coop-Delivery-Id: a different body under a processed delivery id is processed, not answered as a duplicate', async () => {
+      const warnings: string[] = [];
+      const app = setup({ log: { info() {}, warn: (m: string) => void warnings.push(m), error() {} } });
+      const send = (body: string) => app.ts.handleWebhook({ rawBody: Buffer.from(body), signature: signBody(body), deliveryId: 'X' });
+      expect((await send(actionBody({ effect: 'warn', item: post, moderator: true, reason: 'one' }))).body.outcome).toBe('applied warn');
+      const res = await send(actionBody({ effect: 'remove', item: post, moderator: true, reason: 'two' }));
+      expect(res.body).toMatchObject({ outcome: 'applied remove' });
+      expect(res.body.duplicate).toBeUndefined();
+      expect(app.ts.status(postRef).state).toBe('removed');
+      expect(warnings).toContainEqual(expect.stringContaining('delivery id X was already used for a different body'));
+    });
+
+    it('concurrent copies of one body under different delivery ids are applied once', async () => {
+      const app = setup();
+      const body = actionBody({ effect: 'ban', item: photo, moderator: true });
+      const send = (deliveryId: string) => app.ts.handleWebhook({ rawBody: Buffer.from(body), signature: signBody(body), deliveryId });
+      const results = await Promise.all([send('a'), send('b')]);
+      expect(results.map((r) => r.body.outcome)).toEqual(['applied ban; banked in knownBad', 'duplicate: already applied ban']);
+      expect(results[1]!.body.duplicate).toBe(true);
+      expect(app.banked).toEqual(['knownBad:ph_1']);
+      expect(app.ts.status({ entity: 'photo', id: 'ph_1' }).enforcements).toHaveLength(1);
+      expect(app.effectLog.filter((e) => e.startsWith('ban '))).toHaveLength(1);
+    });
+
     it('Coop-Delivery-Id: a delivery that failed is processed again on retry', async () => {
       let fail = true;
       const log: string[] = [];
@@ -379,6 +403,17 @@ describe('library writes on a shared sqlite connection', () => {
     storage.db.exec('ROLLBACK');
     await drained;
     expect(storage.find('tskit_outbox', {})[0]).toMatchObject({ status: 'done' });
+    app.ts.close();
+  });
+
+  it('a webhook answers 500 (so Coop retries) when its first ledger write finds the connection busy', async () => {
+    const storage = busyOnce(sqliteStorage(':memory:'));
+    const app = makeApp({ storage });
+    const body = actionBody({ effect: 'remove', item: post, moderator: true });
+    storage.failNext = true;
+    expect(await deliver(app.ts, body)).toEqual({ status: 500, body: { error: 'processing failed' } });
+    expect(app.ts.webhookEvents()).toEqual([]);
+    expect((await deliver(app.ts, body)).body.outcome).toBe('applied remove');
     app.ts.close();
   });
 

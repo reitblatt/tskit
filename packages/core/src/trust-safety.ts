@@ -198,7 +198,7 @@ export class TrustSafety<M = undefined> {
   readonly #entityByTypeId: Map<string, string>;
   readonly #effectByActionId: Map<string, string>;
   readonly #listeners = new Map<string, Set<(payload: never) => unknown>>();
-  readonly #inFlight = new Map<string, Promise<WebhookResult>>();
+  readonly #inFlight = new Map<string, { deliveryId: string | null; run: Promise<WebhookResult> }>();
   readonly #log: Pick<Console, 'info' | 'warn' | 'error'>;
   #pruneTimer: NodeJS.Timeout | undefined;
 
@@ -498,19 +498,22 @@ export class TrustSafety<M = undefined> {
     }
     const hash = bodyHash(raw);
     const deliveryId = typeof input.deliveryId === 'string' && input.deliveryId.trim() ? input.deliveryId.trim().slice(0, 200) : null;
-    const key = deliveryId ? `delivery:${deliveryId}` : `body:${hash}`;
-    const inFlight = this.#inFlight.get(key);
-    if (inFlight) {
-      // The original's answer: a duplicate of a delivery that fails must fail too, so Coop retries it.
-      const result = await inFlight;
-      return result.status === 200 ? { status: 200, body: { ...result.body, duplicate: true } } : result;
+    // One body at a time: copies of it (a retry, a replay, the same decision under another
+    // delivery id) are judged against the first copy's outcome, never alongside it.
+    for (let first = this.#inFlight.get(hash); first; first = this.#inFlight.get(hash)) {
+      if (first.deliveryId === deliveryId) {
+        // The original's answer: a duplicate of a delivery that fails must fail too, so Coop retries it.
+        const result = await first.run;
+        return result.status === 200 ? { status: 200, body: { ...result.body, duplicate: true } } : result;
+      }
+      await first.run.catch(() => {});
     }
     const run = this.#processWebhook(raw, hash, input.signature!, deliveryId);
-    this.#inFlight.set(key, run);
+    this.#inFlight.set(hash, { deliveryId, run });
     try {
       return await run;
     } finally {
-      this.#inFlight.delete(key);
+      this.#inFlight.delete(hash);
       this.outbox.kick();
     }
   }
@@ -545,22 +548,27 @@ export class TrustSafety<M = undefined> {
       error: null,
       banked: null,
     };
-    // Exact dedupe by delivery id. Without one there is no window: Ignore bodies legitimately repeat
-    // byte for byte, and the ledger makes actions and appeals idempotent (see #applyAction).
-    const seen = await this.#write(() => {
-      const done = deliveryId ? this.storage.find('tskit_webhook_events', { deliveryId }).find((e) => e.outcome !== null && e.error === null) : undefined;
-      if (!done) this.storage.insert('tskit_webhook_events', row);
-      return done;
-    });
-    if (seen) return { status: 200, body: { ok: true, duplicate: true, eventId: seen.eventId } };
+    let stored = false;
     try {
+      // Exact dedupe by delivery id and body: the id header isn't signed, so on its own it can't
+      // make a different body a duplicate. Without an id there is no window: Ignore bodies
+      // legitimately repeat byte for byte, and the ledger makes actions and appeals idempotent.
+      const seen = await this.#write(() => {
+        const sameId = deliveryId ? this.storage.find('tskit_webhook_events', { deliveryId }).filter((e) => e.outcome !== null && e.error === null) : [];
+        const done = sameId.find((e) => e.hash === hash);
+        if (!done) this.storage.insert('tskit_webhook_events', row);
+        return { done, reused: sameId.length > 0 };
+      });
+      if (seen.done) return { status: 200, body: { ok: true, duplicate: true, eventId: seen.done.eventId } };
+      stored = true;
+      if (seen.reused) this.#log.warn(`[tskit webhook] delivery id ${deliveryId} was already used for a different body; processing this one on its own`);
       // 200 for no-ops and items that aren't ours: Coop never retries 4xx, and a deleted item is final.
       const outcome = event ? await this.#dispatch(event, row) : 'ignored: not an item of this app';
       await this.#write(() => this.storage.update('tskit_webhook_events', row.id, { processedAt: Date.now(), outcome }));
       this.#log.info(`[tskit webhook] ${row.kind} ${row.ref ?? ''}: ${outcome}`);
       return { status: 200, body: { ok: true, outcome, eventId, ...(outcome.startsWith(DUPLICATE) ? { duplicate: true } : {}) } };
     } catch (e) {
-      await this.#write(() => this.storage.update('tskit_webhook_events', row.id, { error: String((e as Error)?.stack ?? e) })).catch(() => {});
+      if (stored) await this.#write(() => this.storage.update('tskit_webhook_events', row.id, { error: String((e as Error)?.stack ?? e) })).catch(() => {});
       this.#log.error(`[tskit webhook] ${row.kind} ${row.ref ?? ''} failed`, e);
       // 5xx so Coop retries.
       return { status: 500, body: { error: 'processing failed' } };
