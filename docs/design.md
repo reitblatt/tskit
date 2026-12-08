@@ -86,10 +86,10 @@ All TypeScript, ESM, Node ≥ 24, pnpm workspace under `packages/`.
 | --- | --- | --- |
 | `@tskit/core` | config types + `defineConfig`; `createTrustSafety`; entity mapping; Coop REST client; outbox; webhook verify/normalize/dedupe; enforcement ledger; reports/appeals state; event bus; storage adapter interface + `node:sqlite` and memory adapters | none (Node built-ins) |
 | `@tskit/media` | HMA client (lookup scoped to configured banks, add-to-bank, index status); `check()` gate; signed media URL helper | core |
-| `@tskit/express` | `ts.express()` router: webhook endpoint (raw body), JSON API for components, `requireActive()` middleware, static UI bundle | core, express (peer) |
+| `@tskit/express` | `tskitRouter(ts, { getUser })`: webhook endpoint (raw body), JSON API for components, static UI bundle; `requireActive(ts, …)` middleware | core, ui, express (peer) |
 | `@tskit/ui` | framework-free Web Components (`<ts-report-button>`, `<ts-appeal-form>`, `<ts-moderation-notice>`, `<ts-notifications>`, `<ts-my-reports>`, `<ts-upload-status>`) + SSR HTML helpers | none |
 | `@tskit/cli` | `tskit sync` (diff + apply), `tskit doctor`, `tskit webhooks replay` | core, media |
-| `@tskit/testing` | `moderator(ts)`: find/lock/decide jobs (GraphQL and UI-driving variants); `waitForJob`, `waitForBankIndex`, `resetQueues`; synthetic image fixtures; `install-browser.sh` | core, @playwright/test (peer) |
+| `@tskit/testing` | `Moderator` (`Moderator.fromConfig('tskit.config.js')`): find/lock/decide jobs (GraphQL and UI-driving variants); `waitForJob`, `waitForBankIndex`, `resetQueues`; synthetic image fixtures; `browserEnv()` + `tskit-install-browser` | core, media, @playwright/test (peer) |
 
 ### 3.2 Config (`tskit.config.js`)
 
@@ -153,7 +153,11 @@ const ts = createTrustSafety({
   load: {                                           // how to turn a ref into entity data (for submit/report/context)
     post: (id) => db.getPost(id), photo: (id) => db.getPhoto(id), user: (id) => db.getUser(id),
   },
+  relations: { thread: (postRef) => [...], byCreator: (userRef) => [...] },   // report context
+  describe: { user: (u) => '@' + u.username },      // display names in notifications
+  canReport: ({ reporter, target, data }) => true,  // e.g. only what the reporter can see
   mediaUrl: (ref, field) => signer.url(ref.id),     // URLs Coop/HMA/moderators fetch
+  media: hmaMedia({ read: (ref) => bytesOf(ref) }), // @tskit/media plugin → ts.media
 });
 
 ts.ref('post', id)                                  // typed entity reference
@@ -161,8 +165,9 @@ await ts.submit(ts.ref('post', id))                 // create/edit/delete → ou
 await ts.report({ reporter: ts.ref('user', uid), target: ts.ref('comment', cid), policy: 'spam', details,
                   context: 'auto' })                // thread/parent/author history from entity roles
 await ts.appeal({ user: ts.ref('user', uid), enforcementId, reason })   // ids/policies come from the ledger
-await ts.media.check({ bytes })                     // → { verdict: 'allow'|'hold'|'block', banks: [...] }
-ts.status(ref)                                      // { state, enforcements, appealable }
+await ts.media.check({ bytes, ref? })               // → { verdict: 'allow'|'hold'|'block', banks: [...] }
+ts.status(ref)                                      // { ref, state, enforcements }
+ts.me(userRef)                                      // { active, suspension, unread } for the UI
 ts.isActive(userRef)                                // false while suspended
 ts.on('decision.applied' | 'report.resolved' | 'appeal.decided' | 'webhook.rejected', handler)
 ts.inbox(userRef).list()                            // built-in notifications (optional)
@@ -177,7 +182,7 @@ Defaults the two apps had to hand-roll:
 
 ### 3.4 Webhooks: one endpoint, one event shape
 
-`app.use(ts.express())` mounts `POST /tskit/webhook` (raw body, before any body parser). Pipeline:
+`app.use(tskitRouter(ts, { getUser }))` mounts `POST /tskit/webhook` (raw body, before any body parser). Pipeline:
 
 1. **Verify.** RSA-SHA256 over the raw body using the key from the state file. A missing or invalid signature returns 401.
 2. **Classify by body shape, never by URL.** Action bodies carry `action`, ignore bodies carry `{id, typeId, data}`, appeal bodies carry `appealDecision`.
@@ -207,13 +212,13 @@ Both example apps are server-rendered without React. I chose Web Components plus
 | --- | --- | --- |
 | `<ts-report-button target="post:p_1">` + dialog | `POST /tskit/api/reports`; reasons from config `policies[].userText` | forum report form, photos report form |
 | `<ts-moderation-notice target=…>` | `GET /tskit/api/status/:ref` | "removed / only you can see this / blocked" placeholders |
-| `<ts-appeal-form enforcement=…>` | `POST /tskit/api/appeals` | forum `/appeals`, photos appeal form |
+| `<ts-appeal-form [enforcement=…]>` | `GET /tskit/api/me/enforcements`, `POST /tskit/api/appeals` | forum `/account` + `/appeals`, photos appeal form. Without `enforcement` it lists every decision about the user with an inline appeal form for each appealable one |
 | `<ts-my-reports>` | `GET /tskit/api/me/reports` | forum "my reports" |
 | `<ts-notifications>` | `GET /tskit/api/me/notifications` | both apps' notification lists |
 | `<ts-upload-status target=…>` | `GET /tskit/api/status/:ref` | photos status labels |
 | `<ts-suspended-banner>` | `GET /tskit/api/me` | forum suspended gating UI |
 
-Identity works like Clerk's "bring your own auth" mode: the middleware takes `getUser: (req) => ({ id })`, and every `/tskit/api` route authorizes against it. A user may report anything they can see, and may appeal only their own enforcements. `ts.requireActive()` blocks suspended users everywhere except the appeal and account routes, which are configurable.
+Identity works like Clerk's "bring your own auth" mode: the middleware takes `getUser: (req) => ({ id })`, and every `/tskit/api` route authorizes against it. A user may report anything they can see, and may appeal only their own enforcements. `requireActive(ts, { getUser, except })` blocks suspended users everywhere except the appeal and account routes, which are configurable.
 
 ### 3.6 Storage
 
@@ -226,7 +231,7 @@ The library owns its tables through an adapter interface:
 - `tskit_appeals`
 - `tskit_notifications`
 
-The prototype ships `node:sqlite` and in-memory adapters, and Postgres is the obvious next one. Apps keep their own domain state; the library never writes app tables, only calls effects.
+The prototype ships `node:sqlite` and in-memory adapters, and Postgres is the obvious next one. The interface is synchronous (`insert/update/get/find/transaction`), so a library write can join a transaction the app already has open on the same `node:sqlite` connection: `ts.submit()` inside the app's `BEGIN … COMMIT` commits or rolls back with the app's own write, and the outbox only sends after commit. A Postgres adapter needs an async variant of the interface. Apps keep their own domain state; the library never writes app tables, only calls effects.
 
 ### 3.7 Local dev and testing
 
@@ -301,6 +306,8 @@ Kept:
 
 Expected: roughly 1,300 → under 250 lines of T&S code.
 
+Result: done. T&S code went from ~1,300 lines (`src/coop/*` 458, `moderation.js` 195, `setup-coop.js` + `coop-admin.js` 315, T&S tables in `db.js` ~88, T&S routes in `server.js` ~140, T&S views ~110, plus the 22-line browser script) to ~210 (`tskit.config.js` 80, `src/trust-safety.js` 75, ~37 lines of `server.js`, ~16 of `views.js`, two state columns). Test helpers went from 223 to 90 lines. All 11 E2E scenarios pass through the library, with moderator decisions still made in Coop's review console.
+
 **Photos.** Removed:
 
 - `setup-coop.js`, `coopGraphql.js`, `coopClient.js`, `outbox.js`, `hma.js` and `webhookVerify.js`.
@@ -334,6 +341,32 @@ Expected: roughly 1,100 → under 250 lines.
 | Osprey out of v1, optional event sink later | per-item needs; heavy runtime; no Coop hand-off |
 | No classifier faked; classification = Coop signals available to the org | per task; R4 |
 | Test kit decides through GraphQL by default, console driving optional | fast and deterministic; console driving is kept in the example suites to prove the real path |
+| Express integration is `tskitRouter(ts, opts)` / `requireActive(ts, opts)`, not `ts.express()` | keeps `@tskit/core` free of an Express dependency; the router needs the app's `getUser` anyway |
+| Media is a plugin: `createTrustSafety({ media: hmaMedia({ read }) })` → `ts.media` | core has no HMA dependency; `ban` actions call `ts.media.addToBank` |
+| Storage interface is synchronous | lets library writes (reports, outbox rows) join the app's own `node:sqlite` transaction; see 3.6 |
+| Outbox `kick()` defers to a microtask | rows enqueued inside an app transaction are read and sent only after it commits |
+| Field specs: `'string!'` marks a required field, `'ref:user'` a related item | one-line field declarations; Coop needs `required` per field |
+| Extra action keys: `state`, `label`, `message`, `review`, `appealable`; entity `noun`; `media.gate.release`; `notifications.{messages,links}` | needed to reproduce the forum's exact user-facing behaviour (states shown to owners, per-action notification text, the appeal link) without app code |
+| `canReport` hook, default "anything that loads" | forum refuses reports on removed or deleted items; that is app visibility, not library state |
+| `describe` per entity for display names; content without a `displayName` role is "your comment" / "a comment" | reproduces the forum's notification wording |
+| Strike/automated decisions are "Our automated filters", moderator decisions "A moderator" (`by` inferred: `actorEmail` → moderator, rules → rule, else strikes) | Coop sends no explicit source |
+| A rule decision never overrides an existing moderator decision (including a dismiss) for the same item | Coop sends no ordering information |
+| `sync` adopts existing Coop objects by name and applies changes in three dependency stages (types/policies/banks → actions → rules/queues/callbacks/strikes) | the forum org already existed; ids for new objects are only known after the previous stage |
+| Test image fixtures are PNG only (built-in zlib encoder, no image library) | no new dependency; photos keeps its own JPEG fixtures |
+| Report button markup is phrasing content (`<span role=status>`) | a `<p>` inside the element broke out of a surrounding paragraph when parsed |
+
+### Dependencies
+
+| Package | Version | Where | License |
+| --- | --- | --- | --- |
+| typescript | 6.0.3 | root dev | Apache-2.0 |
+| vitest | 5.1.2 | root dev | MIT |
+| @types/node | 24.19.4 | root dev | MIT |
+| @types/express | 5.0.6 | root dev | MIT |
+| express | ^5.0.0 (5.3.0 in dev) | peer of `@tskit/express` | MIT |
+| @playwright/test | ^1.50.0 (1.65.2 in dev) | peer of `@tskit/testing` | Apache-2.0 |
+
+Runtime code otherwise uses Node built-ins only (`node:sqlite`, `node:crypto`, `node:zlib`, `fetch`).
 
 ## 8. Decisions from mark (2026-12-08)
 
