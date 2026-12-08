@@ -47,6 +47,30 @@ export function renderPattern(seed, size = 256) {
   return { width: size, height: size, data: px };
 }
 
+/**
+ * The image under a seeded 8×8 grid of dark and light blocks, half of each: strong edges whatever
+ * the pattern, so PDQ always gets a usable hash (HMA rejects a flat or low-contrast image's hash).
+ * Banked seed images use renderPattern alone, so they keep matching what the banks hold.
+ */
+export function highContrast(img, seed) {
+  const rnd = mulberry32(seedFromString(`contrast/${seed}`));
+  const n = 8;
+  const light = Array.from({ length: n * n }, (_, i) => i < (n * n) / 2);
+  for (let i = light.length - 1; i > 0; i--) {
+    const j = Math.floor(rnd() * (i + 1));
+    [light[i], light[j]] = [light[j], light[i]];
+  }
+  const data = Buffer.from(img.data);
+  for (let y = 0; y < img.height; y++) {
+    for (let x = 0; x < img.width; x++) {
+      const isLight = light[Math.min(n - 1, Math.floor((y * n) / img.height)) * n + Math.min(n - 1, Math.floor((x * n) / img.width))];
+      const o = (y * img.width + x) * 4;
+      for (let c = 0; c < 3; c++) data[o + c] = (isLight ? 192 : 0) + (data[o + c] >> 2);
+    }
+  }
+  return { ...img, data };
+}
+
 /** A "slightly altered copy": brightness shift, pixel noise, then lossy JPEG re-encode. */
 export function alter(img, seed = 1) {
   const rnd = mulberry32(seed);

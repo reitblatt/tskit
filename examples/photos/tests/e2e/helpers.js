@@ -3,16 +3,18 @@ import { Moderator } from '@tskit/testing';
 import crypto from 'node:crypto';
 import { resolve } from 'node:path';
 
-import { alter, renderPattern, toJpeg, toPng } from '../../scripts/images.js';
+import { alter, highContrast, renderPattern, toJpeg, toPng } from '../../scripts/images.js';
 import seeds from '../../scripts/seed-images.json' with { type: 'json' };
 
 export const runId = () => crypto.randomBytes(4).toString('hex');
 export const photo = (id) => ({ entity: 'photo', id });
 
 // ---------------------------------------------------------------- images
+const uniqueImage = (tag) => highContrast(renderPattern(`unique/${tag}`), `unique/${tag}`);
 export const images = {
-  unique: (tag = runId()) => ({ name: `${tag}.png`, mimeType: 'image/png', buffer: toPng(renderPattern(`unique/${tag}`)) }),
-  uniqueAltered: (tag) => ({ name: `${tag}-alt.jpg`, mimeType: 'image/jpeg', buffer: toJpeg(alter(renderPattern(`unique/${tag}`), 7)) }),
+  // High-contrast, so HMA always gets a PDQ hash and the gate's verdict is about banks, not hashing.
+  unique: (tag = runId()) => ({ name: `${tag}.png`, mimeType: 'image/png', buffer: toPng(uniqueImage(tag)) }),
+  uniqueAltered: (tag) => ({ name: `${tag}-alt.jpg`, mimeType: 'image/jpeg', buffer: toJpeg(alter(uniqueImage(tag), 7)) }),
   knownBad: () => ({ name: 'kb.png', mimeType: 'image/png', buffer: toPng(renderPattern(seeds['known-bad-1'])) }),
   knownBadAltered: () => ({ name: 'kb-alt.jpg', mimeType: 'image/jpeg', buffer: toJpeg(alter(renderPattern(seeds['known-bad-1']), 3)) }),
   needsReview: () => ({ name: 'nr.png', mimeType: 'image/png', buffer: toPng(renderPattern(seeds['needs-review-1'])) }),

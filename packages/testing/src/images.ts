@@ -57,6 +57,31 @@ export function renderPattern(seed: string | number, size = 256): RgbaImage {
   return { width: size, height: size, data: px };
 }
 
+/**
+ * The image under a seeded 8×8 grid of dark and light blocks, half of each: strong edges whatever
+ * the pattern, so PDQ always gets a usable hash (a flat or low-contrast image gets none, and HMA
+ * rejects it). Each seed gives a different grid, so different seeds don't match each other.
+ */
+export function highContrast(img: RgbaImage, seed: string | number): RgbaImage {
+  const rnd = mulberry32(typeof seed === 'string' ? seedFromString(`contrast/${seed}`) : seed ^ 0x5bd1e995);
+  const n = 8;
+  const light = Array.from({ length: n * n }, (_, i) => i < (n * n) / 2);
+  for (let i = light.length - 1; i > 0; i--) {
+    const j = Math.floor(rnd() * (i + 1));
+    [light[i], light[j]] = [light[j]!, light[i]!];
+  }
+  const data = Buffer.from(img.data);
+  for (let y = 0; y < img.height; y++) {
+    for (let x = 0; x < img.width; x++) {
+      const isLight = light[Math.min(n - 1, Math.floor((y * n) / img.height)) * n + Math.min(n - 1, Math.floor((x * n) / img.width))];
+      const o = (y * img.width + x) * 4;
+      // Dark blocks span 0–63, light ones 192–255: at least 128 apart, pattern detail kept inside.
+      for (let c = 0; c < 3; c++) data[o + c] = (isLight ? 192 : 0) + (data[o + c]! >> 2);
+    }
+  }
+  return { ...img, data };
+}
+
 /** A near-duplicate: brightness shift plus pixel noise. Still a perceptual-hash match. */
 export function alter(img: RgbaImage, seed = 1): RgbaImage {
   const rnd = mulberry32(seed);
@@ -101,6 +126,9 @@ export const images = {
   pattern: (seed: string) => toPng(renderPattern(seed)),
   /** Near-duplicate PNG of `pattern(seed)`. */
   altered: (seed: string, noiseSeed = 7) => toPng(alter(renderPattern(seed), noiseSeed)),
-  /** An image no bank should match. */
-  unrelated: () => toPng(renderPattern(`unrelated/${Date.now()}/${Math.random()}`)),
+  /** An image no bank should match; high-contrast, so it always gets a PDQ hash. */
+  unrelated: () => {
+    const seed = `unrelated/${Date.now()}/${Math.random()}`;
+    return toPng(highContrast(renderPattern(seed), seed));
+  },
 };
