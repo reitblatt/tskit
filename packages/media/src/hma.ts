@@ -9,7 +9,12 @@ export interface HmaLookupResult {
   /** HMA bank names with at least one match. */
   matchedBanks: string[];
   matches: HmaMatch[];
+  /** The media yielded no usable hash (e.g. a flat or tiny image has no valid PDQ hash): nothing can match it. */
+  unhashable?: true;
 }
+
+/** HMA's 400 for media it hashed but whose hash isn't a valid signal (`invalid signal: ...`). */
+const UNHASHABLE = /invalid signal|invalid pdq/i;
 
 export class HmaError extends Error {
   override name = 'HmaError';
@@ -34,7 +39,12 @@ export class HmaClient {
     form.append('photo', new Blob([bytes]), opts.filename ?? 'upload');
     const qs = new URLSearchParams({ banks: bankNames.join(','), bypass_coinflip: 'true' });
     const res = await fetch(`${this.url}/m/lookup?${qs}`, { method: 'POST', body: form, signal: AbortSignal.timeout(this.#timeoutMs) });
-    if (!res.ok) throw new HmaError(`HMA lookup failed: ${res.status} ${(await res.text()).slice(0, 300)}`);
+    if (!res.ok) {
+      const text = await res.text();
+      // No usable hash is "no match", not an outage: only real failures should trigger onError.
+      if (res.status === 400 && UNHASHABLE.test(text)) return { matchedBanks: [], matches: [], unhashable: true };
+      throw new HmaError(`HMA lookup failed: ${res.status} ${text.slice(0, 300)}`);
+    }
     // { <signal_type>: { <bank_name>: [{ bank_content_id, distance }] } }
     const body = (await res.json()) as Record<string, Record<string, Omit<HmaMatch, 'signalType' | 'bank'>[]>>;
     const matched = new Set<string>();
@@ -89,7 +99,8 @@ export class HmaClient {
       }
       throw new HmaError(`HMA could not hash ${url}: ${res.status} ${message.slice(0, 300)}`);
     }
-    return JSON.parse(text) as Record<string, string>;
+    // An empty hash means HMA fetched the media but got no usable signal from it.
+    return Object.fromEntries(Object.entries(JSON.parse(text) as Record<string, string>).filter(([, h]) => typeof h === 'string' && h !== ''));
   }
 
   /** Index build status. New bank content only matches after the next rebuild (R10). */

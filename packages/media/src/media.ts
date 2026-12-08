@@ -12,6 +12,8 @@ export interface GateResult {
   matches: HmaLookupResult['matches'];
   /** Set when HMA failed and `onError` decided the verdict. */
   error?: string;
+  /** The media yielded no usable hash, so nothing could match it: allowed, not an HMA failure. */
+  unhashable?: true;
   ms: number;
 }
 
@@ -76,7 +78,7 @@ export function hmaMedia(opts: MediaOptions = {}): (ts: AnyTrustSafety) => Media
             const found = await requireHma().lookup(bytes, [...names.keys()], { filename });
             const banks = found.matchedBanks.map((n) => names.get(n)).filter((k): k is string => Boolean(k));
             const verdict: GateVerdict = banks.some((b) => block.includes(b)) ? 'block' : banks.some((b) => hold.includes(b)) ? 'hold' : 'allow';
-            result = { verdict, banks, matches: found.matches, ms: Date.now() - started };
+            result = { verdict, banks, matches: found.matches, ...(found.unhashable ? { unhashable: true } : {}), ms: Date.now() - started };
           } catch (e) {
             // Never publish unchecked media by accident: the default is to hold it for review.
             result = { verdict: gate.onError ?? 'hold', banks: [], matches: [], error: (e as Error).message, ms: Date.now() - started };

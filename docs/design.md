@@ -132,7 +132,7 @@ export default defineConfig({
   queues: { reports: { default: true }, appeals: { appeals: true, default: true } },
   strikes: [{ threshold: 3, do: ['suspend'] }],
   appeals: { enabled: true },
-  media: { gate: { block: ['knownBad'], hold: ['needsReview'], onError: 'hold' } },
+  media: { gate: { block: ['knownBad'], hold: ['needsReview'], onError: 'hold' } }, // onError: HMA down or failing; media with no usable hash (HMA 400 "invalid signal") is allowed
 });
 ```
 

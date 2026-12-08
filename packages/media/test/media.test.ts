@@ -34,10 +34,17 @@ beforeAll(async () => {
       const target = url.searchParams.get('url')!;
       const ok = target.startsWith('http://reachable/');
       res.writeHead(ok ? 200 : 400, { 'content-type': 'application/json' });
+      // A flat image: fetched and hashed, but PDQ gives nothing usable.
+      if (target.startsWith('http://reachable/flat')) return res.end(JSON.stringify({ pdq: '', md5: 'd41d8' }));
       return res.end(JSON.stringify(ok ? { pdq: 'abc' } : { message: `Failed to fetch URL: Connection refused (${target})` }));
     }
     const form = await new Request('http://x', { method: 'POST', body: raw, headers: { 'content-type': req.headers['content-type']! } }).formData();
     const bytes = Buffer.from(await (form.get('photo') as Blob).arrayBuffer()).toString();
+    if (url.pathname === '/m/lookup' && bytes.startsWith('FLAT')) {
+      // Like HMA when the image's PDQ hash isn't a valid signal (matching.py query_index).
+      res.writeHead(400, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ message: 'invalid signal: Invalid PDQ hash: quality too low' }));
+    }
     if (url.pathname === '/m/lookup') {
       const banks = url.searchParams.get('banks')!.split(',');
       lookups.push(url.searchParams.get('banks')!);
@@ -135,6 +142,30 @@ describe('media gate', () => {
     } finally {
       down = false;
     }
+  });
+
+  it('allows media with no usable hash (HMA 400 invalid signal): nothing can match it, and it is not an outage', async () => {
+    const { ts } = setup();
+    const ref = ts.ref('photo', 'ph_flat');
+    const result = await ts.media.check({ bytes: Buffer.from('FLAT grey square'), ref });
+    expect(result).toMatchObject({ verdict: 'allow', banks: [], unhashable: true });
+    expect(result.error).toBeUndefined();
+    expect(ts.status(ref).state).toBe('published');
+  });
+
+  it('still applies onError to other 4xx answers from HMA', async () => {
+    await expect(new HmaClient({ url: hmaUrl }).lookup(Buffer.from('x'), ['KNOWN_BAD'], { filename: 'x' }).then(() => 'ok')).resolves.toBe('ok');
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response('Missing multipart/form-data file upload', { status: 400 })) as typeof fetch;
+    try {
+      expect(await setup().ts.media.check({ bytes: Buffer.from('x') })).toMatchObject({ verdict: 'hold', error: expect.stringMatching(/400/) });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it('hashUrl drops empty hashes (fetched, but no usable signal)', async () => {
+    expect(await new HmaClient({ url: hmaUrl }).hashUrl('http://reachable/flat.png')).toEqual({ md5: 'd41d8' });
   });
 
   it('allows without a lookup when no gate is configured', async () => {
