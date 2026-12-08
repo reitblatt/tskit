@@ -172,7 +172,10 @@ export interface TrustSafetyEvents {
   'report.resolved': { report: ReportRow; event: ModerationEvent };
   'appeal.decided': { appeal: AppealRow; enforcement: EnforcementRow; event: ModerationEvent };
   'webhook.rejected': { reason: string; signature?: string };
-  /** A signed, valid body that was answered 200 but not acted on (see the design's replay and ordering rules). */
+  /**
+   * A signed, valid body answered 200 but not acted on, or only partly: an Ignore for an older
+   * version dismisses only what came before the next version (see the design's replay and ordering rules).
+   */
   'webhook.refused': { event: ModerationEvent; reason: string; eventId: string; deliveryId: string | null };
   'notification.created': { notification: NotificationRow };
   'outbox.parked': { row: OutboxRow; error: Error };
@@ -805,7 +808,6 @@ export class TrustSafety<M = undefined> {
     // versions (holds and reports after the next version was submitted, rules on them) alone.
     const stale = this.#olderVersion(event, refKey);
     const newer = stale?.next ?? null;
-    if (newer !== null) this.#refuse(event, row, 'Ignore is for an older version of the item; only what came before the current version is dismissed');
     // A dismiss lifts review holds (photos: "Ignore" on a held photo publishes it). A gate block
     // is a known-bad match, not a hold: dismissing a job about the item doesn't publish it.
     const holds = this.#active(refKey)
@@ -844,6 +846,8 @@ export class TrustSafety<M = undefined> {
       return this.#resolveReports(refKey, 'no_violation', render(this.messages.reportDismissed, { reported }));
     });
     for (const report of resolved) this.#emit('report.resolved', { report, event });
+    // Once its writes are done: a failed attempt (500, retried) doesn't report it again.
+    if (newer !== null) this.#refuse(event, row, 'Ignore is for an older version of the item; only what came before the next version is dismissed');
     return `dismissed${newer !== null ? ' an older version' : ''}; resolved ${resolved.length} report(s)${holds.length ? `; lifted ${holds.length} hold(s)` : ''}`;
   }
 
@@ -886,10 +890,10 @@ export class TrustSafety<M = undefined> {
   }
 
   /**
-   * Only reports Coop has accepted are resolved: one still in the outbox will join or
-   * open a Coop job of its own and get its own decision.
+   * Resolves the item's open reports (only those made in a millisecond before sequence number
+   * `before`, when given). Only reports Coop has accepted are resolved: one still in the outbox
+   * will join or open a Coop job of its own and get its own decision.
    */
-  /** Resolves the item's open reports (only those made in a millisecond before sequence number `before`, when given). */
   #resolveReports(refKey: string, resolution: 'actioned' | 'no_violation', message: string, before = Infinity): ReportRow[] {
     const open = this.storage.find('tskit_reports', { target: refKey, status: 'submitted' }).filter((r) => Date.parse(r.createdAt) < Math.floor(before / 1000));
     const now = nowIso();

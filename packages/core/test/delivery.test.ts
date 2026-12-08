@@ -231,6 +231,31 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       expect(refused).toEqual([]);
     });
 
+    it('an older-version Ignore that fails and is retried is reported as refused once', async () => {
+      let fail = true;
+      const app = setup({
+        effects: effects([], {
+          approve: () => {
+            if (fail) {
+              fail = false;
+              throw new Error('db locked');
+            }
+          },
+        }),
+      });
+      const refused: string[] = [];
+      app.ts.on('webhook.refused', (e) => void refused.push(e.reason));
+      await submitted(app, photoRef);
+      await deliver(app.ts, actionBody({ effect: 'hold', item: photo, rule: 'Caption terms' }));
+      app.db.photos.get('ph_1')!.caption = 'edited';
+      await submitted(app, photoRef);
+      const ignore = coopIgnore('sunset', 'a');
+      expect((await deliver(app.ts, ignore)).status).toBe(500);
+      expect(refused).toEqual([]);
+      expect((await deliver(app.ts, ignore)).body.outcome).toBe('dismissed an older version; resolved 0 report(s); lifted 1 hold(s)');
+      expect(refused).toHaveLength(1);
+    });
+
     it("an Ignore whose data is the item's current version is a full dismiss", async () => {
       const app = setup();
       await submitted(app, photoRef);
