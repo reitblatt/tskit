@@ -1,0 +1,184 @@
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import { createTrustSafety, defineConfig, memoryStorage } from '@tskit/core';
+import { createMediaSigner, HmaClient, hmaMedia } from '@tskit/media';
+
+import { actionBody, deliver, publicKeyPem } from '../../core/test/harness.js';
+
+/** Stand-in for HMA's HTTP API: images whose bytes start with a bank name match that bank. */
+let server: Server;
+let hmaUrl = '';
+const lookups: string[] = [];
+const added: { bank: string; bytes: string; metadata: string }[] = [];
+let down = false;
+
+beforeAll(async () => {
+  server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const raw = Buffer.concat(chunks);
+    const url = new URL(req.url!, 'http://hma');
+    if (down) return res.writeHead(503).end('down');
+    const form = await new Request('http://x', { method: 'POST', body: raw, headers: { 'content-type': req.headers['content-type']! } }).formData();
+    const bytes = Buffer.from(await (form.get('photo') as Blob).arrayBuffer()).toString();
+    if (url.pathname === '/m/lookup') {
+      const banks = url.searchParams.get('banks')!.split(',');
+      lookups.push(url.searchParams.get('banks')!);
+      const hit = banks.find((b) => bytes.startsWith(b));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ pdq: hit ? { [hit]: [{ bank_content_id: 7, distance: 3 }] } : {} }));
+    }
+    const m = url.pathname.match(/^\/c\/bank\/([^/]+)\/content$/);
+    if (m) {
+      added.push({ bank: decodeURIComponent(m[1]!), bytes, metadata: String(form.get('metadata') ?? '') });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ id: added.length }));
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  hmaUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+afterAll(() => server.close());
+
+const config = defineConfig({
+  coop: { url: 'http://coop.test', apiKey: 'k' },
+  hma: { url: 'set-in-test' },
+  webhookUrl: 'http://app.test/tskit/webhook',
+  entities: {
+    user: { kind: 'user', fields: { name: 'string' } },
+    photo: { kind: 'content', fields: { image: 'image', owner: 'ref:user' }, roles: { creatorId: 'owner' } },
+  },
+  policies: { prohibited: { name: 'Prohibited imagery' } },
+  actions: {
+    remove: { name: 'Remove photo', on: ['photo'], state: 'removed', undo: 'restore' },
+    ban: { name: 'Remove and ban', on: ['photo'], bank: 'knownBad', then: 'remove', state: 'removed', undo: 'restore' },
+  },
+  banks: { knownBad: { name: 'Known bad' }, needsReview: { name: 'Needs review' }, other: { name: 'Other' } },
+  media: { gate: { block: ['knownBad'], hold: ['needsReview'], onError: 'hold', release: 'approve' } },
+});
+
+function setup(gate?: typeof config.media) {
+  const effects: string[] = [];
+  const ts = createTrustSafety({
+    config: { ...config, hma: { url: hmaUrl }, media: gate ?? config.media },
+    state: {
+      coopUrl: '', orgId: 'o', webhookUrl: '', publicSigningKey: publicKeyPem, syncedAt: '',
+      itemTypes: { user: 'T_user', photo: 'T_photo' }, policies: { prohibited: 'P1' }, actions: { remove: 'A_remove', ban: 'A_ban' },
+      banks: {
+        knownBad: { id: '1', name: 'Known bad', hmaName: 'KNOWN_BAD' },
+        needsReview: { id: '2', name: 'Needs review', hmaName: 'NEEDS_REVIEW' },
+        other: { id: '3', name: 'Other', hmaName: 'OTHER_TENANT' },
+      },
+      queues: {}, rules: {},
+    },
+    storage: memoryStorage(),
+    coop: { submitItems: async () => ({}), submitReport: async () => ({}), submitAppeal: async () => ({}) },
+    outbox: { autoStart: false },
+    log: { info() {}, warn() {}, error() {} },
+    load: { user: () => ({ name: 'u' }), photo: (id) => ({ image: `http://app.test/m/${id}.png`, owner: 'u1' }) },
+    effects: { remove: (c) => effects.push(`remove ${c.ref.id}`), approve: (c) => effects.push(`approve ${c.ref.id}`) },
+    media: hmaMedia({ read: (ref) => Buffer.from(`bytes-of-${ref.id}`) }),
+  });
+  return { ts, effects };
+}
+
+describe('media gate', () => {
+  it('looks up only the gate banks, never every tenant', async () => {
+    const { ts } = setup();
+    lookups.length = 0;
+    await ts.media.check({ bytes: Buffer.from('nothing') });
+    expect(lookups).toEqual(['KNOWN_BAD,NEEDS_REVIEW']);
+    await expect(new HmaClient({ url: hmaUrl }).lookup(Buffer.from('x'), [])).rejects.toThrow(/refusing/);
+  });
+
+  it('block wins over hold; no match allows', async () => {
+    const { ts } = setup();
+    expect(await ts.media.check({ bytes: Buffer.from('KNOWN_BAD image') })).toMatchObject({ verdict: 'block', banks: ['knownBad'] });
+    expect(await ts.media.check({ bytes: Buffer.from('NEEDS_REVIEW image') })).toMatchObject({ verdict: 'hold', banks: ['needsReview'] });
+    expect(await ts.media.check({ bytes: Buffer.from('benign') })).toMatchObject({ verdict: 'allow', banks: [] });
+    expect((await ts.media.check({ bytes: Buffer.from('OTHER_TENANT image') })).verdict).toBe('allow');
+  });
+
+  it('applies onError when HMA fails (default hold, configurable)', async () => {
+    down = true;
+    try {
+      const held = await setup().ts.media.check({ bytes: Buffer.from('x') });
+      expect(held).toMatchObject({ verdict: 'hold' });
+      expect(held.error).toMatch(/503/);
+      const open = await setup({ gate: { block: ['knownBad'], onError: 'allow' } }).ts.media.check({ bytes: Buffer.from('x') });
+      expect(open.verdict).toBe('allow');
+      const closed = await setup({ gate: { block: ['knownBad'], onError: 'block' } }).ts.media.check({ bytes: Buffer.from('x') });
+      expect(closed.verdict).toBe('block');
+    } finally {
+      down = false;
+    }
+  });
+
+  it('allows without a lookup when no gate is configured', async () => {
+    lookups.length = 0;
+    expect((await setup({}).ts.media.check({ bytes: Buffer.from('KNOWN_BAD') })).verdict).toBe('allow');
+    expect(lookups).toEqual([]);
+  });
+
+  it('records holds in the ledger until a moderator dismisses them', async () => {
+    const { ts, effects } = setup();
+    const ref = ts.ref('photo', 'ph_9');
+    await ts.media.check({ bytes: Buffer.from('NEEDS_REVIEW x'), ref });
+    expect(ts.status(ref).state).toBe('held');
+    await deliver(ts as never, JSON.stringify({ id: 'ph_9', typeId: 'T_photo', data: {} }));
+    expect(ts.status(ref).state).toBe('published');
+    expect(effects).toEqual(['approve ph_9']);
+  });
+
+  it('a moderator action replaces a gate block', async () => {
+    const { ts } = setup();
+    const ref = ts.ref('photo', 'ph_8');
+    await ts.media.check({ bytes: Buffer.from('KNOWN_BAD x'), ref });
+    expect(ts.status(ref).state).toBe('blocked');
+    await deliver(ts as never, actionBody({ effect: 'remove', item: { id: 'ph_8', typeId: 'T_photo' }, moderator: true }));
+    expect(ts.status(ref).state).toBe('removed');
+  });
+});
+
+describe('bank effects', () => {
+  it('ban adds the image to the bank via read(), then removes', async () => {
+    const { ts, effects } = setup();
+    added.length = 0;
+    const res = await deliver(ts as never, actionBody({ effect: 'ban', item: { id: 'ph_1', typeId: 'T_photo' }, moderator: true }));
+    expect(res.body.outcome).toBe('applied ban');
+    expect(added).toEqual([{ bank: 'KNOWN_BAD', bytes: 'bytes-of-ph_1', metadata: '{"content_id":"photo:ph_1"}' }]);
+    expect(effects).toEqual(['remove ph_1']);
+  });
+
+  it('a failed add-to-bank answers 500 so Coop retries', async () => {
+    const { ts, effects } = setup();
+    down = true;
+    try {
+      const res = await deliver(ts as never, actionBody({ effect: 'ban', item: { id: 'ph_2', typeId: 'T_photo' }, moderator: true }));
+      expect(res.status).toBe(500);
+      expect(effects).toEqual([]);
+    } finally {
+      down = false;
+    }
+  });
+});
+
+describe('media signer', () => {
+  it('signs, verifies and expires URLs', () => {
+    let now = 1_000;
+    const signer = createMediaSigner({ secret: 's3cret', baseUrl: 'http://172.17.0.1:4200/', ttlMs: 60_000, now: () => now });
+    const url = new URL(signer.url('ph_1', 'png'));
+    expect(url.origin + url.pathname).toBe('http://172.17.0.1:4200/media/ph_1.png');
+    const q = Object.fromEntries(url.searchParams);
+    expect(signer.verifyRequest('ph_1.png', q)).toBe('ph_1');
+    expect(signer.verifyRequest('ph_2.png', q)).toBeNull();
+    expect(signer.verify('ph_1', q.exp, `${q.sig}x`)).toBe(false);
+    expect(createMediaSigner({ secret: 'other', baseUrl: 'http://x' }).verify('ph_1', q.exp, q.sig)).toBe(false);
+    now += 60_001;
+    expect(signer.verifyRequest('ph_1.png', q)).toBeNull();
+  });
+});

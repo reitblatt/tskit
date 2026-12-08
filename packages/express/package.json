@@ -15,5 +15,9 @@
   },
   "files": [
     "dist"
-  ]
+  ],
+  "dependencies": {
+    "@tskit/core": "workspace:*",
+    "@tskit/ui": "workspace:*"
+  }
 }

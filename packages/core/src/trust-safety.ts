@@ -545,7 +545,9 @@ export class TrustSafety<M = undefined> {
 
     const resolved = this.storage.transaction(() => {
       for (const e of this.#active(refKey)) {
-        if (e.id !== existing?.id && this.config.actions[e.effect]?.undo === effect) {
+        // The pre-publish gate is provisional: a moderator's decision replaces it.
+        const supersededGate = e.by === 'gate' && event.by === 'moderator';
+        if (e.id !== existing?.id && (supersededGate || this.config.actions[e.effect]?.undo === effect)) {
           this.storage.update('tskit_enforcements', e.id, { reversedAt: nowIso() });
         }
       }
@@ -563,9 +565,9 @@ export class TrustSafety<M = undefined> {
     const refKey = formatRef(event.ref);
     const data = await this.load(event.ref);
     // A dismiss lifts review holds (photos: "Ignore" on a held photo publishes it).
-    const holds = this.#active(refKey).filter((e) => this.config.actions[e.effect]?.review);
+    const holds = this.#active(refKey).filter((e) => this.config.actions[e.effect]?.review || e.by === 'gate');
     for (const hold of holds) {
-      const undo = this.config.actions[hold.effect]!.undo;
+      const undo = hold.by === 'gate' ? this.config.media?.gate?.release : this.config.actions[hold.effect]?.undo;
       if (undo && data) await this.#runEffect(undo, { ref: event.ref, event, enforcement: hold, reversal: true });
     }
     const reported = await this.#describe(event.ref, 'other', data);

@@ -113,6 +113,8 @@ export interface MediaGateConfig {
   hold?: string[];
   /** Verdict when HMA is unreachable. Default 'hold'. */
   onError?: 'allow' | 'hold' | 'block';
+  /** Effect run when a moderator dismisses an item the gate held (e.g. 'approve'). */
+  release?: string;
 }
 
 export interface Messages {

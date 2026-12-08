@@ -50,15 +50,37 @@ importers:
         specifier: ^1.65.2
         version: 1.65.2
 
-  packages/cli: {}
+  packages/cli:
+    dependencies:
+      '@tskit/core':
+        specifier: workspace:*
+        version: link:../core
+      '@tskit/media':
+        specifier: workspace:*
+        version: link:../media
 
   packages/core: {}
 
-  packages/express: {}
+  packages/express:
+    dependencies:
+      '@tskit/core':
+        specifier: workspace:*
+        version: link:../core
+      '@tskit/ui':
+        specifier: workspace:*
+        version: link:../ui
 
-  packages/media: {}
+  packages/media:
+    dependencies:
+      '@tskit/core':
+        specifier: workspace:*
+        version: link:../core
 
-  packages/testing: {}
+  packages/testing:
+    dependencies:
+      '@tskit/core':
+        specifier: workspace:*
+        version: link:../core
 
   packages/ui: {}
 
