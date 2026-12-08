@@ -636,6 +636,22 @@ export class TrustSafety<M = undefined> {
     this.storage.update('tskit_enforcements', e.id, { reversedAt: nowIso(), reversedSeq: nextSeq() });
   }
 
+  /**
+   * A retry of a delivery that failed after banking reuses that content instead of banking a
+   * second copy. Only a retry: a failed copy that no later copy has processed, and never content an
+   * appeal or reversal took out of the bank since.
+   */
+  #bankedByFailedAttempt(row: WebhookEventRow, refKey: string): EnforcementRow['banked'] {
+    const copies = this.storage.find('tskit_webhook_events', { hash: row.hash }).filter((e) => e.id !== row.id);
+    const unbanked = this.storage.find('tskit_enforcements', { ref: refKey }).filter((e) => e.reversedAt && e.banked);
+    const failed = copies
+      .filter((e) => e.error !== null && e.banked)
+      .filter((e) => !copies.some((c) => c.error === null && c.outcome !== null && c.receivedAt >= e.receivedAt))
+      .filter((e) => !unbanked.some((u) => u.banked!.bank === e.banked!.bank && u.banked!.contentId === e.banked!.contentId))
+      .sort((a, b) => b.receivedAt - a.receivedAt);
+    return failed[0]?.banked ?? null;
+  }
+
   #isProvisional(e: EnforcementRow): boolean {
     return e.by === 'gate' || Boolean(this.config.actions[e.effect]?.review);
   }
@@ -681,8 +697,7 @@ export class TrustSafety<M = undefined> {
 
     let banked: EnforcementRow['banked'] = existing?.banked ?? null;
     if (action.bank && !banked) {
-      // A retry of a delivery that failed after banking reuses that content instead of banking a second copy.
-      banked = this.storage.find('tskit_webhook_events', { hash: row.hash }).find((e) => e.id !== row.id && e.error !== null && e.banked)?.banked ?? null;
+      banked = this.#bankedByFailedAttempt(row, refKey);
       if (!banked) {
         const addToBank = (this.media as MediaHooks | undefined)?.addToBank;
         if (!addToBank) throw new Error(`action '${effect}' banks media but no media plugin is configured`);

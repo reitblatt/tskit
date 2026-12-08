@@ -310,6 +310,29 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       expect(app.unbanked).toEqual(['knownBad:41']);
     });
 
+    it('banked content from a failed attempt is not reused once a later copy succeeded and an appeal unbanked it', async () => {
+      let fail = true;
+      const app = setup({
+        effects: effects([], {
+          remove: () => {
+            if (fail) {
+              fail = false;
+              throw new Error('db locked');
+            }
+          },
+        }),
+      });
+      const body = actionBody({ effect: 'ban', item: photo, moderator: true });
+      expect((await deliver(app.ts, body)).status).toBe(500);
+      expect((await deliver(app.ts, body)).body.outcome).toBe('applied ban; banked in knownBad');
+      await appealAccepted(app, photo, 'ban');
+      await submitted(app, { entity: 'photo', id: 'ph_1' });
+      expect((await deliver(app.ts, body)).body.outcome).toBe('applied ban; banked in knownBad');
+      expect(app.banked).toEqual(['knownBad:ph_1', 'knownBad:ph_1']);
+      const active = app.ts.storage.find('tskit_enforcements', { ref: 'photo:ph_1', reversedAt: null });
+      expect(active.map((e) => e.banked)).toEqual([{ bank: 'knownBad', contentId: 42 }]);
+    });
+
     it('Ignore lifts gate holds but not gate blocks', async () => {
       const app = setup();
       const held = { entity: 'photo', id: 'ph_1' };
