@@ -85,6 +85,13 @@ importers:
       '@tskit/core':
         specifier: workspace:*
         version: link:../core
+      '@tskit/media':
+        specifier: workspace:*
+        version: link:../media
+    devDependencies:
+      '@playwright/test':
+        specifier: ^1.65.2
+        version: 1.65.2
 
   packages/ui: {}
 
