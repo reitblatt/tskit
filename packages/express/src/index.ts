@@ -76,16 +76,7 @@ export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
 
   api.get(
     '/me',
-    authed((user, _req, res) => {
-      const status = ts.status(user);
-      const suspension = status.enforcements.filter((e) => e.state === 'suspended').at(-1);
-      res.json({
-        user: { id: user.id },
-        active: status.state !== 'suspended',
-        suspension: suspension ? { enforcementId: suspension.id, policies: suspension.policies } : null,
-        unread: ts.inbox(user).unreadCount(),
-      });
-    }),
+    authed((user, _req, res) => res.json(ts.me(user))),
   );
 
   api.get(

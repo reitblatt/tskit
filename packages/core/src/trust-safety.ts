@@ -81,6 +81,8 @@ export interface TrustSafetyOptions<M = undefined> {
   };
   /** Display name of an entity in user-facing messages, e.g. `user: (u) => '@' + u.username`. */
   describe?: Record<string, (data: EntityData) => string | undefined>;
+  /** Whether a user may report an item (e.g. only what they can see). Default: anything that loads. */
+  canReport?: (input: { reporter: EntityRef; target: EntityRef; data: EntityData }) => MaybePromise<boolean>;
   /** URL Coop, HMA and moderators fetch a media field from. */
   mediaUrl?: MediaUrlFn;
   media?: (ts: AnyTrustSafety) => M;
@@ -128,6 +130,13 @@ export interface StatusView {
   ref: string;
   state: string;
   enforcements: EnforcementView[];
+}
+
+export interface AccountView {
+  user: { id: string };
+  active: boolean;
+  suspension: { enforcementId: string; policies: string[] } | null;
+  unread: number;
 }
 
 export interface TrustSafetyEvents {
@@ -241,12 +250,27 @@ export class TrustSafety<M = undefined> {
 
   // ---------------------------------------------------------------- outbound
 
-  /** Send the item's current state to Coop (create, edit, delete). Durable once this resolves. */
-  async submit(ref: EntityRef, data?: EntityData): Promise<void> {
-    const item = await this.toCoopItem(ref, data);
-    if (!item) return;
-    this.outbox.enqueue('item', `item:${formatRef(ref)}`, { items: [item] }, formatRef(ref));
-    this.outbox.kick();
+  /**
+   * Send the item's current state to Coop (create, edit, delete). Durable once this resolves.
+   * With a synchronous loader (or `data`) the outbox row is written before this returns, so
+   * it commits or rolls back with a transaction the app has open on the same connection.
+   */
+  submit(ref: EntityRef, data?: EntityData): Promise<void> {
+    const enqueue = (d: EntityData | null | undefined) => {
+      if (!d) return;
+      const item = toCoopItem(this.config, this.state, ref, d, this.#o.mediaUrl);
+      this.outbox.enqueue('item', `item:${formatRef(ref)}`, { items: [item] }, formatRef(ref));
+      this.outbox.kick();
+    };
+    if (data) return Promise.resolve(enqueue(data));
+    const loader = this.#o.load[ref.entity];
+    if (!loader) return Promise.reject(new Error(`no load.${ref.entity}() configured`));
+    try {
+      const loaded = loader(ref.id);
+      return loaded instanceof Promise ? loaded.then(enqueue) : Promise.resolve(enqueue(loaded));
+    } catch (e) {
+      return Promise.reject(e);
+    }
   }
 
   policyList(): { key: string; label: string; name: string }[] {
@@ -262,7 +286,9 @@ export class TrustSafety<M = undefined> {
     if (!policy || !policyId) throw new TsError('invalid', 'Pick a reason');
     if (!this.isActive(reporter)) throw new TsError('suspended', 'Your account is suspended.');
     const data = await this.load(target);
-    if (!data) throw new TsError('not_found', 'Nothing to report.');
+    if (!data || (this.#o.canReport && !(await this.#o.canReport({ reporter, target, data })))) {
+      throw new TsError('not_found', 'Nothing to report.');
+    }
     if ((await this.ownerOf(target, data)) === reporter.id) throw new TsError('self_report', 'You cannot report yourself.');
     const targetKey = formatRef(target);
     const open = this.storage
@@ -704,6 +730,18 @@ export class TrustSafety<M = undefined> {
       ref: formatRef(ref),
       state: withState?.state ?? (kind === 'user' ? 'active' : 'published'),
       enforcements: active.map((e) => this.#enforcementView(e)),
+    };
+  }
+
+  /** What the UI needs about the signed-in user. */
+  me(user: EntityRef): AccountView {
+    const status = this.status(user);
+    const suspension = status.enforcements.filter((e) => e.state === 'suspended').at(-1);
+    return {
+      user: { id: user.id },
+      active: status.state !== 'suspended',
+      suspension: suspension ? { enforcementId: suspension.id, policies: suspension.policies } : null,
+      unread: this.inbox(user).unreadCount(),
     };
   }
 
