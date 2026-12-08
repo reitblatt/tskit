@@ -29,6 +29,13 @@ beforeAll(async () => {
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ deleted: 1 }));
     }
+    if (url.pathname === '/h/hash') {
+      // Like HMA: it fetches the URL itself; 400 with a message when it can't.
+      const target = url.searchParams.get('url')!;
+      const ok = target.startsWith('http://reachable/');
+      res.writeHead(ok ? 200 : 400, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify(ok ? { pdq: 'abc' } : { message: `Failed to fetch URL: Connection refused (${target})` }));
+    }
     const form = await new Request('http://x', { method: 'POST', body: raw, headers: { 'content-type': req.headers['content-type']! } }).formData();
     const bytes = Buffer.from(await (form.get('photo') as Blob).arrayBuffer()).toString();
     if (url.pathname === '/m/lookup') {
@@ -87,7 +94,12 @@ function setup(gate?: typeof config.media) {
     outbox: { autoStart: false },
     log: { info() {}, warn() {}, error() {} },
     load: { user: () => ({ name: 'u' }), photo: (id) => ({ image: `http://app.test/m/${id}.png`, owner: 'u1' }) },
-    effects: { remove: (c) => effects.push(`remove ${c.ref.id}`), approve: (c) => effects.push(`approve ${c.ref.id}`) },
+    canReport: () => true,
+    effects: {
+      remove: (c) => effects.push(`remove ${c.ref.id}`),
+      restore: (c) => effects.push(`restore ${c.ref.id}`),
+      approve: (c) => effects.push(`approve ${c.ref.id}`),
+    },
     media: hmaMedia({ read: (ref) => Buffer.from(`bytes-of-${ref.id}`) }),
   });
   return { ts, effects };
@@ -186,7 +198,7 @@ describe('bank effects', () => {
     const res = await deliver(ts as never, JSON.stringify({ appealDecision: 'ACCEPT', appealId: appeal.id, item: { id: 'ph_3', typeId: 'T_photo' }, custom: {} }));
     expect(res.body.outcome).toBe('appeal accepted; reversed; removed from knownBad');
     expect(deleted).toEqual([`KNOWN_BAD:${added.length}`]);
-    expect(effects).toEqual(['remove ph_3']);
+    expect(effects).toEqual(['remove ph_3', 'restore ph_3']);
   });
 
   it('a failed add-to-bank answers 500 so Coop retries', async () => {
@@ -203,17 +215,33 @@ describe('bank effects', () => {
 });
 
 describe('media signer', () => {
+  const SECRET = 's'.repeat(32);
+
+  it('refuses a missing or short secret', () => {
+    for (const secret of [undefined, '', 'dev-only-media-secret']) {
+      expect(() => createMediaSigner({ secret: secret as string, baseUrl: 'http://x' })).toThrow(/at least 32 characters/);
+    }
+  });
+
   it('signs, verifies and expires URLs', () => {
     let now = 1_000;
-    const signer = createMediaSigner({ secret: 's3cret', baseUrl: 'http://172.17.0.1:4200/', ttlMs: 60_000, now: () => now });
+    const signer = createMediaSigner({ secret: SECRET, baseUrl: 'http://172.17.0.1:4200/', ttlMs: 60_000, now: () => now });
     const url = new URL(signer.url('ph_1', 'png'));
     expect(url.origin + url.pathname).toBe('http://172.17.0.1:4200/media/ph_1.png');
     const q = Object.fromEntries(url.searchParams);
     expect(signer.verifyRequest('ph_1.png', q)).toBe('ph_1');
     expect(signer.verifyRequest('ph_2.png', q)).toBeNull();
     expect(signer.verify('ph_1', q.exp, `${q.sig}x`)).toBe(false);
-    expect(createMediaSigner({ secret: 'other', baseUrl: 'http://x' }).verify('ph_1', q.exp, q.sig)).toBe(false);
+    expect(createMediaSigner({ secret: 'o'.repeat(32), baseUrl: 'http://x' }).verify('ph_1', q.exp, q.sig)).toBe(false);
     now += 60_001;
     expect(signer.verifyRequest('ph_1.png', q)).toBeNull();
+  });
+});
+
+describe('HmaClient.hashUrl', () => {
+  it('returns the hashes HMA computed after fetching the URL itself, or its fetch error', async () => {
+    const hma = new HmaClient({ url: hmaUrl });
+    expect(await hma.hashUrl('http://reachable/media/p.png?sig=x')).toEqual({ pdq: 'abc' });
+    await expect(hma.hashUrl('http://localhost:4200/media/p.png')).rejects.toThrow(/HMA could not hash .*: 400 Failed to fetch URL: Connection refused/);
   });
 });

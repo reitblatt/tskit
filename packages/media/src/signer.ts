@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
 export interface MediaSignerOptions {
+  /** HMAC key, at least 32 characters. */
   secret: string;
   /** Base URL Coop, HMA and moderators' browsers can all reach. HMA in Docker can't reach `localhost` (R10). */
   baseUrl: string;
@@ -23,7 +24,13 @@ export interface MediaSigner {
  * HMAC-signed media URLs. Coop and HMA fetch media unauthenticated, and held or blocked
  * media must not be public, so the URLs handed to them bypass visibility rules until they expire.
  */
+export const MIN_SECRET_LENGTH = 32;
+
 export function createMediaSigner(opts: MediaSignerOptions): MediaSigner {
+  // Anyone who knows the secret can mint URLs to held and blocked media.
+  if (typeof opts.secret !== 'string' || opts.secret.length < MIN_SECRET_LENGTH) {
+    throw new Error(`createMediaSigner: secret must be at least ${MIN_SECRET_LENGTH} characters (e.g. \`openssl rand -hex 32\`)`);
+  }
   const ttl = opts.ttlMs ?? 30 * 24 * 3600 * 1000;
   const now = opts.now ?? Date.now;
   const base = `${opts.baseUrl.replace(/\/$/, '')}${opts.path ?? '/media'}`;

@@ -73,6 +73,25 @@ export class HmaClient {
     return (await res.json()) as { deleted?: number };
   }
 
+  /**
+   * GET /h/hash?url=: HMA fetches the URL itself and hashes it. Proves the URL is reachable
+   * from where HMA runs (its container), which is where bank and gate lookups fetch media.
+   */
+  async hashUrl(url: string): Promise<Record<string, string>> {
+    const res = await fetch(`${this.url}/h/hash?${new URLSearchParams({ url })}`, { signal: AbortSignal.timeout(Math.max(this.#timeoutMs, 35_000)) });
+    const text = await res.text();
+    if (!res.ok) {
+      let message = text;
+      try {
+        message = (JSON.parse(text) as { message?: string }).message ?? text;
+      } catch {
+        // not JSON
+      }
+      throw new HmaError(`HMA could not hash ${url}: ${res.status} ${message.slice(0, 300)}`);
+    }
+    return JSON.parse(text) as Record<string, string>;
+  }
+
   /** Index build status. New bank content only matches after the next rebuild (R10). */
   async indexStatus(): Promise<unknown> {
     const res = await fetch(`${this.url}/m/index/status`, { signal: AbortSignal.timeout(this.#timeoutMs) });
