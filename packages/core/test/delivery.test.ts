@@ -2,7 +2,7 @@
 // library writes on a shared connection.
 import { describe, expect, it, vi } from 'vitest';
 
-import { ConfigError, type EffectHandler, memoryStorage, sqliteStorage, type Storage, StorageBusyError, TsError, whenIdle, whenIdleThen } from '@tskit/core';
+import { ConfigError, type EffectHandler, memoryStorage, Outbox, sqliteStorage, type Storage, StorageBusyError, TsError, whenIdle, whenIdleThen } from '@tskit/core';
 
 import { actionBody, config as harnessConfig, coopError, deliver, makeApp, signBody } from './harness.js';
 
@@ -807,6 +807,18 @@ describe('library writes on a shared sqlite connection', () => {
 describe('construction', () => {
   it('requires canReport', () => {
     expect(() => makeApp({ overrides: { canReport: undefined as never } })).toThrow(ConfigError);
+  });
+
+  it('refuses a busyTimeoutMs of 0 or less', () => {
+    for (const busyTimeoutMs of [0, -1, Number.NaN]) {
+      expect(() => makeApp({ overrides: { busyTimeoutMs } })).toThrow(ConfigError);
+      expect(() => new Outbox({ storage: memoryStorage(), send: async () => ({}), busyTimeoutMs })).toThrow(RangeError);
+    }
+    expect(() => makeApp({ overrides: { busyTimeoutMs: 1 } })).not.toThrow();
+  });
+
+  it('whenIdleThen refuses a timeout of 0 or less', async () => {
+    await expect(whenIdleThen(memoryStorage(), () => 1, 0)).rejects.toThrow(RangeError);
   });
 
   it('refuses undo, then and gate release names with no effect handler', () => {

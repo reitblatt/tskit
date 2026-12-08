@@ -218,6 +218,9 @@ export class TrustSafety<M = undefined> {
 
   constructor(opts: TrustSafetyOptions<M>) {
     validateConfig(opts.config);
+    if (opts.busyTimeoutMs !== undefined && !(Number.isFinite(opts.busyTimeoutMs) && opts.busyTimeoutMs > 0)) {
+      throw new ConfigError(`busyTimeoutMs must be a positive number of milliseconds (got ${String(opts.busyTimeoutMs)})`);
+    }
     if (typeof opts.canReport !== 'function') {
       throw new ConfigError('canReport is required: return whether the reporter can see the item (e.g. `({ data }) => !data.hidden`)');
     }

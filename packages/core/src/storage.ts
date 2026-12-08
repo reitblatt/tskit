@@ -140,6 +140,11 @@ export class StorageBusyError extends Error {
   override name = 'StorageBusyError';
 }
 
+/** A wait for the shared connection needs a positive, finite timeout: 0 or less would fail every busy write at once. */
+export function assertTimeout(ms: unknown, name: string): void {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) throw new RangeError(`${name} must be a positive number of milliseconds (got ${String(ms)})`);
+}
+
 /**
  * Waits until no app transaction is open on the shared connection, so a library write can't
  * join (and roll back with) an unrelated transaction an app holds across an `await`.
@@ -164,6 +169,7 @@ export async function whenIdle(storage: Storage, timeoutMs = 5_000): Promise<voi
  * running can't have `fn` read its uncommitted rows or write into it.
  */
 export async function whenIdleThen<R>(storage: Storage, fn: () => R, timeoutMs = 5_000): Promise<R> {
+  assertTimeout(timeoutMs, 'whenIdleThen timeoutMs');
   // One deadline for the whole wait: an app opening transaction after transaction can't extend it.
   const deadline = Date.now() + timeoutMs;
   for (;;) {

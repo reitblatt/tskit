@@ -1,4 +1,4 @@
-import { newId, nextSeq, type OutboxRow, type Storage, StorageBusyError, whenIdleThen } from './storage.js';
+import { assertTimeout, newId, nextSeq, type OutboxRow, type Storage, StorageBusyError, whenIdleThen } from './storage.js';
 
 export const DEFAULT_BACKOFF_MS = [1_000, 5_000, 30_000, 120_000, 600_000];
 
@@ -41,6 +41,7 @@ export class Outbox {
     // Options passed as `undefined` (TrustSafety forwards its own optional ones) keep the defaults.
     const given = Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined)) as OutboxOptions;
     this.#o = { backoffMs: DEFAULT_BACKOFF_MS, maxAttempts: 20, now: Date.now, log: console, busyTimeoutMs: 5_000, ...given };
+    assertTimeout(this.#o.busyTimeoutMs, 'outbox busyTimeoutMs');
   }
 
   enqueue(kind: OutboxRow['kind'], key: string, payload: unknown, refId: string | null = null, opts: { byEffect?: boolean } = {}): OutboxRow {
