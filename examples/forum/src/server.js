@@ -44,7 +44,7 @@ const coop = new CoopClient({ baseUrl: COOP_URL, apiKey: process.env.COOP_API_KE
 const mapper = makeMapper({ coopConfig, appUrl: APP_URL });
 const outbox = makeOutbox({ db, coop });
 const submissions = makeSubmissions({ db, mapper, policyIdFor: (key) => policyByKey[key]?.id });
-const moderation = makeModeration({ db, mapper, outbox, policiesById, appUrl: APP_URL });
+const moderation = makeModeration({ db, mapper, outbox, policiesById });
 
 // ---- App ------------------------------------------------------------------
 const app = express();

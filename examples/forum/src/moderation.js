@@ -5,7 +5,7 @@
 
 import { newId, now, tx } from './db.js';
 
-export function makeModeration({ db, mapper, outbox, policiesById, appUrl }) {
+export function makeModeration({ db, mapper, outbox, policiesById }) {
   const q = {
     post: db.prepare('SELECT * FROM posts WHERE id = ?'),
     comment: db.prepare('SELECT * FROM comments WHERE id = ?'),
@@ -104,7 +104,7 @@ export function makeModeration({ db, mapper, outbox, policiesById, appUrl }) {
         notify(
           row.author_id,
           'content_removed',
-          `A moderator removed ${describe(kind, id).label} for violating ${policyNames(payload.policies)}. You can appeal this decision.`,
+          `${payload.rules?.length && !payload.actorEmail ? 'Our automated filters' : 'A moderator'} removed ${describe(kind, id).label} for violating ${policyNames(payload.policies)}. You can appeal this decision.`,
           `/appeals/new?action=${action.id}`,
         );
       }

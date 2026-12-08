@@ -63,6 +63,21 @@ export const forumCoopConfig = {
     { effect: 'warn-user', name: 'Warn user', description: 'Send the user an in-app warning', itemTypes: ['user', 'post', 'comment'] },
   ],
 
+  // Proactive rules, evaluated by Coop on every item we submit via
+  // POST /items/async. Keyword lists are deliberately tiny: this shows the
+  // wiring, not a real classifier.
+  rules: [
+    {
+      name: 'Auto-remove crypto giveaway scams',
+      description: 'Known scam phrase in a post or comment body',
+      itemTypes: ['post', 'comment'],
+      field: 'body',
+      keywords: ['free-crypto-giveaway'],
+      action: 'remove-content',
+      policy: 'spam',
+    },
+  ],
+
   queues: [
     { key: 'reports', name: 'Forum reports', description: 'User reports from the forum', isAppealsQueue: false },
     { key: 'appeals', name: 'Forum appeals', description: 'Appeals from forum users', isAppealsQueue: true },

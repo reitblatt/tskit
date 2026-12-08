@@ -52,6 +52,7 @@ const ORG_QUERY = /* GraphQL */ `
         ... on CustomAction { callbackUrl }
       }
       policies { id name }
+      rules { __typename id name }
       mrtQueues { id name isDefaultQueue isAppealsQueue }
     }
     appealSettings { appealsCallbackUrl }
@@ -163,6 +164,46 @@ async function main() {
     fieldErrors(res, `action ${a.name}`);
     out.actions[a.effect] = { id: res.data.id, name: a.name };
     console.log(`  action ${a.name} -> ${res.data.id} -> ${input.callbackUrl}`);
+  }
+
+  // --- Proactive rules (run on POST /items/async submissions) -----------
+  for (const r of spec.rules) {
+    // One leaf condition per item type: a CONTENT_FIELD input names a field of a
+    // specific item type.
+    const conditionSet = {
+      conjunction: 'OR',
+      conditions: r.itemTypes.map((k) => ({
+        input: { type: 'CONTENT_FIELD', name: r.field, contentTypeId: out.itemTypes[k] },
+        signal: { id: JSON.stringify({ type: 'TEXT_MATCHING_CONTAINS_TEXT' }), type: 'TEXT_MATCHING_CONTAINS_TEXT' },
+        matchingValues: { strings: r.keywords },
+      })),
+    };
+    const input = {
+      name: r.name,
+      description: r.description,
+      status: 'LIVE',
+      contentTypeIds: r.itemTypes.map((k) => out.itemTypes[k]),
+      conditionSet,
+      actionIds: [out.actions[r.action].id],
+      policyIds: [out.policies[r.policy].id],
+      tags: ['forum-example'],
+    };
+    const existing = org.rules.find((x) => x.name === r.name);
+    const res = existing
+      ? (
+          await admin.gql(
+            `mutation($input: UpdateContentRuleInput!) { updateContentRule(input: $input) { __typename ... on MutateContentRuleSuccessResponse { data { id } } ... on Error { title detail } } }`,
+            { input: { id: existing.id, ...input } },
+          )
+        ).updateContentRule
+      : (
+          await admin.gql(
+            `mutation($input: CreateContentRuleInput!) { createContentRule(input: $input) { __typename ... on MutateContentRuleSuccessResponse { data { id } } ... on Error { title detail } } }`,
+            { input },
+          )
+        ).createContentRule;
+    fieldErrors(res, `rule ${r.name}`);
+    console.log(`  rule "${r.name}" -> ${res.data.id} (${existing ? 'updated' : 'created'})`);
   }
 
   // --- Queues -----------------------------------------------------------
