@@ -5,7 +5,9 @@ import { pathToFileURL } from 'node:url';
 
 import {
   CoopAdmin,
+  entityFields,
   loadState,
+  type OutboxRow,
   saveState,
   sqliteStorage,
   stateFilePath,
@@ -23,7 +25,8 @@ const USAGE = `Usage: tskit <command> [options]
 Commands:
   sync                     Show what Coop needs to match tskit.config.js; --yes applies it,
                            seeds HMA banks and writes the state file
-  doctor                   Check Coop, HMA, callbacks, the signing key, the webhook URL and the outbox
+  doctor                   Check Coop, HMA, callbacks, the signing key, the webhook URL, media
+                           reachability from HMA, and the outbox
   webhooks list            Recent webhook deliveries stored by the app (needs --db)
   webhooks replay <id>     Re-send a stored, signed delivery to the app ('latest' for the newest)
 
@@ -33,6 +36,7 @@ Options:
   --wait-index             After seeding, wait until HMA's index matches the seeds (sync)
   --db <path>              App's SQLite database with the tskit tables (doctor, webhooks); or TSKIT_DB
   --url <url>              Where to replay to (default: config webhookUrl)
+  --media-url <url>        Media URL for HMA to fetch (doctor; default: the newest one in the outbox)
 `;
 
 interface Context {
@@ -126,7 +130,7 @@ async function sync(ctx: Context, opts: { yes: boolean; waitIndex: boolean }): P
   return 0;
 }
 
-async function doctor(ctx: Context, opts: { db?: string }): Promise<number> {
+async function doctor(ctx: Context, opts: { db?: string; mediaUrl?: string }): Promise<number> {
   let failed = 0;
   const ok = (msg: string) => console.log(`✓ ${msg}`);
   const bad = (msg: string) => {
@@ -175,45 +179,108 @@ async function doctor(ctx: Context, opts: { db?: string }): Promise<number> {
     }
   }
 
-  // An unsigned POST must come back 401: proves the endpoint is up and verifying.
+  // Only Coop can sign a request as Coop, so doctor can't send a "signed ping". It checks what it
+  // can from here (the endpoint is up and verifies signatures) and, from the app's database,
+  // whether a request Coop signed has ever arrived (which only happens if Coop can reach the URL).
   try {
     const res = await fetch(config.webhookUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(5000) });
-    if (res.status === 401) ok(`webhook endpoint up and rejecting unsigned requests: ${config.webhookUrl}`);
+    if (res.status === 401) ok(`webhook endpoint up (from this host) and rejecting unsigned requests: ${config.webhookUrl}`);
     else bad(`webhook endpoint answered ${res.status} to an unsigned request (expected 401): ${config.webhookUrl}`);
   } catch (e) {
-    bad(`webhook endpoint unreachable from here: ${config.webhookUrl} (${(e as Error).message})`);
+    bad(`webhook endpoint unreachable from this host: ${config.webhookUrl} (${(e as Error).message})`);
   }
   const host = new URL(config.webhookUrl).hostname;
   if (['localhost', '127.0.0.1'].includes(host) && !config.coop.url.includes(host)) {
     warn(`webhookUrl uses ${host}: Coop must run on this host to reach it`);
   }
-  warn('Coop retries a failed webhook for under a second and never redelivers (R1): keep the app up while decisions are made');
-
-  if (config.hma?.url) {
-    const hma = new HmaClient({ url: config.hma.url });
-    if (await hma.healthy()) ok(`HMA reachable at ${config.hma.url}`);
-    else bad(`HMA not reachable at ${config.hma.url}`);
-    warn("HMA in Docker can't fetch localhost media URLs: use an address reachable from its container (R10)");
-  }
 
   const db = opts.db ?? process.env.TSKIT_DB;
-  if (db) {
-    const storage = sqliteStorage(db);
-    const parked = storage.find('tskit_outbox', { status: 'parked' });
-    const pending = storage.find('tskit_outbox', { status: 'pending' });
-    if (parked.length) {
-      bad(`${parked.length} outbox item(s) parked:`);
-      for (const p of parked.slice(0, 10)) console.log(`    ${p.kind} ${p.key}: ${p.lastError}`);
-    } else ok('no parked outbox items');
-    if (pending.length) warn(`${pending.length} outbox item(s) waiting for delivery`);
-    const failedHooks = storage.find('tskit_webhook_events', { outcome: null }).filter((e) => e.error);
-    if (failedHooks.length) warn(`${failedHooks.length} webhook delivery(ies) failed in the app; see \`tskit webhooks list\``);
-    storage.db.close();
-  } else {
-    warn('outbox not checked: pass --db <app sqlite> (or TSKIT_DB)');
+  const storage = db ? sqliteStorage(db) : null;
+  try {
+    if (storage) {
+      // Every stored delivery passed signature verification: unsigned and forged ones are rejected before storage.
+      const last = storage.find('tskit_webhook_events', {}, { orderBy: 'receivedAt', desc: true, limit: 1 })[0];
+      if (last) ok(`Coop reaches the webhook URL: last signed delivery ${ago(last.receivedAt)} (${last.kind}${last.error ? ', failed in the app' : ''})`);
+      else warn(`no delivery from Coop recorded yet: make a decision in Coop to confirm Coop can reach ${config.webhookUrl}`);
+    } else {
+      warn('not checked whether Coop reaches the webhook URL: pass --db <app sqlite> (or TSKIT_DB) to look for deliveries Coop signed');
+    }
+    warn('Coop without durable delivery retries a failed webhook for under a second and never redelivers (R1): keep the app up while decisions are made');
+
+    if (config.hma?.url) {
+      const hma = new HmaClient({ url: config.hma.url });
+      if (await hma.healthy()) {
+        ok(`HMA reachable at ${config.hma.url}`);
+        await checkMediaFromHma(hma, ctx, storage, opts.mediaUrl, { ok, bad, warn });
+      } else bad(`HMA not reachable at ${config.hma.url}`);
+    }
+
+    if (storage) {
+      const parked = storage.find('tskit_outbox', { status: 'parked' });
+      const pending = storage.find('tskit_outbox', { status: 'pending' });
+      if (parked.length) {
+        bad(`${parked.length} outbox item(s) parked:`);
+        for (const p of parked.slice(0, 10)) console.log(`    ${p.kind} ${p.key}: ${p.lastError}`);
+      } else ok('no parked outbox items');
+      if (pending.length) warn(`${pending.length} outbox item(s) waiting for delivery`);
+      const failedHooks = storage.find('tskit_webhook_events', { outcome: null }).filter((e) => e.error);
+      if (failedHooks.length) warn(`${failedHooks.length} webhook delivery(ies) failed in the app; see \`tskit webhooks list\``);
+    } else {
+      warn('outbox not checked: pass --db <app sqlite> (or TSKIT_DB)');
+    }
+  } finally {
+    storage?.db.close();
   }
   return failed ? 1 : 0;
 }
+
+const ago = (ms: number) => {
+  const s = Math.round((Date.now() - ms) / 1000);
+  return s < 120 ? `${s}s ago` : s < 7200 ? `${Math.round(s / 60)} min ago` : s < 172_800 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86_400)} days ago`;
+};
+
+/** A media URL the app has sent to Coop: the newest outbox item with a URL in an image or video field. */
+export function recentMediaUrl(config: TrustSafetyConfig, rows: OutboxRow[]): string | null {
+  const mediaFields = new Set(
+    Object.values(config.entities).flatMap((e) => entityFields(e).filter((f) => f.type === 'image' || f.type === 'video').map((f) => f.name)),
+  );
+  for (const row of rows) {
+    for (const item of (row.payload as { items?: { data?: Record<string, unknown> }[] })?.items ?? []) {
+      for (const [field, value] of Object.entries(item.data ?? {})) {
+        if (mediaFields.has(field) && typeof value === 'string' && /^https?:\/\//.test(value)) return value;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * HMA fetches media itself (bank additions, Coop's hash-bank signal), from inside its container.
+ * Asking it to hash a real media URL proves that path, which a fetch from this host can't.
+ */
+async function checkMediaFromHma(
+  hma: HmaClient,
+  ctx: Context,
+  storage: ReturnType<typeof sqliteStorage> | null,
+  given: string | undefined,
+  out: { ok: (m: string) => void; bad: (m: string) => void; warn: (m: string) => void },
+): Promise<void> {
+  const url = given ?? (storage ? recentMediaUrl(ctx.config, storage.find('tskit_outbox', { kind: 'item' }, { orderBy: 'seq', desc: true, limit: 200 })) : null);
+  if (!url) {
+    const hasMedia = Object.values(ctx.config.entities).some((e) => entityFields(e).some((f) => f.type === 'image' || f.type === 'video'));
+    if (hasMedia) out.warn('media not checked from HMA: pass --media-url <a URL the app hands to Coop>, or --db once the app has submitted media');
+    return;
+  }
+  try {
+    const hashes = await hma.hashUrl(url);
+    out.ok(`HMA fetched and hashed a media URL (${Object.keys(hashes).join(', ') || 'no signals'}): ${redact(url)}`);
+  } catch (e) {
+    out.bad(`${(e as Error).message.replace(url, redact(url))}. HMA in Docker can't fetch localhost URLs: the media base URL must be reachable from its container (R10)`);
+  }
+}
+
+/** Signed media URLs grant access until they expire: don't print the signature. */
+const redact = (url: string) => url.replace(/([?&]sig=)[^&]+/, '$1…');
 
 async function webhooks(ctx: Context, sub: string | undefined, id: string | undefined, opts: { db?: string; url?: string }): Promise<number> {
   const db = opts.db ?? process.env.TSKIT_DB;
@@ -231,7 +298,8 @@ async function webhooks(ctx: Context, sub: string | undefined, id: string | unde
     const event = id === 'latest' ? events.find((e) => e.signature) : storage.find('tskit_webhook_events', { eventId: id })[0] ?? storage.get('tskit_webhook_events', id);
     if (!event?.signature) throw new Error(`no stored signed delivery ${id}`);
     const url = opts.url ?? ctx.config.webhookUrl;
-    // Coop's signature has no timestamp, so a stored delivery still verifies (R3).
+    // Coop's signature has no timestamp, so a stored delivery still verifies (R3). The app's
+    // ledger still refuses to re-apply a decision that has been reversed since.
     const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'coop-signature': event.signature }, body: event.body });
     console.log(`${event.eventId} (${event.kind} ${event.ref ?? ''}) → ${url}: ${res.status} ${await res.text()}`);
     return res.ok ? 0 : 1;
@@ -250,6 +318,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       'wait-index': { type: 'boolean', default: false },
       db: { type: 'string' },
       url: { type: 'string' },
+      'media-url': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -260,7 +329,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   }
   const ctx = await loadConfig(values.config);
   if (command === 'sync') return sync(ctx, { yes: values.yes!, waitIndex: values['wait-index']! });
-  if (command === 'doctor') return doctor(ctx, { db: values.db });
+  if (command === 'doctor') return doctor(ctx, { db: values.db, mediaUrl: values['media-url'] });
   if (command === 'webhooks') return webhooks(ctx, sub, arg, { db: values.db, url: values.url });
   console.error(USAGE);
   return 1;
