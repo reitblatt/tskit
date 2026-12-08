@@ -11,6 +11,7 @@ export default defineConfig({
       '@tskit/media': src('media'),
       '@tskit/express': src('express'),
       '@tskit/ui': src('ui'),
+      '@tskit/testing': src('testing'),
     },
   },
   test: {

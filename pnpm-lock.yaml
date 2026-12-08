@@ -69,6 +69,10 @@ importers:
       '@tskit/ui':
         specifier: workspace:*
         version: link:../ui
+    devDependencies:
+      express:
+        specifier: ^5.3.0
+        version: 5.3.0
 
   packages/media:
     dependencies:

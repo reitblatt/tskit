@@ -1,0 +1,101 @@
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+import express from 'express';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import { requireActive, tskitRouter } from '@tskit/express';
+
+import { actionBody, makeApp, signBody } from '../../core/test/harness.js';
+
+const app = makeApp();
+let server: Server;
+let base = '';
+
+beforeAll(async () => {
+  const web = express();
+  const getUser = (req: express.Request) => {
+    const id = req.get('x-user');
+    return id ? { id } : null;
+  };
+  web.use(tskitRouter(app.ts, { getUser }));
+  web.use(express.json());
+  web.post('/posts', requireActive(app.ts, { getUser }), (_req, res) => res.status(201).end());
+  server = web.listen(0);
+  await new Promise((r) => server.once('listening', r));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+afterAll(() => {
+  server.close();
+  app.ts.close();
+});
+
+const call = (path: string, init: { method?: string; user?: string; body?: unknown; raw?: string; headers?: Record<string, string> } = {}) =>
+  fetch(`${base}${path}`, {
+    method: init.method ?? (init.body !== undefined || init.raw !== undefined ? 'POST' : 'GET'),
+    headers: { 'content-type': 'application/json', ...(init.user ? { 'x-user': init.user } : {}), ...init.headers },
+    body: init.raw ?? (init.body === undefined ? undefined : JSON.stringify(init.body)),
+  });
+
+describe('tskitRouter', () => {
+  it('verifies webhooks against the raw body', async () => {
+    const body = actionBody({ effect: 'warn', item: { id: 'p_1', typeId: 'T_post' }, moderator: true });
+    expect((await call('/tskit/webhook', { raw: body })).status).toBe(401);
+    expect((await call('/tskit/webhook', { raw: body, headers: { 'coop-signature': signBody(`${body}\n`) } })).status).toBe(401);
+    const ok = await call('/tskit/webhook', { raw: body, headers: { 'coop-signature': signBody(body) } });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toMatchObject({ ok: true, outcome: 'applied warn' });
+  });
+
+  it('requires a user for /me routes and serves config publicly', async () => {
+    expect((await call('/tskit/api/me')).status).toBe(401);
+    expect(await (await call('/tskit/api/config')).json()).toEqual({
+      policies: [
+        { key: 'spam', label: 'Spam' },
+        { key: 'harassment', label: 'Bullying or harassment' },
+      ],
+    });
+  });
+
+  it('reports, lists and maps library errors to HTTP statuses', async () => {
+    const created = await call('/tskit/api/reports', { user: 'u_rep', body: { target: 'post:p_1', policy: 'spam', details: 'ads' } });
+    expect(created.status).toBe(201);
+    expect((await created.json()).report).toMatchObject({ target: 'post:p_1', statusLabel: 'Under review' });
+    const again = await call('/tskit/api/reports', { user: 'u_rep', body: { target: 'post:p_1', policy: 'spam' } });
+    expect(again.status).toBe(409);
+    expect((await call('/tskit/api/reports', { user: 'u_author', body: { target: 'post:p_1', policy: 'spam' } })).status).toBe(400);
+    expect((await call('/tskit/api/reports', { user: 'u_rep', body: { target: 'nope:1', policy: 'spam' } })).status).toBe(400);
+    const mine = await (await call('/tskit/api/me/reports', { user: 'u_rep' })).json();
+    expect(mine.reports).toHaveLength(1);
+  });
+
+  it('shows the reason for a removal only to the owner', async () => {
+    const body = actionBody({ effect: 'remove', item: { id: 'p_1', typeId: 'T_post' }, moderator: true, reason: 'ads' });
+    await call('/tskit/webhook', { raw: body, headers: { 'coop-signature': signBody(body) } });
+    const owner = await (await call('/tskit/api/status/post:p_1', { user: 'u_author' })).json();
+    expect(owner).toMatchObject({ state: 'removed', owner: true });
+    expect(owner.enforcements.find((e: { effect: string }) => e.effect === 'remove')).toMatchObject({ reason: 'ads' });
+    const other = await (await call('/tskit/api/status/post:p_1', { user: 'u_rep' })).json();
+    expect(other).toEqual({ ref: 'post:p_1', state: 'removed', owner: false });
+  });
+
+  it('appeals through the API; suspended users are blocked by requireActive but can still appeal', async () => {
+    const body = actionBody({ effect: 'suspend', item: { id: 'u_rep2', typeId: 'T_user' }, moderator: true });
+    await call('/tskit/webhook', { raw: body, headers: { 'coop-signature': signBody(body) } });
+    expect((await call('/posts', { user: 'u_rep2', body: {} })).status).toBe(403);
+    expect((await call('/posts', { user: 'u_rep', body: {} })).status).toBe(201);
+    const me = await (await call('/tskit/api/me', { user: 'u_rep2' })).json();
+    expect(me).toMatchObject({ active: false, suspension: { policies: ['Spam'] } });
+    const { enforcements } = await (await call('/tskit/api/me/enforcements', { user: 'u_rep2' })).json();
+    const res = await call('/tskit/api/appeals', { user: 'u_rep2', body: { enforcement: enforcements[0].id, reason: 'sorry' } });
+    expect(res.status).toBe(201);
+    expect((await call('/tskit/api/appeals', { user: 'u_rep', body: { enforcement: enforcements[0].id, reason: 'x' } })).status).toBe(404);
+  });
+
+  it('serves the elements bundle', async () => {
+    const res = await call('/tskit/ui/elements.js');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toMatch(/javascript/);
+    expect(await res.text()).toContain("customElements.define");
+  });
+});
