@@ -18,9 +18,12 @@ export interface OutboxRow {
 
 export interface WebhookEventRow {
   id: string;
-  /** sha256 of the raw body + received-time bucket: Coop sends no delivery id. */
+  /** `Coop-Delivery-Id` when Coop sent one, else the body hash + received-time bucket. */
   eventId: string;
+  /** sha256 of the raw body. */
   hash: string;
+  /** `Coop-Delivery-Id` header: the same on every retry of one delivery. Not covered by the signature. */
+  deliveryId?: string | null;
   kind: string;
   ref: string | null;
   body: string;
@@ -29,6 +32,8 @@ export interface WebhookEventRow {
   processedAt: number | null;
   outcome: string | null;
   error: string | null;
+  /** HMA content a failed attempt already banked, reused by the retry. */
+  banked?: { bank: string; contentId: number | string | null } | null;
 }
 
 export interface EnforcementRow {
@@ -46,8 +51,13 @@ export interface EnforcementRow {
   appealable: boolean;
   /** HMA content this decision added to a bank, removed again if the decision is reversed on appeal. */
   banked?: { bank: string; contentId: number | string | null } | null;
+  /** Body hashes of the webhooks that applied it: a byte-identical delivery is the same decision. */
+  eventHashes?: string[] | null;
   createdAt: string;
   reversedAt: string | null;
+  /** `nextSeq()` when created and reversed, to order decisions against item submissions. */
+  seq?: number | null;
+  reversedSeq?: number | null;
 }
 
 export interface ReportRow {
@@ -112,7 +122,38 @@ export interface Storage {
   get<T extends TableName>(table: T, id: string): Tables[T] | undefined;
   /** Equality match on every key of `where`; `null` matches NULL. */
   find<T extends TableName>(table: T, where: Partial<Tables[T]>, opts?: FindOptions<Tables[T]>): Tables[T][];
+  /** Deletes rows matching `where` whose `column` is below `before`. Returns how many. */
+  deleteBefore<T extends TableName>(table: T, column: keyof Tables[T] & string, before: number | string, where?: Partial<Tables[T]>): number;
+  /**
+   * Nested calls join the outer transaction, and so does a call made while a transaction the
+   * library didn't open is in progress on the same connection (that is how `submit()` joins the
+   * app's transaction). Library writes that aren't part of an app call wait for `busy()` first.
+   */
   transaction<R>(fn: () => R): R;
+  /** True while a transaction the library didn't open is in progress on the connection. */
+  busy?(): boolean;
+}
+
+export class StorageBusyError extends Error {
+  override name = 'StorageBusyError';
+}
+
+/**
+ * Waits until no app transaction is open on the shared connection, so a library write can't
+ * join (and roll back with) an unrelated transaction an app holds across an `await`.
+ */
+export async function whenIdle(storage: Storage, timeoutMs = 5_000): Promise<void> {
+  if (!storage.busy?.()) return;
+  const deadline = Date.now() + timeoutMs;
+  while (storage.busy()) {
+    if (Date.now() >= deadline) {
+      throw new StorageBusyError(
+        `a transaction has been open on the shared database connection for over ${timeoutMs} ms: ` +
+          'keep app transactions synchronous (no await inside), and call ts.report()/ts.appeal() outside them',
+      );
+    }
+    await new Promise((r) => setTimeout(r, 2));
+  }
 }
 
 type ColumnType = 'text' | 'int' | 'json' | 'bool';
@@ -123,19 +164,20 @@ export const SCHEMA: { [T in TableName]: { columns: Record<keyof Tables[T] & str
       id: 'text', seq: 'int', kind: 'text', key: 'text', refId: 'text', payload: 'json', status: 'text', attempts: 'int',
       nextAttemptAt: 'int', lastError: 'text', createdAt: 'text', deliveredAt: 'text',
     },
-    indexes: [['status', 'seq']],
+    indexes: [['status', 'seq'], ['key', 'seq']],
   },
   tskit_webhook_events: {
     columns: {
-      id: 'text', eventId: 'text', hash: 'text', kind: 'text', ref: 'text', body: 'text', signature: 'text', receivedAt: 'int',
-      processedAt: 'int', outcome: 'text', error: 'text',
+      id: 'text', eventId: 'text', hash: 'text', deliveryId: 'text', kind: 'text', ref: 'text', body: 'text', signature: 'text',
+      receivedAt: 'int', processedAt: 'int', outcome: 'text', error: 'text', banked: 'json',
     },
-    indexes: [['hash'], ['eventId'], ['receivedAt']],
+    indexes: [['hash'], ['eventId'], ['deliveryId'], ['receivedAt']],
   },
   tskit_enforcements: {
     columns: {
       id: 'text', ref: 'text', effect: 'text', coopActionId: 'text', policies: 'json', by: 'text', actor: 'text', reason: 'text',
-      subject: 'text', state: 'text', appealable: 'bool', banked: 'json', createdAt: 'text', reversedAt: 'text',
+      subject: 'text', state: 'text', appealable: 'bool', banked: 'json', eventHashes: 'json', createdAt: 'text', reversedAt: 'text',
+      seq: 'int', reversedSeq: 'int',
     },
     indexes: [['ref'], ['subject']],
   },

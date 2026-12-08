@@ -1,4 +1,4 @@
-import { newId, nextSeq, type OutboxRow, type Storage } from './storage.js';
+import { newId, nextSeq, type OutboxRow, type Storage, whenIdle } from './storage.js';
 
 export const DEFAULT_BACKOFF_MS = [1_000, 5_000, 30_000, 120_000, 600_000];
 
@@ -34,7 +34,9 @@ export class Outbox {
   #timer: NodeJS.Timeout | undefined;
 
   constructor(opts: OutboxOptions) {
-    this.#o = { backoffMs: DEFAULT_BACKOFF_MS, maxAttempts: 20, now: Date.now, log: console, ...opts };
+    // Options passed as `undefined` (TrustSafety forwards its own optional ones) keep the defaults.
+    const given = Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined)) as OutboxOptions;
+    this.#o = { backoffMs: DEFAULT_BACKOFF_MS, maxAttempts: 20, now: Date.now, log: console, ...given };
   }
 
   enqueue(kind: OutboxRow['kind'], key: string, payload: unknown, refId: string | null = null): OutboxRow {
@@ -71,6 +73,11 @@ export class Outbox {
     return ready;
   }
 
+  async #due(): Promise<OutboxRow[]> {
+    await whenIdle(this.#o.storage);
+    return this.due();
+  }
+
   parked(): OutboxRow[] {
     return this.#o.storage.find('tskit_outbox', { status: 'parked' }, { orderBy: 'seq' });
   }
@@ -81,8 +88,16 @@ export class Outbox {
 
   async #deliver(row: OutboxRow): Promise<void> {
     const { storage, now } = this.#o;
+    let response: unknown;
+    let failure: Error | null = null;
     try {
-      const response = await this.#o.send(row);
+      response = await this.#o.send(row);
+    } catch (err) {
+      failure = err instanceof Error ? err : new Error(String(err));
+    }
+    // Bookkeeping must not join (and roll back with) a transaction the app holds open across an await.
+    await whenIdle(storage);
+    if (!failure) {
       storage.transaction(() => {
         storage.update('tskit_outbox', row.id, {
           status: 'done',
@@ -92,8 +107,8 @@ export class Outbox {
         });
         this.#o.onDelivered?.(row, response);
       });
-    } catch (err) {
-      const e = err instanceof Error ? err : new Error(String(err));
+    } else {
+      const e = failure;
       const attempts = row.attempts + 1;
       const park = !isRetryable(e) || attempts >= this.#o.maxAttempts;
       storage.transaction(() => {
@@ -118,7 +133,8 @@ export class Outbox {
     const run = async () => {
       do {
         this.#again = false;
-        for (let rows = this.due(); rows.length; rows = this.due()) {
+        // Rows written inside an open app transaction are only read once it has committed (or rolled back).
+        for (let rows = await this.#due(); rows.length; rows = await this.#due()) {
           for (const row of rows) await this.#deliver(row);
         }
       } while (this.#again);
@@ -131,8 +147,8 @@ export class Outbox {
   }
 
   /**
-   * Fire-and-forget drain, deferred to a microtask so rows enqueued inside a synchronous app
-   * transaction are only read (and sent) after it commits.
+   * Fire-and-forget drain. It reads rows only when no app transaction is open on the shared
+   * connection, so a row enqueued inside one is sent after it commits, awaited or not.
    */
   kick(): void {
     queueMicrotask(() => this.drain().catch((e) => this.#o.log.error('[tskit outbox] drain failed', e)));

@@ -95,6 +95,14 @@ export function sqliteStorage(dbOrPath: DatabaseSync | string): Storage & { db: 
       if (opts.limit) sql += ` LIMIT ${Number(opts.limit)}`;
       return (prepare(sql).all(params) as Record<string, unknown>[]).map((r) => decode(table, r)!);
     },
+    deleteBefore(table, column, before, where = {}) {
+      const values = encode(table, where as Record<string, unknown>);
+      const clauses = Object.entries(values).map(([k, v]) => (v === null ? `${quote(k)} IS NULL` : `${quote(k)} = :${k}`));
+      const params = Object.fromEntries(Object.entries(values).filter(([, v]) => v !== null));
+      const sql = `DELETE FROM ${table} WHERE ${[`${quote(column)} < :__before`, ...clauses].join(' AND ')}`;
+      return Number(prepare(sql).run({ ...params, __before: before }).changes);
+    },
+    busy: () => depth === 0 && db.isTransaction,
     transaction(fn) {
       // Nested calls (or an app transaction already open) join the outer one.
       if (depth > 0 || db.isTransaction) return fn();

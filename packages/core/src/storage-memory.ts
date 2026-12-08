@@ -33,6 +33,17 @@ export function memoryStorage(): Storage {
       if (opts.limit) rows = rows.slice(0, opts.limit);
       return rows.map((r) => clone(r) as unknown as Tables[T]);
     },
+    deleteBefore(table, column, before, where = {}) {
+      let n = 0;
+      for (const [id, row] of tables[table]) {
+        const v = row[column];
+        if (v != null && (v as number | string) < before && Object.entries(where).every(([k, w]) => (w === null ? row[k] == null : row[k] === w))) {
+          tables[table].delete(id);
+          n++;
+        }
+      }
+      return n;
+    },
     transaction(fn) {
       const snapshot = clone(tables);
       try {

@@ -93,6 +93,20 @@ describe('Outbox', () => {
     expect(parked).toEqual(['x']);
   });
 
+  it('keeps the default maxAttempts (20) when the option is passed as undefined', async () => {
+    const { outbox, advance, parked } = setup(async () => {
+      throw coopError(500);
+    });
+    outbox.enqueue('item', 'x', {});
+    for (let i = 0; i < 19; i++) {
+      await outbox.drain();
+      advance(600_000);
+    }
+    expect(parked).toEqual([]);
+    await outbox.drain();
+    expect(parked).toEqual(['x']);
+  });
+
   it('holds later rows with the same key behind a failing one', async () => {
     let failFirst = true;
     const sent: string[] = [];
