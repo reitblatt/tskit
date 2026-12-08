@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { requireActive, tskitRouter } from '@tskit/express';
 
-import { actionBody, makeApp, signBody } from '../../core/test/harness.js';
+import { actionBody, deliver, makeApp, signBody } from '../../core/test/harness.js';
 
 const app = makeApp();
 let server: Server;
@@ -47,6 +47,13 @@ describe('tskitRouter', () => {
     expect(await ok.json()).toMatchObject({ ok: true, outcome: 'applied warn' });
   });
 
+  it('passes the Coop-Delivery-Id header through for dedupe', async () => {
+    const body = actionBody({ effect: 'warn', item: { id: 'c_1', typeId: 'T_comment' }, moderator: true, reason: 'delivery id' });
+    const send = () => call('/tskit/webhook', { raw: body, headers: { 'coop-signature': signBody(body), 'coop-delivery-id': 'abc-123' } });
+    expect(await (await send()).json()).toMatchObject({ ok: true, outcome: 'applied warn', eventId: 'abc-123' });
+    expect(await (await send()).json()).toMatchObject({ ok: true, duplicate: true, eventId: 'abc-123' });
+  });
+
   it('requires a user for /me routes and serves config publicly', async () => {
     expect((await call('/tskit/api/me')).status).toBe(401);
     expect(await (await call('/tskit/api/config')).json()).toEqual({
@@ -69,14 +76,40 @@ describe('tskitRouter', () => {
     expect(mine.reports).toHaveLength(1);
   });
 
-  it('shows the reason for a removal only to the owner', async () => {
+  it('shows moderation status only to the owner, and the bare state only to viewers canView allows', async () => {
     const body = actionBody({ effect: 'remove', item: { id: 'p_1', typeId: 'T_post' }, moderator: true, reason: 'ads' });
     await call('/tskit/webhook', { raw: body, headers: { 'coop-signature': signBody(body) } });
     const owner = await (await call('/tskit/api/status/post:p_1', { user: 'u_author' })).json();
     expect(owner).toMatchObject({ state: 'removed', owner: true });
     expect(owner.enforcements.find((e: { effect: string }) => e.effect === 'remove')).toMatchObject({ reason: 'ads' });
-    const other = await (await call('/tskit/api/status/post:p_1', { user: 'u_rep' })).json();
-    expect(other).toEqual({ ref: 'post:p_1', state: 'removed', owner: false });
+    // Anonymous requests and users the app doesn't allow get the same answer as a missing item.
+    expect((await call('/tskit/api/status/post:p_1')).status).toBe(401);
+    const other = await call('/tskit/api/status/post:p_1', { user: 'u_rep' });
+    expect([other.status, await other.json()]).toEqual([404, { error: 'Unknown item' }]);
+    expect((await call('/tskit/api/status/post:nope', { user: 'u_rep' })).status).toBe(404);
+    expect((await call('/tskit/api/status/user:u_author', { user: 'u_rep' })).status).toBe(404);
+    expect(await (await call('/tskit/api/status/user:u_rep', { user: 'u_rep' })).json()).toMatchObject({ state: 'active', owner: true });
+
+    const viewers = makeApp({ overrides: { canView: ({ viewer }) => viewer.id === 'u_rep' } });
+    await deliver(viewers.ts, body);
+    expect(await viewers.ts.canView({ entity: 'user', id: 'u_rep' }, { entity: 'post', id: 'p_1' })).toBe('viewer');
+    expect(await viewers.ts.canView({ entity: 'user', id: 'u_rep2' }, { entity: 'post', id: 'p_1' })).toBe(false);
+    viewers.ts.close();
+  });
+
+  it('clamps the notification list limit', async () => {
+    for (const reason of ['a', 'b', 'c']) {
+      const body = actionBody({ effect: 'warn', item: { id: 'u_rep', typeId: 'T_user' }, moderator: true, reason });
+      await call('/tskit/webhook', { raw: body, headers: { 'coop-signature': signBody(body) } });
+    }
+    const count = async (limit: string) =>
+      ((await (await call(`/tskit/api/me/notifications?limit=${limit}`, { user: 'u_rep' })).json()) as { notifications: unknown[] }).notifications.length;
+    const all = await count('100');
+    expect(all).toBeGreaterThanOrEqual(3);
+    expect(await count('-1')).toBe(1);
+    expect(await count('2')).toBe(2);
+    expect(await count('1e9')).toBe(all);
+    expect(await count('abc')).toBe(all);
   });
 
   it('appeals through the API; suspended users are blocked by requireActive but can still appeal', async () => {

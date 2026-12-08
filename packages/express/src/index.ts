@@ -44,7 +44,7 @@ export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
         res.status(500).json({ error: 'raw body unavailable: mount tskitRouter before any body parser' });
         return;
       }
-      const result = await ts.handleWebhook({ rawBody: req.body, signature: req.get('coop-signature') });
+      const result = await ts.handleWebhook({ rawBody: req.body, signature: req.get('coop-signature'), deliveryId: req.get('coop-delivery-id') });
       res.status(result.status).json(result.body);
     }),
   );
@@ -85,12 +85,12 @@ export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
   );
   api.get(
     '/me/notifications',
-    authed((user, req, res) => res.json({ notifications: ts.inbox(user).list(Number(req.query.limit) || 100), unread: ts.inbox(user).unreadCount() })),
+    authed((user, req, res) => res.json({ notifications: ts.inbox(user).list(Number(req.query.limit) || undefined), unread: ts.inbox(user).unreadCount() })),
   );
   api.post(
     '/me/notifications/read',
-    authed((user, _req, res) => {
-      ts.inbox(user).markAllRead();
+    authed(async (user, _req, res) => {
+      await ts.inbox(user).markAllRead();
       res.json({ ok: true });
     }),
   );
@@ -119,17 +119,17 @@ export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
 
   api.get(
     '/status/:ref',
-    wrap(async (req, res) => {
+    authed(async (user, req, res) => {
       const ref = ts.parseRef(String(req.params.ref));
-      if (!ref) {
+      // Only the owner learns why; others the app's `canView` allows see just the state. Anything
+      // else answers like a missing item, so the endpoint doesn't reveal hidden items.
+      const access = ref ? await ts.canView(user, ref) : false;
+      if (!ref || !access) {
         res.status(404).json({ error: 'Unknown item' });
         return;
       }
-      const user = await userOf(req);
       const status = ts.status(ref);
-      const owner = Boolean(user && (await ts.ownerOf(ref)) === user.id);
-      // Only the owner learns why; everyone else just sees the state.
-      res.json(owner ? { ...status, owner } : { ref: status.ref, state: status.state, owner });
+      res.json(access === 'owner' ? { ...status, owner: true } : { ref: status.ref, state: status.state, owner: false });
     }),
   );
 

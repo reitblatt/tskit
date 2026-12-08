@@ -134,19 +134,28 @@ class SuspendedBanner extends TsElement {
   }
 }
 
+/** Moderation state of `target`, or null when this user may not see it (signed out, not the owner, not allowed by `canView`). */
+async function statusOf(el: Element): Promise<StatusItem | null> {
+  try {
+    return await api<StatusItem>(el, `/status/${encodeURIComponent(el.getAttribute('target') ?? '')}`);
+  } catch (e) {
+    if (e instanceof ApiError && (e.status === 401 || e.status === 404)) return null;
+    throw e;
+  }
+}
+
 /** `<ts-moderation-notice target="post:p_1" appeal-href="/account">` */
 class ModerationNotice extends TsElement {
   async refresh(): Promise<void> {
-    const status = await api<StatusItem>(this, `/status/${encodeURIComponent(this.getAttribute('target') ?? '')}`);
-    this.show(moderationNotice(status, { appealHref: this.getAttribute('appeal-href') }));
+    this.show(moderationNotice(await statusOf(this), { appealHref: this.getAttribute('appeal-href') }));
   }
 }
 
 /** `<ts-upload-status target="photo:p_1">` */
 class UploadStatus extends TsElement {
   async refresh(): Promise<void> {
-    const status = await api<StatusItem>(this, `/status/${encodeURIComponent(this.getAttribute('target') ?? '')}`);
-    this.dataset.state = status.state;
+    const status = await statusOf(this);
+    if (status) this.dataset.state = status.state;
     this.show(uploadStatus(status));
   }
 }
