@@ -264,9 +264,13 @@ export class Moderator {
     return job;
   }
 
-  /** Picks a decision (action name, 'Ignore', 'Accept Appeal', …), optional policy and reason, and submits. */
-  async submitInConsole(page: Page, opts: { decision: string; policy?: string; reason?: string; alsoOnAuthor?: string[] }): Promise<void> {
-    await page.getByTestId('manual-review-decision-action-list').getByText(opts.decision, { exact: true }).click();
+  /**
+   * Picks a decision (action name, 'Ignore', 'Accept Appeal', …) or several actions at once,
+   * optional policy and reason, and submits.
+   */
+  async submitInConsole(page: Page, opts: { decision: string | string[]; policy?: string; reason?: string; alsoOnAuthor?: string[] }): Promise<void> {
+    const list = page.getByTestId('manual-review-decision-action-list');
+    for (const decision of [opts.decision].flat()) await list.getByText(decision, { exact: true }).click();
     for (const action of opts.alsoOnAuthor ?? []) await page.getByRole('button', { name: action, exact: true }).click();
     if (opts.policy) {
       const panel = page.locator('div.flex.flex-col.mb-4').filter({ has: page.locator('div.text-lg', { hasText: /^Policy$/ }) });
