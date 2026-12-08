@@ -26,7 +26,7 @@ pnpm build             # from the repo root: builds packages/*
 (cd ~/coop/server && node --env-file-if-exists=.env ./build/bin/create-org-and-user.js \
   --name "Photos Example" --email photos-admin@example.com --website http://localhost:4200 \
   --firstName Photos --lastName Admin --password '<password>')
-cp .env.example .env   # fill COOP_API_KEY, COOP_ADMIN_PASSWORD; check MEDIA_BASE_URL
+cp .env.example .env   # fill COOP_API_KEY, COOP_ADMIN_PASSWORD, SESSION_SECRET, MEDIA_URL_SECRET; check MEDIA_BASE_URL
 pnpm sync              # prints what Coop needs to match tskit.config.js
 pnpm sync --yes --wait-index   # applies it, seeds the HMA banks, waits for HMA's index,
                                # writes .tskit/state.json (per-environment ids; gitignored)
@@ -38,7 +38,12 @@ already match, so it is safe to re-run. `pnpm exec tskit doctor` checks the whol
 
 `MEDIA_BASE_URL` must be reachable from HMA's Docker container and from moderators' browsers
 (the Docker bridge gateway on a dev box, e.g. `http://172.18.0.1:4200`); the app listens on all
-interfaces for that reason.
+interfaces for that reason. `pnpm exec tskit doctor --db .data/photos.sqlite` asks HMA to fetch
+the newest media URL the app sent to Coop, which proves that path.
+
+`SESSION_SECRET` (signs session cookies) and `MEDIA_URL_SECRET` (signs media URLs, which bypass
+visibility rules) have no defaults: the app refuses to start unless each is at least 32 random
+characters (`openssl rand -hex 32`). The E2E suite generates fresh ones per run unless `.env` sets them.
 
 ## Run
 
@@ -50,6 +55,14 @@ pnpm test:e2e          # Playwright against the real app + Coop + HMA; starts th
 
 The E2E suite makes moderator decisions by clicking in Coop's review console (`Moderator` from
 `@tskit/testing` finds and locks the job, then opens it there).
+
+**Use a Coop org and HMA banks dedicated to this example.** The suite changes shared state:
+
+- `Moderator.resetQueues()` deletes every job in every review queue of the org, in the global
+  setup and before each test in `moderator.spec.js`.
+- The ban test adds an image to the org's known-bad HMA bank. It takes it out again at the end
+  (accepted appeal), but a run that fails in between leaves it there.
+- Every run adds users, photos, reports, appeals and strikes to the org's history in Coop.
 
 ## What happens to an upload
 

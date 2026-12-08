@@ -72,6 +72,8 @@ const ts = createTrustSafety({
     user: (id) => db.prepare('SELECT username FROM users WHERE id = ?').get(id),
     post: (id) => db.prepare('SELECT title, body, author_id AS author FROM posts WHERE id = ?').get(id),
   },
+  // Only what the reporter can see is reportable (required: hidden items mustn't be probeable).
+  canReport: ({ target }) => !db.prepare('SELECT hidden FROM posts WHERE id = ?').get(target.id)?.hidden,
   effects: {
     remove: ({ ref }) => db.prepare('UPDATE posts SET hidden = 1 WHERE id = ?').run(ref.id),
     restore: ({ ref }) => db.prepare('UPDATE posts SET hidden = 0 WHERE id = ?').run(ref.id),
@@ -81,10 +83,14 @@ const ts = createTrustSafety({
 // Before any body parser: Coop's webhook needs the raw body.
 app.use(tskitRouter(ts, { getUser: (req) => req.user && { id: req.user.id } }));
 
-// Send content to Coop when it is created, edited or deleted.
+// Send content to Coop when it is created, edited or deleted. submit() is synchronous: call it
+// inside the transaction that writes the post, and it commits or rolls back with it (and throws,
+// rolling it back, if the item can't be sent). Keep such transactions free of `await`.
 app.post('/posts', (req, res) => {
-  /* insert the post */
-  ts.submit(ts.ref('post', post.id));
+  tx(db, () => { // BEGIN … COMMIT (ROLLBACK on throw), as in examples/forum/src/db.js
+    /* insert the post */
+    ts.submit(ts.ref('post', post.id));
+  });
   /* … */
 });
 ```
@@ -104,13 +110,13 @@ In your pages:
 1. A user clicks **Report**, picks a reason and sends it. The report goes to Coop's
    review queue (through a retried outbox), and shows as "Under review" in `<ts-my-reports>`.
 2. A moderator opens the job in Coop's review console and picks **Remove content**.
-3. Coop calls `/tskit/webhook`. tskit verifies the signature, dedupes, runs your
+3. Coop calls `/tskit/webhook`. tskit verifies the signature, drops repeats, runs your
    `remove` effect, records the decision, tells the author (with an appeal link) and
    tells the reporter the outcome.
 4. If the author appeals in `<ts-appeal-form>` and the moderator accepts, tskit runs
    `restore`.
 
-Check the setup with `pnpm exec tskit doctor`. In Playwright tests, decide jobs with
+Check the setup with `pnpm exec tskit doctor --db <your sqlite file>`. In Playwright tests, decide jobs with
 `@tskit/testing`:
 
 ```js

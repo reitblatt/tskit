@@ -42,7 +42,7 @@ cp .env.example .env   # fill in COOP_API_KEY and COOP_ADMIN_PASSWORD
 # 2. Create/adopt the Coop config; writes .tskit/state.json. Idempotent.
 pnpm sync              # shows the plan
 pnpm sync --yes        # applies it
-pnpm exec tskit doctor # checks Coop, the key, the webhook endpoint
+pnpm exec tskit doctor --db .data/forum.sqlite  # checks Coop, the key, the webhook endpoint, the outbox
 
 # 3. Run the forum on http://localhost:4100 (Coop's webhooks call this port).
 pnpm start
@@ -62,6 +62,11 @@ pnpm test:e2e                     # starts the app on :4100 with a fresh DB
 ```
 
 Needs `pnpm sync --yes` to have run once, and port 4100 free.
+
+**Use a Coop org dedicated to this example.** The suite changes shared state:
+the global setup calls `Moderator.resetQueues()`, which deletes every job in
+every review queue of the org, and every run adds users, posts, reports,
+appeals and decisions to the org's history in Coop.
 
 ## Layout
 
