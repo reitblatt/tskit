@@ -198,9 +198,11 @@ async function doctor(ctx: Context, opts: { db?: string; mediaUrl?: string }): P
   const storage = db ? sqliteStorage(db) : null;
   try {
     if (storage) {
-      // Every stored delivery passed signature verification: unsigned and forged ones are rejected before storage.
-      const last = storage.find('tskit_webhook_events', {}, { orderBy: 'receivedAt', desc: true, limit: 1 })[0];
-      if (last) ok(`Coop reaches the webhook URL: last signed delivery ${ago(last.receivedAt)} (${last.kind}${last.error ? ', failed in the app' : ''})`);
+      // Every stored delivery passed signature verification (unsigned and forged ones are rejected
+      // before storage). A replay re-sends a stored body, so only a body's first arrival is Coop's.
+      const recent = storage.find('tskit_webhook_events', {}, { orderBy: 'receivedAt', desc: true, limit: 50 });
+      const last = recent.find((e) => storage.find('tskit_webhook_events', { hash: e.hash }).every((o) => o.receivedAt >= e.receivedAt));
+      if (last) ok(`Coop reaches the webhook URL: newest delivery Coop signed arrived ${ago(last.receivedAt)} (${last.kind}${last.error ? ', failed in the app' : ''})`);
       else warn(`no delivery from Coop recorded yet: make a decision in Coop to confirm Coop can reach ${config.webhookUrl}`);
     } else {
       warn('not checked whether Coop reaches the webhook URL: pass --db <app sqlite> (or TSKIT_DB) to look for deliveries Coop signed');
