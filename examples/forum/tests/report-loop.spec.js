@@ -103,3 +103,26 @@ test('reported comment is ignored by the moderator; reporter told no violation, 
   await commenter.page.goto(`/posts/${postId}`);
   await expect(commenter.page.getByTestId('comment').filter({ hasText: commentBody })).toBeVisible();
 });
+
+test('moderator warns the author of a reported comment; comment stays, author warned', async ({ browser }) => {
+  const author = await newForumUser(browser, 'op');
+  const rude = await newForumUser(browser, 'rude');
+  const reporter = await newForumUser(browser, 'mod-helper');
+  const postId = await createPost(author.page, { title: 'Show your desk setup', body: 'Mine is a mess' });
+  const commentBody = `Ugly desk, ugly person ${uniq('')}`;
+  const commentId = await addComment(rude.page, postId, commentBody);
+
+  await reporter.page.goto(`/posts/${postId}`);
+  await reporter.page.getByTestId('comment').filter({ hasText: commentBody }).getByTestId('report-comment').click();
+  await submitReport(reporter.page, { reason: 'Harassment' });
+
+  const mod = await coopModeratorPage(browser);
+  await openJobFor(mod, { queue: 'reports', item: { id: commentId, typeId: T.comment } });
+  await decide(mod, { decision: 'Warn user', policy: 'Harassment', reason: 'Be civil' });
+
+  // The webhook targets the comment; the app warns its author (payload.creator).
+  await expectNotification(rude.page, 'Warning from the moderators about your comment');
+  await expectNotification(reporter.page, 'took action for violating Harassment');
+  await rude.page.goto(`/posts/${postId}`);
+  await expect(rude.page.getByTestId('comment').filter({ hasText: commentBody })).toBeVisible();
+});
