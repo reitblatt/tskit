@@ -165,6 +165,8 @@ export interface TrustSafetyEvents {
   'report.resolved': { report: ReportRow; event: ModerationEvent };
   'appeal.decided': { appeal: AppealRow; enforcement: EnforcementRow; event: ModerationEvent };
   'webhook.rejected': { reason: string; signature?: string };
+  /** A signed, valid body that was answered 200 but not acted on (see the design's replay and ordering rules). */
+  'webhook.refused': { event: ModerationEvent; reason: string; eventId: string; deliveryId: string | null };
   'notification.created': { notification: NotificationRow };
   'outbox.parked': { row: OutboxRow; error: Error };
 }
@@ -623,6 +625,13 @@ export class TrustSafety<M = undefined> {
     return this.outbox.lastSent(`item:${formatRef(ref)}`);
   }
 
+  /** A signed body that is not acted on, so operators can see it (it is still answered 200). */
+  #refuse(event: ModerationEvent, row: WebhookEventRow, reason: string): string {
+    this.#emit('webhook.refused', { event, reason, eventId: row.eventId, deliveryId: row.deliveryId ?? null });
+    this.#log.warn(`[tskit webhook] refused ${row.kind} ${row.ref ?? ''}: ${reason}`);
+    return `ignored: ${reason}`;
+  }
+
   #reverse(e: EnforcementRow): void {
     this.storage.update('tskit_enforcements', e.id, { reversedAt: nowIso(), reversedSeq: nextSeq() });
   }
@@ -643,15 +652,20 @@ export class TrustSafety<M = undefined> {
     // A byte-identical body is the same decision (a retry, or a replay: Coop's signature has no timestamp).
     const same = this.storage.find('tskit_enforcements', { ref: refKey }).filter((e) => e.eventHashes?.includes(row.hash));
     if (same.some((e) => !e.reversedAt)) return `${DUPLICATE}: already applied ${effect}`;
-    // Re-applying it after it was reversed (on appeal, by a dismiss, by a later decision) needs a newer version of the item.
-    if (same.length && !same.some((e) => submitted > reversedSeqOf(e))) return 'ignored: this decision was reversed';
+    // Rules fire once per submitted version, so a rule's body re-applied after it was reversed (on
+    // appeal, by a dismiss, by a later decision) needs a newer version of the item. A moderator can
+    // legitimately make the same decision again on an unchanged item, and Coop's body for it is
+    // byte-identical, so moderator bodies are applied (the replay risk is in the design, R3).
+    if (event.by !== 'moderator' && same.length && !same.some((e) => submitted > reversedSeqOf(e))) {
+      return this.#refuse(event, row, 'this decision was reversed');
+    }
 
     // Coop sends no ordering information. A rule hit on a version of the item that a moderator
     // has since ruled on must not override them; a hit on a version submitted after their
     // decision is news, and applies.
     if (event.by === 'rule') {
       const decided = this.#active(refKey).filter((e) => e.by === 'moderator');
-      if (decided.length && !decided.every((e) => submitted > seqOf(e))) return 'ignored: moderator decision stands';
+      if (decided.length && !decided.every((e) => submitted > seqOf(e))) return this.#refuse(event, row, 'moderator decision stands');
     }
     const data = await this.load(target);
     if (!data) return 'ignored: unknown item';

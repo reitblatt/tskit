@@ -119,22 +119,38 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       expect(app.ts.reportsBy(user('u_rep2'))[0]).toMatchObject({ status: 'resolved', statusLabel: 'No violation found' });
     });
 
-    it('a replayed action body does not re-apply a decision reversed on appeal, however late', async () => {
+    it("a replayed rule body does not re-apply a decision reversed on appeal, even after the stored deliveries are pruned", async () => {
       const app = setup();
-      const body = actionBody({ effect: 'remove', item: post, moderator: true });
+      const refused: string[] = [];
+      app.ts.on('webhook.refused', (e) => void refused.push(e.reason));
+      const body = actionBody({ effect: 'remove', item: post, rule: 'Scam phrase' });
       await deliver(app.ts, body);
       await appealAccepted(app, post, 'remove');
       const notices = app.ts.inbox(user('u_author')).list().length;
-      const realNow = Date.now;
-      const later = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 30 * 24 * 3600_000);
-      try {
-        expect((await deliver(app.ts, body)).body).toMatchObject({ outcome: 'ignored: this decision was reversed' });
-      } finally {
-        later.mockRestore();
-      }
+      // Lateness is what pruning does: the replayed delivery's earlier copies are gone.
+      await app.ts.prune(Date.now() + 30 * 24 * 3600_000);
+      expect(app.ts.webhookEvents()).toEqual([]);
+      expect((await deliver(app.ts, body)).body).toMatchObject({ outcome: 'ignored: this decision was reversed' });
+      expect(refused).toEqual(['this decision was reversed']);
       expect(app.effectLog).toEqual(['remove post:p_1', 'restore post:p_1']);
       expect(app.ts.status(postRef).state).toBe('published');
       expect(app.ts.inbox(user('u_author')).list()).toHaveLength(notices);
+    });
+
+    it('a moderator repeating a reversed decision on an unchanged item (a byte-identical body) is applied again', async () => {
+      const app = setup();
+      const refused: string[] = [];
+      app.ts.on('webhook.refused', (e) => void refused.push(e.reason));
+      const body = actionBody({ effect: 'remove', item: post, moderator: true });
+      await deliver(app.ts, body);
+      await appealAccepted(app, post, 'remove');
+      // A new report on the unchanged post; the same moderator removes it again.
+      expect((await deliver(app.ts, body)).body.outcome).toBe('applied remove');
+      expect(app.ts.status(postRef).state).toBe('removed');
+      expect(app.effectLog).toEqual(['remove post:p_1', 'restore post:p_1', 'remove post:p_1']);
+      // A retry of that delivery is still a duplicate.
+      expect((await deliver(app.ts, body)).body).toMatchObject({ outcome: 'duplicate: already applied remove', duplicate: true });
+      expect(refused).toEqual([]);
     });
 
     it('a replayed rule body does not re-apply a hold a dismiss lifted', async () => {
@@ -144,6 +160,18 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       await deliver(app.ts, ignoreBody(photo));
       expect((await deliver(app.ts, hold)).body.outcome).toBe('ignored: this decision was reversed');
       expect(app.ts.status({ entity: 'photo', id: 'ph_1' }).state).toBe('published');
+    });
+
+    it('refused bodies are reported through webhook.refused and the log', async () => {
+      const warnings: string[] = [];
+      const app = setup({ log: { info() {}, warn: (m: string) => void warnings.push(m), error() {} } });
+      const refused: unknown[] = [];
+      app.ts.on('webhook.refused', (e) => void refused.push({ reason: e.reason, effect: e.event.effect, deliveryId: e.deliveryId }));
+      await deliver(app.ts, actionBody({ effect: 'warn', item: post, moderator: true }));
+      const rule = actionBody({ effect: 'remove', item: post, rule: 'Scam phrase' });
+      await app.ts.handleWebhook({ rawBody: Buffer.from(rule), signature: signBody(rule), deliveryId: 'd-5' });
+      expect(refused).toEqual([{ reason: 'moderator decision stands', effect: 'remove', deliveryId: 'd-5' }]);
+      expect(warnings).toContainEqual(expect.stringContaining('refused action:remove post:p_1: moderator decision stands'));
     });
 
     it('the same body applies again once the item has a newer version', async () => {
