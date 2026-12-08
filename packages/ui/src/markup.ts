@@ -83,8 +83,9 @@ export function uploadStatus(status: StatusItem | null): string {
   return `<span class="ts-upload-status" data-state="${esc(status.state)}">${esc(label)}</span>`;
 }
 
+// Phrasing content only, so the button can sit inside a paragraph.
 export function reportButton(opts: { label?: string } = {}): string {
-  return `<button type="button" class="ts-button ts-report-trigger" aria-haspopup="dialog">${esc(opts.label ?? 'Report')}</button><p class="ts-status" role="status"></p>`;
+  return `<button type="button" class="ts-button ts-report-trigger" aria-haspopup="dialog">${esc(opts.label ?? 'Report')}</button> <span class="ts-status" role="status"></span>`;
 }
 
 export function reportDialog(opts: { heading: string; policies: { key: string; label: string }[] }): string {

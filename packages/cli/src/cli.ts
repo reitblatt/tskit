@@ -5,7 +5,6 @@ import { pathToFileURL } from 'node:url';
 
 import {
   CoopAdmin,
-  expectSuccess,
   loadState,
   saveState,
   sqliteStorage,
@@ -80,7 +79,8 @@ async function applyChange(admin: CoopAdmin, change: Change): Promise<void> {
   const result = data[change.resultField] as { __typename?: string; failures?: string[]; failureDetails?: unknown } | boolean;
   if (result && typeof result === 'object') {
     if (result.failures?.length) throw new Error(`${change.kind} ${change.name} failed: ${JSON.stringify(result.failureDetails)}`);
-    expectSuccess(result as { __typename?: string }, `${change.op} ${change.kind} ${change.name}`);
+    // Some mutations return the object itself (Policy), others a Success | Error union.
+    if ('title' in result || /Error$/.test(result.__typename ?? '')) throw new Error(`${change.op} ${change.kind} ${change.name} failed: ${JSON.stringify(result)}`);
   }
 }
 
