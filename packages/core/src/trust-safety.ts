@@ -627,6 +627,20 @@ export class TrustSafety<M = undefined> {
   }
 
   /**
+   * For an Ignore about an older version of the item than the latest Coop may have: the sequence
+   * numbers of that version's submission (`version`, -Infinity if it is no longer stored) and of
+   * the next one (`next`). Null when it is about the latest version, or no version is known.
+   */
+  #olderVersion(event: ModerationEvent, refKey: string): { version: number; next: number } | null {
+    const versions = this.outbox.sentRows(`item:${refKey}`);
+    const coopData = (event.raw as CoopIgnorePayload | undefined)?.data;
+    const about = versions.findIndex((v) => this.#isVersion(event.ref, v, coopData));
+    if (!versions.length || about === 0) return null;
+    // Newest first: the version after the Ignore's is the one before it in the list.
+    return about > 0 ? { version: versions[about]!.seq, next: versions[about - 1]!.seq } : { version: -Infinity, next: versions[0]!.seq };
+  }
+
+  /**
    * Whether `coopData` (item data from an Ignore body) is the version in outbox row `row`. Whether
    * the owner deleted the item doesn't make a new version: the moderator judged the same content.
    */
@@ -775,16 +789,18 @@ export class TrustSafety<M = undefined> {
     const refKey = formatRef(event.ref);
     const data = await this.load(event.ref);
     // Coop's Ignore body carries the item data the job was about. If the item changed since, the
-    // moderator ignored an older version (or the body is replayed): leave what is about the newer
-    // version (holds and reports after it was submitted, rules on it) alone.
-    const latest = this.#lastSubmitted(event.ref);
-    const newer = latest && !this.#isVersion(event.ref, latest, (event.raw as CoopIgnorePayload | undefined)?.data) ? latest.seq : null;
+    // moderator ignored an older version (or the body is replayed): leave what is about newer
+    // versions (holds and reports after the next version was submitted, rules on them) alone.
+    const stale = this.#olderVersion(event, refKey);
+    const newer = stale?.next ?? null;
     if (newer !== null) this.#refuse(event, row, 'Ignore is for an older version of the item; only what came before the current version is dismissed');
     // A dismiss lifts review holds (photos: "Ignore" on a held photo publishes it). A gate block
     // is a known-bad match, not a hold: dismissing a job about the item doesn't publish it.
     const holds = this.#active(refKey)
       .filter((e) => this.config.actions[e.effect]?.review || (e.by === 'gate' && e.effect === 'gate:hold'))
-      .filter((e) => newer === null || seqOf(e) < newer);
+      // The gate checks a version before it is submitted, so a gate hold is about the version
+      // submitted after it: lifted only if that is the Ignore's version or older.
+      .filter((e) => !stale || seqOf(e) < (e.by === 'gate' ? stale.version : stale.next));
     for (const hold of holds) {
       const undo = hold.by === 'gate' ? this.config.media?.gate?.release : this.config.actions[hold.effect]?.undo;
       if (undo && data) await this.#runEffect(undo, { ref: event.ref, event, enforcement: hold, reversal: true });

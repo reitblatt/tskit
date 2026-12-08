@@ -174,6 +174,39 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       expect(app.ts.status(photoRef).state).toBe('published');
     });
 
+    it("a late Ignore about an older version leaves the gate hold of the version after it", async () => {
+      const app = setup();
+      await submitted(app, photoRef);
+      // The documented flow: the gate checks the new version, then the app submits it.
+      app.db.photos.get('ph_1')!.caption = 'edited';
+      await app.ts.recordEnforcement({ ref: photoRef, effect: 'gate:hold', state: 'held', by: 'gate' });
+      await submitted(app, photoRef);
+      expect((await deliver(app.ts, coopIgnore('sunset', 'a'))).body.outcome).toBe('dismissed an older version; resolved 0 report(s)');
+      expect(app.ts.status(photoRef).state).toBe('held');
+    });
+
+    it("a late Ignore about an older version lifts that version's own gate hold", async () => {
+      const app = setup();
+      await app.ts.recordEnforcement({ ref: photoRef, effect: 'gate:hold', state: 'held', by: 'gate' });
+      await submitted(app, photoRef);
+      app.db.photos.get('ph_1')!.caption = 'edited';
+      await submitted(app, photoRef);
+      expect((await deliver(app.ts, coopIgnore('sunset', 'a'))).body.outcome).toBe('dismissed an older version; resolved 0 report(s); lifted 1 hold(s)');
+      expect(app.ts.status(photoRef).state).toBe('published');
+    });
+
+    it('a late Ignore about the first of three versions leaves a hold placed on the second', async () => {
+      const app = setup();
+      await submitted(app, photoRef);
+      app.db.photos.get('ph_1')!.caption = 'second';
+      await submitted(app, photoRef);
+      await deliver(app.ts, actionBody({ effect: 'hold', item: photo, rule: 'Caption terms' }));
+      app.db.photos.get('ph_1')!.caption = 'third';
+      await submitted(app, photoRef);
+      expect((await deliver(app.ts, coopIgnore('sunset', 'a'))).body.outcome).toBe('dismissed an older version; resolved 0 report(s)');
+      expect(app.ts.status(photoRef).state).toBe('held');
+    });
+
     it("an Ignore whose data is the item's current version is a full dismiss", async () => {
       const app = setup();
       await submitted(app, photoRef);
