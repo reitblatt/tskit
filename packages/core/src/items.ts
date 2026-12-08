@@ -31,13 +31,16 @@ export function coopDateTime(v: string): string | null {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
-/** Coop's BOOLEAN coercion: booleans, and 'true'/'1'/'false'/'0' in any case. */
-function coopBoolean(v: unknown): boolean {
+/**
+ * Coop's BOOLEAN coercion: booleans, and 'true'/'1'/'false'/'0' in any case. Anything else ('no',
+ * 'off') is sent as it is, for Coop to reject (the outbox parks the row), rather than guessed at.
+ */
+function coopBoolean(v: unknown): unknown {
   if (typeof v === 'boolean') return v;
   const s = String(v).toLowerCase();
   if (s === 'true' || s === '1') return true;
   if (s === 'false' || s === '0') return false;
-  return Boolean(v);
+  return v;
 }
 
 const MEDIA = new Set(['image', 'video', 'audio']);

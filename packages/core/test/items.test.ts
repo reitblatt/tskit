@@ -61,6 +61,9 @@ describe('toCoopItem sends values in the form Coop stores them', () => {
     });
     expect(send({ flag: '1' }).flag).toBe(true);
     expect(send({ flag: 0 }).flag).toBe(false);
+    // Not a boolean Coop recognises: sent unchanged for Coop to reject, never coerced to true.
+    expect(send({ flag: 'no' }).flag).toBe('no');
+    expect(send({ flag: 'off' }).flag).toBe('off');
     expect(send({ at: '', link: ' ', mail: '', ip: '', title: '' })).toEqual({ title: '' });
   });
 });
