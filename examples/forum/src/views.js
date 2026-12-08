@@ -1,14 +1,16 @@
-// Server-rendered HTML. Deliberately plain.
+// Server-rendered HTML. Deliberately plain. Trust & safety UI comes from @tskit/ui.
+import { elementHtml, moderationNoticeHtml, reportButtonHtml, suspendedBannerHtml, uiScript } from '@tskit/ui';
 
 export const esc = (s) =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 const ago = (iso) => new Date(iso).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
 
-export function layout({ title, user, unread = 0, flash, body }) {
+export function layout({ title, user, me, flash, body }) {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>${esc(title)} · Forum</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+${uiScript()}
 <style>
   body{font:15px/1.5 system-ui,sans-serif;max-width:760px;margin:0 auto;padding:0 16px;color:#1d2430}
   header{display:flex;gap:16px;align-items:center;border-bottom:1px solid #dde;padding:10px 0;margin-bottom:16px}
@@ -22,14 +24,14 @@ export function layout({ title, user, unread = 0, flash, body }) {
   input[type=text],input[type=password],textarea,select{width:100%;box-sizing:border-box;padding:6px;font:inherit}
   textarea{min-height:70px} label{display:block;margin:8px 0 2px}
   .badge{background:#c33;color:#fff;border-radius:10px;padding:0 7px;font-size:12px}
-  .actions{font-size:13px;display:flex;gap:12px;margin-top:6px}
+  .actions{font-size:13px;display:flex;gap:12px;margin-top:6px;align-items:baseline}
 </style></head>
 <body>
 <header>
   <a class="brand" href="/">Forum</a>
   ${
     user
-      ? `<a href="/notifications" data-testid="nav-notifications">Notifications${unread ? ` <span class="badge" data-testid="unread-count">${unread}</span>` : ''}</a>
+      ? `<a href="/notifications" data-testid="nav-notifications">Notifications${me.unread ? ` <span class="badge" data-testid="unread-count">${me.unread}</span>` : ''}</a>
          <a href="/reports">My reports</a>
          <a href="/account">Account</a>
          <a href="/users/${esc(user.username)}">@${esc(user.username)}</a>
@@ -37,7 +39,7 @@ export function layout({ title, user, unread = 0, flash, body }) {
       : `<a href="/login">Log in</a> <a href="/signup">Sign up</a>`
   }
 </header>
-${user?.suspended_at ? `<div class="banner" data-testid="suspended-banner">Your account is suspended (${esc(user.suspension_reason)}). You can read but not post, comment or report. <a href="/account">Appeal</a></div>` : ''}
+${user ? suspendedBannerHtml(me, { appealHref: '/account' }) : ''}
 ${flash ? `<p class="flash" data-testid="flash">${esc(flash)}</p>` : ''}
 ${body}
 </body></html>`;
@@ -55,34 +57,33 @@ export function authForm({ mode, error }) {
   </form>`;
 }
 
-const reportLink = (kind, id) => `<a href="/report/${kind}/${esc(id)}" data-testid="report-${kind}">Report</a>`;
+const removedNotice = (ref, owner) => moderationNoticeHtml({ ref, state: 'removed', owner }, { appealHref: '/account' });
 
 function postCard(p, { user, full = false }) {
   if (p.deleted_at) return `<div class="card removed">[deleted by author]</div>`;
-  if (p.removed_at && p.author_id !== user?.id) {
-    return `<div class="card removed" data-testid="post-removed">[removed by moderators]</div>`;
-  }
+  const own = p.author_id === user?.id;
+  if (p.removed_at && !own) return `<div class="card removed" data-testid="post-removed">${removedNotice(`post:${p.id}`, false)}</div>`;
   return `<article class="card ${p.removed_at ? 'removed' : ''}" data-testid="post" data-id="${esc(p.id)}">
-    ${p.removed_at ? '<p class="small" data-testid="post-removed-own">Removed by moderators: only you can see this. <a href="/account">Appeal</a></p>' : ''}
+    ${p.removed_at ? `<div data-testid="post-removed-own">${removedNotice(`post:${p.id}`, true)}</div>` : ''}
     <h2 style="margin:0"><a href="/posts/${esc(p.id)}">${esc(p.title)}</a></h2>
     <div class="muted small">by <a href="/users/${esc(p.username)}">@${esc(p.username)}</a> · ${ago(p.created_at)}${p.edited_at ? ' · edited' : ''}</div>
     ${full ? `<p data-testid="post-body">${esc(p.body)}</p>` : `<p>${esc(p.body.slice(0, 200))}${p.body.length > 200 ? '…' : ''}</p>`}
     ${
       full && user
         ? `<div class="actions">${
-            p.author_id === user.id
+            own
               ? `<a href="/posts/${esc(p.id)}/edit">Edit</a>
                  <form class="inline" method="post" action="/posts/${esc(p.id)}/delete"><button class="link">Delete</button></form>`
-              : reportLink('post', p.id)
+              : reportButtonHtml(`post:${p.id}`)
           }</div>`
         : ''
     }
   </article>`;
 }
 
-export function home({ user, posts }) {
+export function home({ user, active, posts }) {
   return `${
-    user && !user.suspended_at
+    user && active
       ? `<form class="card" method="post" action="/posts">
           <label>Title <input type="text" name="title" required maxlength="140"></label>
           <label>What's on your mind? <textarea name="body" required maxlength="5000"></textarea></label>
@@ -93,24 +94,24 @@ export function home({ user, posts }) {
   ${posts.map((p) => postCard(p, { user })).join('') || '<p class="muted">No posts yet.</p>'}`;
 }
 
-export function postPage({ user, post, comments }) {
+export function postPage({ user, active, post, comments }) {
   return `${postCard(post, { user, full: true })}
   <h3>Comments</h3>
   ${comments
     .map((c) => {
+      const own = c.author_id === user?.id;
       if (c.deleted_at) return `<div class="card removed" id="${esc(c.id)}">[deleted]</div>`;
-      if (c.removed_at && c.author_id !== user?.id)
-        return `<div class="card removed" id="${esc(c.id)}" data-testid="comment-removed">[removed by moderators]</div>`;
+      if (c.removed_at && !own) return `<div class="card removed" id="${esc(c.id)}" data-testid="comment-removed">${removedNotice(`comment:${c.id}`, false)}</div>`;
       return `<div class="card ${c.removed_at ? 'removed' : ''}" id="${esc(c.id)}" data-testid="comment" data-id="${esc(c.id)}">
-        ${c.removed_at ? '<p class="small">Removed by moderators: only you can see this.</p>' : ''}
+        ${c.removed_at ? removedNotice(`comment:${c.id}`, true) : ''}
         <div class="muted small"><a href="/users/${esc(c.username)}">@${esc(c.username)}</a> · ${ago(c.created_at)}</div>
         <div data-testid="comment-body">${esc(c.body)}</div>
         ${
           user
             ? `<div class="actions">${
-                c.author_id === user.id
+                own
                   ? `<form class="inline" method="post" action="/comments/${esc(c.id)}/delete"><button class="link">Delete</button></form>`
-                  : reportLink('comment', c.id)
+                  : reportButtonHtml(`comment:${c.id}`)
               }</div>`
             : ''
         }
@@ -118,7 +119,7 @@ export function postPage({ user, post, comments }) {
     })
     .join('')}
   ${
-    user && !user.suspended_at && !post.removed_at && !post.deleted_at
+    user && active && !post.removed_at && !post.deleted_at
       ? `<form method="post" action="/posts/${esc(post.id)}/comments">
           <label>Add a comment <textarea name="body" required maxlength="2000"></textarea></label>
           <p><button data-testid="submit-comment">Comment</button></p></form>`
@@ -138,94 +139,11 @@ export function profile({ user, profileUser, posts }) {
     ${profileUser.suspended_at ? '<p class="banner" data-testid="profile-suspended">This account is suspended.</p>' : ''}
     <p>${esc(profileUser.bio)}</p>
     <p class="muted small">Joined ${ago(profileUser.created_at)}</p>
-    ${user && user.id !== profileUser.id ? `<p>${reportLink('user', profileUser.id)}</p>` : ''}
+    ${user && user.id !== profileUser.id ? `<div>${reportButtonHtml(`user:${profileUser.id}`, { heading: `Report @${profileUser.username}` })}</div>` : ''}
     <h3>Posts</h3>${posts.map((p) => postCard(p, { user })).join('') || '<p class="muted">None.</p>'}`;
 }
 
-export function reportForm({ kind, target, policies, error }) {
-  return `<h1>Report ${kind === 'user' ? `@${esc(target.username)}` : `this ${kind}`}</h1>
-    <blockquote class="card">${esc(kind === 'user' ? target.bio : kind === 'post' ? target.title : target.body)}</blockquote>
-    ${error ? `<p class="banner">${esc(error)}</p>` : ''}
-    <form method="post" action="/report/${kind}/${esc(target.id)}">
-      <label>Reason
-        <select name="policy" data-testid="report-reason" required>
-          ${policies.map((p) => `<option value="${esc(p.key)}">${esc(p.name)}</option>`).join('')}
-        </select></label>
-      <label>Details (optional) <textarea name="reason" maxlength="1000" data-testid="report-details"></textarea></label>
-      <p><button data-testid="submit-report">Send report</button></p>
-    </form>`;
-}
-
-const reportStatus = (r) =>
-  r.status === 'resolved'
-    ? r.resolution === 'actioned'
-      ? 'Action taken'
-      : 'No violation found'
-    : r.status === 'failed'
-      ? 'Could not be submitted'
-      : 'Under review';
-
-export function myReports({ reports }) {
-  return `<h1>My reports</h1>
-    ${
-      reports
-        .map(
-          (r) => `<div class="card" data-testid="my-report" data-target="${esc(r.target_id)}">
-          ${esc(r.target_kind)} <code>${esc(r.target_id)}</code> · ${esc(r.policy_name)} ·
-          <strong data-testid="report-status">${reportStatus(r)}</strong>
-          <div class="muted small">${ago(r.created_at)}</div></div>`,
-        )
-        .join('') || '<p class="muted">You have not reported anything.</p>'
-    }`;
-}
-
-export function notificationsPage({ notifications }) {
-  return `<h1>Notifications</h1>
-    ${
-      notifications
-        .map(
-          (n) => `<div class="card" data-testid="notification" data-kind="${esc(n.kind)}">
-          ${n.read_at ? '' : '<strong>New</strong> · '}${esc(n.message)}
-          ${n.link ? ` <a href="${esc(n.link)}">View</a>` : ''}
-          <div class="muted small">${ago(n.created_at)}</div></div>`,
-        )
-        .join('') || '<p class="muted">Nothing yet.</p>'
-    }`;
-}
-
-const effectLabel = { 'remove-content': 'Content removed', 'suspend-user': 'Account suspended', 'warn-user': 'Warning' };
-
-export function accountPage({ actions }) {
-  return `<h1>Account</h1><h3>Moderation decisions about you</h3>
-    ${
-      actions
-        .map(
-          (a) => `<div class="card" data-testid="moderation-action" data-effect="${esc(a.effect)}">
-          <strong>${effectLabel[a.effect] ?? esc(a.effect)}</strong> · ${esc(a.target_kind)} <code>${esc(a.target_id)}</code>
-          · ${esc(JSON.parse(a.policies_json).map((p) => p.name).join(', '))}
-          ${a.decision_reason ? `<div class="small">Moderator note: ${esc(a.decision_reason)}</div>` : ''}
-          <div class="small">${
-            a.reversed_at
-              ? '<span data-testid="action-reversed">Reversed on appeal</span>'
-              : a.appeal_status
-                ? `Appeal: <span data-testid="appeal-status">${esc(a.appeal_status)}</span>`
-                : a.effect === 'warn-user'
-                  ? ''
-                  : `<a href="/appeals/new?action=${esc(a.id)}" data-testid="appeal-link">Appeal this decision</a>`
-          }</div></div>`,
-        )
-        .join('') || '<p class="muted">None. Keep it up!</p>'
-    }`;
-}
-
-export function appealForm({ action, targetLabel, error }) {
-  return `<h1>Appeal</h1>
-    <p>Decision: <strong>${effectLabel[action.effect]}</strong> on ${esc(targetLabel)}
-    for ${esc(JSON.parse(action.policies_json).map((p) => p.name).join(', '))}.</p>
-    ${error ? `<p class="banner">${esc(error)}</p>` : ''}
-    <form method="post" action="/appeals">
-      <input type="hidden" name="action" value="${esc(action.id)}">
-      <label>Why should we reconsider? <textarea name="reason" required maxlength="2000" data-testid="appeal-reason"></textarea></label>
-      <p><button data-testid="submit-appeal">Submit appeal</button></p>
-    </form>`;
-}
+export const myReports = () => `<h1>My reports</h1>${elementHtml('ts-my-reports')}`;
+export const notificationsPage = () => `<h1>Notifications</h1>${elementHtml('ts-notifications', { 'mark-read': true })}`;
+export const accountPage = () =>
+  `<h1>Account</h1><h3>Moderation decisions about you</h3>${elementHtml('ts-appeal-form', { 'empty-text': 'None. Keep it up!' })}`;

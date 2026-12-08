@@ -2,11 +2,8 @@
 // and replay, duplicate reports, and content changing after a report.
 import { expect, test } from '@playwright/test';
 
-import { coopConfig, coopModeratorPage, decide, openJobFor } from './helpers/coop-ui.js';
-import { CoopModerator } from './helpers/coop-moderator.js';
 import { createPost, debugState, expectNotification, expectReportStatus, newForumUser, submitReport, uniq } from './helpers/forum.js';
-
-const T = coopConfig.itemTypes;
+import { consolePage, mod } from './helpers/moderator.js';
 
 test('proactive: a post matching a Coop rule is removed automatically (no human)', async ({ browser }) => {
   const scammer = await newForumUser(browser, 'scammer');
@@ -26,10 +23,10 @@ test('webhooks: unsigned or forged requests are rejected; a replayed signed requ
   const author = await newForumUser(browser, 'victim');
   const postId = await createPost(author.page, { title: 'Innocent', body: 'Nothing to see here' });
 
-  const forged = JSON.stringify({ item: { id: postId, typeId: T.post }, action: { id: 'x' }, policies: [] });
-  const noSig = await request.post('/webhooks/coop/action/remove-content', { data: forged, headers: { 'content-type': 'application/json' } });
+  const forged = JSON.stringify({ item: mod.coopItem({ entity: 'post', id: postId }), action: { id: mod.state.actions.remove }, policies: [] });
+  const noSig = await request.post('/tskit/webhook', { data: forged, headers: { 'content-type': 'application/json' } });
   expect(noSig.status()).toBe(401);
-  const badSig = await request.post('/webhooks/coop/action/remove-content', {
+  const badSig = await request.post('/tskit/webhook', {
     data: forged,
     headers: { 'content-type': 'application/json', 'coop-signature': Buffer.from('nope').toString('base64') },
   });
@@ -43,7 +40,7 @@ test('webhooks: unsigned or forged requests are rejected; a replayed signed requ
   const { webhooks } = await debugState(request);
   const genuine = webhooks.find((w) => w.signature && w.kind.startsWith('action:') && w.outcome);
   test.skip(!genuine, 'needs a prior real webhook in this run (run the whole suite)');
-  const replay = await request.post(`/webhooks/coop/${genuine.kind.replace(':', '/')}`, {
+  const replay = await request.post('/tskit/webhook', {
     data: genuine.body,
     headers: { 'content-type': 'application/json', 'coop-signature': genuine.signature },
   });
@@ -61,25 +58,22 @@ test('two reporters, one Coop job: one decision resolves both reports', async ({
     [r2, 'Harassment'],
   ]) {
     await r.page.goto(`/posts/${postId}`);
-    await r.page.getByTestId('report-post').click();
-    await submitReport(r.page, { reason });
+    await submitReport(r.page, `post:${postId}`, { reason });
   }
 
   // Wait until both reports are in Coop: the reports merge into one job.
-  const mod = new CoopModerator();
-  await expect
-    .poll(async () => (await mod.pendingJobsForItem(postId, T.post)).length, { timeout: 30_000 })
-    .toBe(1);
-  const page = await coopModeratorPage(browser);
+  const post = { entity: 'post', id: postId };
+  await expect.poll(async () => (await mod.jobsFor(post)).length, { timeout: 30_000 }).toBe(1);
+  const page = await consolePage(browser);
   await expect(async () => {
-    await openJobFor(page, { queue: 'reports', item: { id: postId, typeId: T.post } });
+    await mod.open(page, post);
     await expect(page.getByText('This Post has been reported 2 times')).toBeVisible({ timeout: 2000 });
   }).toPass({ timeout: 30_000 });
-  await decide(page, { decision: 'Remove content', policy: 'Hate speech', reason: 'Dehumanizing' });
+  await mod.submitInConsole(page, { decision: 'Remove content', policy: 'Hate speech', reason: 'Dehumanizing' });
 
   await expectNotification(r1.page, 'took action for violating Hate speech');
   await expectNotification(r2.page, 'took action for violating Hate speech');
-  await expectReportStatus(r2.page, postId, 'Action taken');
+  await expectReportStatus(r2.page, `post:${postId}`, 'Action taken');
 });
 
 test('author edits a reported post: moderator reviews the reported version; removal still applies', async ({ browser }) => {
@@ -88,11 +82,10 @@ test('author edits a reported post: moderator reviews the reported version; remo
   const original = `Send me your password ${uniq('')}`;
   const postId = await createPost(author.page, { title: 'Account help', body: original });
   await reporter.page.goto(`/posts/${postId}`);
-  await reporter.page.getByTestId('report-post').click();
-  await submitReport(reporter.page, { reason: 'Other', details: 'Phishing' });
+  await submitReport(reporter.page, `post:${postId}`, { reason: 'Other', details: 'Phishing' });
 
-  const mod = new CoopModerator();
-  await expect.poll(async () => (await mod.pendingJobsForItem(postId, T.post)).length, { timeout: 30_000 }).toBe(1);
+  const post = { entity: 'post', id: postId };
+  await expect.poll(async () => (await mod.jobsFor(post)).length, { timeout: 30_000 }).toBe(1);
 
   // The author quietly edits the post after being reported (re-submitted to Coop via /items/async).
   const edited = 'Never mind, all good';
@@ -101,8 +94,8 @@ test('author edits a reported post: moderator reviews the reported version; remo
   await author.page.getByRole('button', { name: 'Save' }).click();
   await expect(author.page.getByTestId('post-body')).toHaveText(edited);
 
-  const page = await coopModeratorPage(browser);
-  await openJobFor(page, { queue: 'reports', item: { id: postId, typeId: T.post } });
+  const page = await consolePage(browser);
+  await mod.open(page, post);
   // Coop's job keeps the snapshot sent with the report.
   await expect(page.getByText(original).first()).toBeVisible();
   // ...while "Additional Items From This User" shows the latest version we
@@ -110,7 +103,7 @@ test('author edits a reported post: moderator reviews the reported version; remo
   const text = await page.locator('body').innerText();
   expect(text.indexOf('Reported Post')).toBeLessThan(text.indexOf(original));
   expect(text.indexOf('Additional Items From This User')).toBeLessThan(text.indexOf(edited));
-  await decide(page, { decision: 'Remove content', policy: 'Other', reason: 'Phishing attempt' });
+  await mod.submitInConsole(page, { decision: 'Remove content', policy: 'Other', reason: 'Phishing attempt' });
 
   await expectNotification(reporter.page, 'took action');
   await reporter.page.goto(`/posts/${postId}`);
@@ -123,18 +116,17 @@ test('author deletes a reported post before review: decision is still recorded, 
   const title = `Oops ${uniq('')}`;
   const postId = await createPost(author.page, { title, body: 'Here is my ex’s home address: 1 Main St' });
   await reporter.page.goto(`/posts/${postId}`);
-  await reporter.page.getByTestId('report-post').click();
-  await submitReport(reporter.page, { reason: 'Harassment', details: 'Doxxing' });
-  const mod = new CoopModerator();
-  await expect.poll(async () => (await mod.pendingJobsForItem(postId, T.post)).length, { timeout: 30_000 }).toBe(1);
+  await submitReport(reporter.page, `post:${postId}`, { reason: 'Harassment', details: 'Doxxing' });
+  const post = { entity: 'post', id: postId };
+  await expect.poll(async () => (await mod.jobsFor(post)).length, { timeout: 30_000 }).toBe(1);
 
   await author.page.goto(`/posts/${postId}`);
   await author.page.getByRole('button', { name: 'Delete' }).click();
   await expect(author.page.getByTestId('flash')).toHaveText('Post deleted');
 
-  const page = await coopModeratorPage(browser);
-  await openJobFor(page, { queue: 'reports', item: { id: postId, typeId: T.post } });
-  await decide(page, { decision: 'Remove content', policy: 'Harassment', reason: 'Doxxing' });
+  const page = await consolePage(browser);
+  await mod.open(page, post);
+  await mod.submitInConsole(page, { decision: 'Remove content', policy: 'Harassment', reason: 'Doxxing' });
 
   await expectNotification(reporter.page, 'took action for violating Harassment');
   // The author still learns about the decision (it may count as a strike).

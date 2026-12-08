@@ -23,6 +23,15 @@ importers:
 
   examples/forum:
     dependencies:
+      '@tskit/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@tskit/express':
+        specifier: workspace:*
+        version: link:../../packages/express
+      '@tskit/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
       express:
         specifier: ^5.3.0
         version: 5.3.0
@@ -30,6 +39,12 @@ importers:
       '@playwright/test':
         specifier: ^1.65.2
         version: 1.65.2
+      '@tskit/cli':
+        specifier: workspace:*
+        version: link:../../packages/cli
+      '@tskit/testing':
+        specifier: workspace:*
+        version: link:../../packages/testing
 
   examples/photos:
     dependencies:

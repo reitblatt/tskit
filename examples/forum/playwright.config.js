@@ -2,18 +2,9 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import { defineConfig } from '@playwright/test';
+import { browserEnv } from '@tskit/testing';
 
 if (existsSync(resolve(import.meta.dirname, '.env'))) process.loadEnvFile(resolve(import.meta.dirname, '.env'));
-
-// Chromium's shared libs/fonts extracted by scripts/install-browser.sh when
-// the host has no system packages (no root, no `--with-deps`).
-const libs = resolve(import.meta.dirname, '.playwright-libs');
-const browserEnv = existsSync(libs)
-  ? {
-      LD_LIBRARY_PATH: `${libs}/root/usr/lib/x86_64-linux-gnu:${process.env.LD_LIBRARY_PATH ?? ''}`,
-      FONTCONFIG_FILE: `${libs}/fonts.conf`,
-    }
-  : {};
 
 export default defineConfig({
   testDir: './tests',
@@ -30,10 +21,11 @@ export default defineConfig({
     baseURL: 'http://localhost:4100',
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
-    launchOptions: { env: { ...process.env, ...browserEnv } },
+    // Chromium libs/fonts unpacked by `tskit-install-browser` on hosts without system packages.
+    launchOptions: { env: { ...process.env, ...browserEnv(resolve(import.meta.dirname, '.playwright-libs')) } },
   },
   webServer: {
-    // Coop's action webhooks are configured to call http://localhost:4100,
+    // Coop's webhooks are configured to call http://localhost:4100/tskit/webhook,
     // so the app under test must run there. Fresh DB per run.
     command: 'rm -f .data/e2e.sqlite* && node --env-file-if-exists=.env src/server.js',
     url: 'http://localhost:4100/',

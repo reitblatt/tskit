@@ -36,29 +36,37 @@ export async function addComment(page, postId, body) {
   return comment.getAttribute('data-id');
 }
 
-/** Opens the report form from the given page location and submits it. */
-export async function submitReport(page, { reason, details }) {
-  await page.getByTestId('report-reason').selectOption({ label: reason });
-  if (details) await page.getByTestId('report-details').fill(details);
-  await page.getByTestId('submit-report').click();
-  await expect(page.getByTestId('flash')).toContainText('sent to our moderators');
+/** The <ts-report-button> for a target such as `post:p_1`. */
+export const reportButton = (page, target) => page.locator(`ts-report-button[target="${target}"]`);
+
+/** Clicks the report button for `target`, fills the dialog and sends it. */
+export async function submitReport(page, target, { reason, details }) {
+  const button = reportButton(page, target);
+  await button.getByRole('button', { name: 'Report' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('Reason').selectOption({ label: reason });
+  if (details) await dialog.getByLabel('Details (optional)').fill(details);
+  await dialog.getByRole('button', { name: 'Send report' }).click();
+  await expect(button.getByRole('status')).toContainText('sent to our moderators');
 }
 
-/** Wait until the app has handed the report to Coop (outbox delivered). */
-export async function expectReportStatus(page, targetId, status) {
+export async function expectReportStatus(page, target, status) {
   await expect(async () => {
     await page.goto('/reports');
-    await expect(page.locator(`[data-testid="my-report"][data-target="${targetId}"] [data-testid="report-status"]`)).toHaveText(
-      status,
-      { timeout: 1000 },
-    );
+    await expect(page.locator(`ts-my-reports li[data-target="${target}"] .ts-report-status`)).toHaveText(status, { timeout: 1000 });
   }).toPass({ timeout: 30_000 });
+}
+
+/** The reporter's most recent report target, e.g. `user:u_…`. */
+export async function latestReportTarget(page) {
+  await page.goto('/reports');
+  return page.locator('ts-my-reports li').first().getAttribute('data-target');
 }
 
 export async function expectNotification(page, text) {
   await expect(async () => {
     await page.goto('/notifications');
-    await expect(page.getByTestId('notification').filter({ hasText: text })).toBeVisible({ timeout: 1000 });
+    await expect(page.locator('ts-notifications li').filter({ hasText: text })).toBeVisible({ timeout: 1000 });
   }).toPass({ timeout: 30_000 });
 }
 

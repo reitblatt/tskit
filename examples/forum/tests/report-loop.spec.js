@@ -4,10 +4,8 @@
 //   notifications.
 import { expect, test } from '@playwright/test';
 
-import { coopConfig, coopModeratorPage, decide, openJobFor } from './helpers/coop-ui.js';
-import { addComment, createPost, expectNotification, expectReportStatus, newForumUser, submitReport, uniq } from './helpers/forum.js';
-
-const T = coopConfig.itemTypes;
+import { addComment, createPost, expectNotification, expectReportStatus, latestReportTarget, newForumUser, submitReport, uniq } from './helpers/forum.js';
+import { consolePage, mod } from './helpers/moderator.js';
 
 test('reported post is removed by a moderator; author and reporter are notified', async ({ browser }) => {
   const author = await newForumUser(browser, 'author');
@@ -18,17 +16,16 @@ test('reported post is removed by a moderator; author and reporter are notified'
   const postId = await createPost(author.page, { title, body: 'Visit spam.example for 90% off watches!!!' });
 
   await reporter.page.goto(`/posts/${postId}`);
-  await reporter.page.getByTestId('report-post').click();
-  await submitReport(reporter.page, { reason: 'Spam', details: 'Obvious advertising' });
-  await expectReportStatus(reporter.page, postId, 'Under review');
+  await submitReport(reporter.page, `post:${postId}`, { reason: 'Spam', details: 'Obvious advertising' });
+  await expectReportStatus(reporter.page, `post:${postId}`, 'Under review');
 
   // Moderator: the job shows up in Coop with the report details.
-  const mod = await coopModeratorPage(browser);
-  await openJobFor(mod, { queue: 'reports', item: { id: postId, typeId: T.post } });
-  await expect(mod.getByText(title).first()).toBeVisible();
-  await expect(mod.getByText('Obvious advertising')).toBeVisible();
-  await expect(mod.getByText(`User: ${reporter.username}`)).toBeVisible();
-  await decide(mod, { decision: 'Remove content', policy: 'Spam', reason: 'Commercial spam' });
+  const page = await consolePage(browser);
+  await mod.open(page, { entity: 'post', id: postId });
+  await expect(page.getByText(title).first()).toBeVisible();
+  await expect(page.getByText('Obvious advertising')).toBeVisible();
+  await expect(page.getByText(`User: ${reporter.username}`)).toBeVisible();
+  await mod.submitInConsole(page, { decision: 'Remove content', policy: 'Spam', reason: 'Commercial spam' });
 
   // Webhook -> the post disappears for everyone else...
   await expect(async () => {
@@ -45,7 +42,7 @@ test('reported post is removed by a moderator; author and reporter are notified'
 
   // ...and the reporter learns the outcome.
   await expectNotification(reporter.page, `took action for violating Spam`);
-  await expectReportStatus(reporter.page, postId, 'Action taken');
+  await expectReportStatus(reporter.page, `post:${postId}`, 'Action taken');
 });
 
 test('reported user is suspended from the Coop console; reporter notified', async ({ browser }) => {
@@ -54,21 +51,21 @@ test('reported user is suspended from the Coop console; reporter notified', asyn
   await createPost(troll.page, { title: 'hello', body: 'you are all idiots' });
 
   await reporter.page.goto(`/users/${troll.username}`);
-  await reporter.page.getByTestId('report-user').click();
-  await submitReport(reporter.page, { reason: 'Harassment', details: 'Threatening bio and insulting posts' });
+  const trollRef = await reporter.page.locator('ts-report-button').getAttribute('target');
+  await submitReport(reporter.page, trollRef, { reason: 'Harassment', details: 'Threatening bio and insulting posts' });
 
-  const mod = await coopModeratorPage(browser);
+  const page = await consolePage(browser);
   // The user's item id is what we reported; read it from the reporter's list.
-  await reporter.page.goto('/reports');
-  const userId = await reporter.page.getByTestId('my-report').first().getAttribute('data-target');
-  await openJobFor(mod, { queue: 'reports', item: { id: userId, typeId: T.user } });
-  await expect(mod.getByText('Threatening bio and insulting posts')).toBeVisible();
-  await decide(mod, { decision: 'Suspend user', policy: 'Harassment', reason: 'Threats' });
+  const target = await latestReportTarget(reporter.page);
+  expect(target).toBe(trollRef);
+  await mod.open(page, { entity: 'user', id: target.split(':')[1] });
+  await expect(page.getByText('Threatening bio and insulting posts')).toBeVisible();
+  await mod.submitInConsole(page, { decision: 'Suspend user', policy: 'Harassment', reason: 'Threats' });
 
   // The troll is suspended: banner, and posting is refused.
   await expect(async () => {
     await troll.page.goto('/');
-    await expect(troll.page.getByTestId('suspended-banner')).toBeVisible({ timeout: 1000 });
+    await expect(troll.page.locator('ts-suspended-banner .ts-banner')).toBeVisible({ timeout: 1000 });
   }).toPass({ timeout: 30_000 });
   await expect(troll.page.getByTestId('submit-post')).toHaveCount(0);
   const res = await troll.page.request.post('/posts', { form: { title: 'x', body: 'y' } });
@@ -76,7 +73,7 @@ test('reported user is suspended from the Coop console; reporter notified', asyn
   await expectNotification(troll.page, 'Your account was suspended for violating Harassment');
 
   await expectNotification(reporter.page, `We reviewed the user @${troll.username} and took action`);
-  await expectReportStatus(reporter.page, userId, 'Action taken');
+  await expectReportStatus(reporter.page, target, 'Action taken');
 });
 
 test('reported comment is ignored by the moderator; reporter told no violation, comment stays', async ({ browser }) => {
@@ -89,17 +86,16 @@ test('reported comment is ignored by the moderator; reporter told no violation, 
   const commentId = await addComment(commenter.page, postId, commentBody);
 
   await reporter.page.goto(`/posts/${postId}`);
-  await reporter.page.getByTestId('comment').filter({ hasText: commentBody }).getByTestId('report-comment').click();
-  await submitReport(reporter.page, { reason: 'Hate speech', details: 'This is an attack on Italians' });
+  await submitReport(reporter.page, `comment:${commentId}`, { reason: 'Hate speech', details: 'This is an attack on Italians' });
 
-  const mod = await coopModeratorPage(browser);
-  await openJobFor(mod, { queue: 'reports', item: { id: commentId, typeId: T.comment } });
+  const page = await consolePage(browser);
+  await mod.open(page, { entity: 'comment', id: commentId });
   // Thread context we sent with the report is shown to the moderator.
-  await expect(mod.getByText(commentBody).first()).toBeVisible();
-  await decide(mod, { decision: 'Ignore' });
+  await expect(page.getByText(commentBody).first()).toBeVisible();
+  await mod.submitInConsole(page, { decision: 'Ignore' });
 
   await expectNotification(reporter.page, 'found it does not violate our guidelines');
-  await expectReportStatus(reporter.page, commentId, 'No violation found');
+  await expectReportStatus(reporter.page, `comment:${commentId}`, 'No violation found');
   await commenter.page.goto(`/posts/${postId}`);
   await expect(commenter.page.getByTestId('comment').filter({ hasText: commentBody })).toBeVisible();
 });
@@ -113,14 +109,13 @@ test('moderator warns the author of a reported comment; comment stays, author wa
   const commentId = await addComment(rude.page, postId, commentBody);
 
   await reporter.page.goto(`/posts/${postId}`);
-  await reporter.page.getByTestId('comment').filter({ hasText: commentBody }).getByTestId('report-comment').click();
-  await submitReport(reporter.page, { reason: 'Harassment' });
+  await submitReport(reporter.page, `comment:${commentId}`, { reason: 'Harassment' });
 
-  const mod = await coopModeratorPage(browser);
-  await openJobFor(mod, { queue: 'reports', item: { id: commentId, typeId: T.comment } });
-  await decide(mod, { decision: 'Warn user', policy: 'Harassment', reason: 'Be civil' });
+  const page = await consolePage(browser);
+  await mod.open(page, { entity: 'comment', id: commentId });
+  await mod.submitInConsole(page, { decision: 'Warn user', policy: 'Harassment', reason: 'Be civil' });
 
-  // The webhook targets the comment; the app warns its author (payload.creator).
+  // The webhook targets the comment; its author is warned (payload.creator).
   await expectNotification(rude.page, 'Warning from the moderators about your comment');
   await expectNotification(reporter.page, 'took action for violating Harassment');
   await rude.page.goto(`/posts/${postId}`);
