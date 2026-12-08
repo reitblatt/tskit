@@ -47,9 +47,11 @@ test('webhooks: a replayed signed decision is a duplicate, and cannot re-apply i
     await expect(reader.page.getByTestId('post-removed')).toBeVisible({ timeout: 1000 });
   };
   await expect(removed).toPass({ timeout: 45_000 });
-  const { webhooks } = await debugState(request);
-  const genuine = webhooks.find((w) => w.ref === `post:${postId}` && w.kind === 'action:remove' && w.outcome === 'applied remove');
-  expect(genuine?.signature).toBeTruthy();
+  // The post shows removed once the effect ran; the delivery's outcome is recorded after that.
+  const recorded = async () =>
+    (await debugState(request)).webhooks.find((w) => w.ref === `post:${postId}` && w.kind === 'action:remove' && w.outcome === 'applied remove');
+  await expect.poll(async () => (await recorded())?.signature, { timeout: 5_000 }).toBeTruthy();
+  const genuine = await recorded();
   // Coop's signature has no timestamp or nonce, so the stored request still verifies.
   const replay = () =>
     request.post('/tskit/webhook', { data: genuine.body, headers: { 'content-type': 'application/json', 'coop-signature': genuine.signature } });

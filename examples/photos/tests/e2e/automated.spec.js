@@ -15,12 +15,13 @@ test('benign upload is published and publicly visible', async ({ page, browser, 
 
   // The gate checked it and let it through. Coop sends no "all clear", so wait until its
   // rule-execution history shows every configured rule evaluated and none matched: only then
-  // is "no webhook" a result rather than "not yet".
-  const rules = mod.config.rules.map((r) => r.name).sort();
+  // is "no webhook" a result rather than "not yet". The org may have rules of its own (sync
+  // leaves them alone), so only the configured ones are checked.
+  const rules = mod.config.rules.map((r) => r.name);
   await expect
-    .poll(async () => [...new Set((await mod.ruleExecutions(photo(id))).map((e) => e.ruleName))].sort(), { timeout: 60_000, intervals: [1000, 2000] })
-    .toEqual(rules);
-  expect((await mod.ruleExecutions(photo(id))).filter((e) => e.passed)).toEqual([]);
+    .poll(async () => [...new Set((await mod.ruleExecutions(photo(id))).map((e) => e.ruleName))], { timeout: 60_000, intervals: [1000, 2000] })
+    .toEqual(expect.arrayContaining(rules));
+  expect((await mod.ruleExecutions(photo(id))).filter((e) => e.passed && rules.includes(e.ruleName))).toEqual([]);
   expect(await photoDebug(request, id)).toMatchObject({ status: 'published', gate: { verdict: 'allow', banks: [] }, webhooks: [] });
 });
 
