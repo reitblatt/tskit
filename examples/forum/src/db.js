@@ -124,6 +124,7 @@ export function openDb(path) {
       kind TEXT NOT NULL,           -- action:<effect> | ignore | appeal
       body_hash TEXT NOT NULL,
       body TEXT NOT NULL,
+      signature TEXT,
       received_at TEXT NOT NULL,
       processed_at TEXT,
       outcome TEXT,

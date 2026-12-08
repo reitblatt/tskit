@@ -333,13 +333,17 @@ app.post('/appeals', requireUser, (req, res) => {
   back(res, '/account', 'Your appeal was submitted. We will notify you of the outcome.');
 });
 
-// Health/debug endpoint used by tests to wait for async delivery.
-app.get('/_debug/state', (req, res) => {
-  res.json({
-    outbox: db.prepare(`SELECT status, COUNT(*) AS n FROM coop_outbox GROUP BY status`).all(),
-    lastWebhooks: db.prepare('SELECT id, kind, outcome, error, received_at FROM webhook_events ORDER BY id DESC LIMIT 10').all(),
+// Introspection for the E2E tests (async Coop round-trips). Off by default.
+if (process.env.ENABLE_DEBUG_ROUTES === '1') {
+  app.get('/_debug/state', (req, res) => {
+    res.json({
+      outbox: db.prepare(`SELECT kind, status, attempts, last_error FROM coop_outbox ORDER BY id DESC LIMIT 20`).all(),
+      webhooks: db
+        .prepare('SELECT id, kind, body, signature, outcome, error, received_at FROM webhook_events ORDER BY id DESC LIMIT 50')
+        .all(),
+    });
   });
-});
+}
 
 app.use((err, req, res, _next) => {
   console.error(err);

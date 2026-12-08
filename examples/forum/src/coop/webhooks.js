@@ -27,14 +27,14 @@ export function verifyCoopSignature(publicKey, rawBody, signatureHeader) {
   }
 }
 
-export function makeCoopWebhookRouter({ db, publicKeyPem, moderation, log = console, skipVerification = false }) {
+export function makeCoopWebhookRouter({ db, publicKeyPem, moderation, log = console }) {
   const publicKey = createPublicKey(publicKeyPem);
   const router = express.Router();
 
   const findRecent = db.prepare(
     `SELECT * FROM webhook_events WHERE body_hash = ? AND received_at > ? AND processed_at IS NOT NULL ORDER BY id DESC LIMIT 1`,
   );
-  const insert = db.prepare(`INSERT INTO webhook_events (kind, body_hash, body, received_at) VALUES (?, ?, ?, ?)`);
+  const insert = db.prepare(`INSERT INTO webhook_events (kind, body_hash, body, signature, received_at) VALUES (?, ?, ?, ?, ?)`);
   const finish = db.prepare(`UPDATE webhook_events SET processed_at = ?, outcome = ?, error = ? WHERE id = ?`);
 
   router.use(express.raw({ type: '*/*', limit: '1mb' }));
@@ -42,7 +42,7 @@ export function makeCoopWebhookRouter({ db, publicKeyPem, moderation, log = cons
   function handle(kind, apply) {
     return (req, res) => {
       const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-      if (!skipVerification && !verifyCoopSignature(publicKey, raw, req.get('coop-signature'))) {
+      if (!verifyCoopSignature(publicKey, raw, req.get('coop-signature'))) {
         log.warn(`[coop-webhook] ${kind}: bad or missing signature`);
         return res.status(401).json({ error: 'invalid signature' });
       }
@@ -58,7 +58,7 @@ export function makeCoopWebhookRouter({ db, publicKeyPem, moderation, log = cons
         log.info(`[coop-webhook] ${kind}: duplicate of event #${dup.id}, skipping`);
         return res.status(200).json({ ok: true, duplicate: true });
       }
-      const { lastInsertRowid: eventId } = insert.run(kind, hash, raw.toString('utf8'), now());
+      const { lastInsertRowid: eventId } = insert.run(kind, hash, raw.toString('utf8'), req.get('coop-signature') ?? null, now());
       try {
         const outcome = apply(payload, req);
         finish.run(now(), outcome, null, eventId);
