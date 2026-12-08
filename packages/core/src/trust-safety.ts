@@ -106,6 +106,11 @@ export interface TrustSafetyOptions<M = undefined> {
    * than Coop's webhook retries (24 h), so `Coop-Delivery-Id` dedupe still sees the first attempt.
    */
   retention?: { webhookEventsMs?: number; deliveredOutboxMs?: number };
+  /**
+   * How long a library write waits for an app transaction open on the shared storage connection
+   * before failing with `StorageBusyError` (a webhook then answers 500 and Coop retries). Default 5000.
+   */
+  busyTimeoutMs?: number;
   log?: Pick<Console, 'info' | 'warn' | 'error'>;
 }
 
@@ -244,6 +249,7 @@ export class TrustSafety<M = undefined> {
       storage: this.storage,
       backoffMs: opts.outbox?.backoffMs,
       maxAttempts: opts.outbox?.maxAttempts,
+      busyTimeoutMs: opts.busyTimeoutMs,
       log: this.#log,
       send: (row) => this.#send(row),
       onDelivered: (row, res) => this.#onDelivered(row, res),
@@ -259,7 +265,7 @@ export class TrustSafety<M = undefined> {
 
   /** A library write in its own transaction, never inside one the app holds open across an await. */
   #write<R>(fn: () => R): Promise<R> {
-    return whenIdleThen(this.storage, () => this.storage.transaction(fn));
+    return whenIdleThen(this.storage, () => this.storage.transaction(fn), this.#o.busyTimeoutMs);
   }
 
   // ---------------------------------------------------------------- refs and data
@@ -591,7 +597,7 @@ export class TrustSafety<M = undefined> {
     const handler = this.#o.effects?.[effect];
     if (!handler) return;
     // App code on the shared connection: don't let it run inside another request's open transaction.
-    await whenIdleThen(this.storage, () => this.#inEffect.run(true, () => handler({ ...ctx, effect, ts: this })));
+    await whenIdleThen(this.storage, () => this.#inEffect.run(true, () => handler({ ...ctx, effect, ts: this })), this.#o.busyTimeoutMs);
   }
 
   /**

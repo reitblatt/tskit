@@ -703,6 +703,48 @@ describe('library writes on a shared sqlite connection', () => {
     expect(ranWith).toBe(0);
   });
 
+  it('whenIdleThen keeps one deadline across transactions the app keeps opening', async () => {
+    // Every time whenIdle looks it is idle, and every time the callback would run it is busy again.
+    let calls = 0;
+    const storage = { busy: () => calls++ % 2 === 1 } as unknown as Storage;
+    await expect(whenIdleThen(storage, () => 'ran', 20)).rejects.toBeInstanceOf(StorageBusyError);
+  });
+
+  it('a webhook answers 500 when an app transaction stays open across an await past busyTimeoutMs, and the retry applies', async () => {
+    const storage = sqliteStorage(':memory:');
+    const app = makeApp({ storage, overrides: { busyTimeoutMs: 30 } });
+    const body = actionBody({ effect: 'remove', item: post, moderator: true });
+    storage.db.exec('BEGIN IMMEDIATE');
+    const res = await deliver(app.ts, body);
+    storage.db.exec('ROLLBACK');
+    expect(res).toEqual({ status: 500, body: { error: 'processing failed' } });
+    expect((await deliver(app.ts, body)).body.outcome).toBe('applied remove');
+    expect(app.ts.status(postRef).state).toBe('removed');
+    app.ts.close();
+  });
+
+  it('a send stays recorded once when an app transaction outlasts busyTimeoutMs after it', async () => {
+    const warnings: string[] = [];
+    const storage = sqliteStorage(':memory:');
+    const app = makeApp({ storage, overrides: { busyTimeoutMs: 20, log: { info() {}, warn: (m: string) => void warnings.push(m), error() {} } } });
+    app.ts.submit(postRef);
+    const submitItems = app.coop.submitItems.bind(app.coop);
+    app.coop.submitItems = async (input) => {
+      const res = await submitItems(input);
+      storage.db.exec('BEGIN IMMEDIATE');
+      return res;
+    };
+    const drained = app.ts.outbox.drain();
+    await sleep(80);
+    storage.db.exec('ROLLBACK');
+    await drained;
+    await app.ts.outbox.drain();
+    expect(app.coop.calls).toHaveLength(1);
+    expect(storage.find('tskit_outbox', {})[0]).toMatchObject({ status: 'done', attempts: 1 });
+    expect(warnings).toContainEqual(expect.stringContaining('still waiting to record a delivery'));
+    app.ts.close();
+  });
+
   it('whenIdle gives up with a clear error when a transaction stays open', async () => {
     const storage = sqliteStorage(':memory:');
     storage.db.exec('BEGIN');

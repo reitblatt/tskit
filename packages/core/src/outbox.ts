@@ -13,6 +13,8 @@ export interface OutboxOptions {
   maxAttempts?: number;
   now?: () => number;
   log?: Pick<Console, 'warn' | 'error'>;
+  /** How long a read or write waits for an app transaction on the shared connection. Default 5000. */
+  busyTimeoutMs?: number;
 }
 
 export function backoffDelay(attempts: number, schedule: number[] = DEFAULT_BACKOFF_MS): number {
@@ -38,7 +40,7 @@ export class Outbox {
   constructor(opts: OutboxOptions) {
     // Options passed as `undefined` (TrustSafety forwards its own optional ones) keep the defaults.
     const given = Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined)) as OutboxOptions;
-    this.#o = { backoffMs: DEFAULT_BACKOFF_MS, maxAttempts: 20, now: Date.now, log: console, ...given };
+    this.#o = { backoffMs: DEFAULT_BACKOFF_MS, maxAttempts: 20, now: Date.now, log: console, busyTimeoutMs: 5_000, ...given };
   }
 
   enqueue(kind: OutboxRow['kind'], key: string, payload: unknown, refId: string | null = null, opts: { byEffect?: boolean } = {}): OutboxRow {
@@ -77,7 +79,7 @@ export class Outbox {
   }
 
   async #due(): Promise<OutboxRow[]> {
-    return whenIdleThen(this.#o.storage, () => this.due());
+    return whenIdleThen(this.#o.storage, () => this.due(), this.#o.busyTimeoutMs);
   }
 
   /**
@@ -107,7 +109,7 @@ export class Outbox {
   async #record(fn: () => void): Promise<void> {
     for (;;) {
       try {
-        return await whenIdleThen(this.#o.storage, () => this.#o.storage.transaction(fn));
+        return await whenIdleThen(this.#o.storage, () => this.#o.storage.transaction(fn), this.#o.busyTimeoutMs);
       } catch (e) {
         if (!(e instanceof StorageBusyError)) throw e;
         this.#o.log.warn(`[tskit outbox] still waiting to record a delivery: ${e.message}`);

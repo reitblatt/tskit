@@ -164,9 +164,12 @@ export async function whenIdle(storage: Storage, timeoutMs = 5_000): Promise<voi
  * running can't have `fn` read its uncommitted rows or write into it.
  */
 export async function whenIdleThen<R>(storage: Storage, fn: () => R, timeoutMs = 5_000): Promise<R> {
+  // One deadline for the whole wait: an app opening transaction after transaction can't extend it.
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
-    await whenIdle(storage, timeoutMs);
+    await whenIdle(storage, Math.max(0, deadline - Date.now()));
     if (!storage.busy?.()) return fn();
+    if (Date.now() >= deadline) throw new StorageBusyError(`the shared database connection stayed busy for over ${timeoutMs} ms`);
   }
 }
 
