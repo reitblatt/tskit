@@ -50,7 +50,7 @@ export async function expectMyStatus(page, photoId, status, timeout = 60_000) {
 export async function expectNotification(page, photoId, kind, timeout = 30_000) {
   await expect(async () => {
     await page.goto('/notifications');
-    await expect(page.locator(`[data-testid=notification][data-kind="${kind}"][data-photo-id="${photoId}"]`)).toHaveCount(1, { timeout: 1000 });
+    await expect(page.locator(`[data-testid=notification][data-kind="${kind}"][data-photo-id="${photoId ?? ''}"]`)).toHaveCount(1, { timeout: 1000 });
   }).toPass({ timeout });
 }
 
@@ -99,23 +99,49 @@ export async function openReviewJob(page, queueId, itemId, timeout = 90_000) {
   const deadline = Date.now() + timeout;
   for (;;) {
     await page.goto(`${E.coopUiUrl}/dashboard/manual_review/queues/review/${queueId}`);
-    // Either a job (has a Submit button) or an empty queue.
-    await page.locator('button:has-text("Submit"), text=/no (more )?jobs/i').first().waitFor({ timeout: 30_000 }).catch(() => {});
-    if (await page.getByText(`ID: ${itemId}`).first().isVisible().catch(() => false)) return;
-    const skip = page.getByRole('button', { name: /Skip/ });
-    if (await skip.isVisible().catch(() => false)) await skip.click();
+    // With a job: the URL gains /<jobId>/<lockToken> and a Submit button renders.
+    // Without one: the console bounces back to the queue list.
+    const gotJob = await page.getByRole('button', { name: 'Submit' }).waitFor({ timeout: 15_000 }).then(() => true, () => false);
+    if (gotJob && (await page.getByText(itemId).first().isVisible())) return;
+    if (gotJob) {
+      // Someone else's job (e.g. left over from another test). Skipping hides it from this
+      // reviewer for a while; the suite clears queues before each moderator test, so this is rare.
+      await page.getByRole('button', { name: /Skip/ }).click();
+    }
     if (Date.now() > deadline) throw new Error(`job for ${itemId} never showed up in the review console`);
-    await page.waitForTimeout(1500);
+    await page.waitForTimeout(2000);
   }
 }
 
-/** Picks a decision (e.g. "Remove photo", "Ignore"), optionally a policy, and submits. */
+/** Deletes every pending job in this org's queues (Coop GraphQL `deleteAllJobsFromQueue`). */
+export async function clearQueues() {
+  for (const q of Object.values(cfg.queues)) {
+    await gql.request(`mutation($q: ID!) { deleteAllJobsFromQueue(queueId: $q) { __typename } }`, { q });
+  }
+}
+
+/** Picks decision(s) (e.g. "Remove photo", "Ignore"), optionally a policy and reason, and submits. */
 export async function decide(page, decision, { policy, reason } = {}) {
-  await page.getByText(decision, { exact: true }).last().click();
+  for (const d of Array.isArray(decision) ? decision : [decision]) {
+    // The same label also appears in the "Recent actions" table; the decision panel is the
+    // right-hand column, so take the right-most visible match.
+    const matches = typeof d === 'string' ? page.getByText(d, { exact: true }) : page.getByText(d);
+    let best = null;
+    for (const el of await matches.all()) {
+      const box = await el.boundingBox();
+      if (box && (!best || box.x > best.box.x)) best = { el, box };
+    }
+    if (!best) throw new Error(`decision ${d} not found`);
+    await best.el.click();
+  }
   if (policy) {
-    await page.getByText('Select policy').click();
-    await page.locator('.ant-select-dropdown').getByText(policy, { exact: true }).click();
+    // Policy picker is an antd TreeSelect.
+    await page.locator('.ant-select').filter({ hasText: 'Select policy' }).click();
+    await page.locator(`.ant-select-tree [title="${policy}"]`).click();
+    await page.keyboard.press('Escape');
   }
   if (reason) await page.getByPlaceholder('Reason for decision').fill(reason);
   await page.getByRole('button', { name: 'Submit' }).click();
+  // The console moves on to the next job (or back to the queue list) once the decision is saved.
+  await page.waitForURL((u) => !u.href.includes(page.url().split('/review/')[1] ?? '\u0000'), { timeout: 20_000 }).catch(() => {});
 }

@@ -59,3 +59,17 @@ test('webhooks without a valid Coop signature are rejected', async ({ request })
   const r2 = await request.post('/webhooks/coop/action', { data: body, headers: { 'content-type': 'application/json', 'coop-signature': Buffer.from('nope').toString('base64') } });
   expect(r2.status()).toBe(401);
 });
+
+test('repeat offender: Coop user strikes from 3 blocked uploads suspend the account', async ({ page }) => {
+  await signup(page, 'strikes');
+  const ids = [];
+  for (const file of [images.knownBad(), images.knownBadAltered(), images.knownBad()]) {
+    ids.push(await upload(page, file, 'again'));
+  }
+  // Each Coop "Remove photo" (applyUserStrikes) adds a strike; the 3-strike threshold fires
+  // "Suspend uploader" against the user item.
+  await expectNotification(page, null, 'suspended', 60_000);
+  await page.goto('/upload');
+  await expect(page.getByTestId('upload-suspended')).toBeVisible();
+  await expect(page.getByTestId('suspended-badge')).toBeVisible();
+});

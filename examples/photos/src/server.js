@@ -171,7 +171,7 @@ app.post('/p/:id/delete', needUser, (req, res) => {
 });
 
 // Debug/test endpoint: what the app knows about a photo's moderation history.
-app.get('/debug/photos/:id', (req, res) => {
+if (process.env.NODE_ENV !== 'production') app.get('/debug/photos/:id', (req, res) => {
   const p = moderation.getPhoto(req.params.id);
   if (!p) return res.status(404).json({});
   const events = db.prepare('SELECT source, effect, outcome, received_at FROM moderation_events WHERE photo_id = ? ORDER BY id').all(p.id);

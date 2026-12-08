@@ -246,6 +246,15 @@ if (myOrg.ignoreCallbackUrl !== `${E.appUrl}/webhooks/coop/ignore`) {
   log('set ignore callback url');
 }
 
+// ---------------------------------------------------------------- user strikes
+// Actions with applyUserStrikes add a strike to the content's creator; at 3 strikes Coop fires
+// "Suspend uploader" against the *user* item (webhook item.typeId = user type).
+const STRIKES_TO_SUSPEND = 3;
+await gql.request(
+  `mutation($i: SetAllUserStrikeThresholdsInput!) { setAllUserStrikeThresholds(input: $i) { __typename } }`,
+  { i: { thresholds: [{ threshold: STRIKES_TO_SUSPEND, actions: [actions.suspendUploader] }] } },
+);
+
 // ---------------------------------------------------------------- HMA bank seeding
 // [gap:coop] Coop can create banks but cannot add content to them, so this goes straight to HMA.
 const seeds = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, 'seed-images.json'), 'utf8'));
@@ -274,6 +283,7 @@ const config = {
   publicSigningKey: myOrg.publicSigningKey,
   seeded,
   captionReviewTerms: CAPTION_REVIEW_TERMS,
+  strikesToSuspend: STRIKES_TO_SUSPEND,
 };
 fs.writeFileSync(COOP_CONFIG_PATH, JSON.stringify(config, null, 2));
 log('wrote', COOP_CONFIG_PATH);

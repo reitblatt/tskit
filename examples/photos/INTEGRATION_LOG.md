@@ -175,3 +175,87 @@ should check media reachability *from HMA* at startup.
 `setup-coop.js` adds the seed images with `POST /c/bank/<hma_name>/content` (Coop can't), records
 them in `coop-config.json` for idempotency (HMA has no "find content by my id" lookup), then polls
 `/m/lookup` until the index includes them. First run waited ~30-90 s.
+
+## 3. App build (src/)
+
+### 3.1 [decision] Pre-publish gate = synchronous HMA; post-publish = Coop webhooks (both supported)
+`src/ts/moderation.js#upload`: store file -> HMA `/m/lookup` (bytes, `banks=` my two banks) ->
+- known-bad match: `blocked` (never visible to anyone but the uploader; notify),
+- graylist match: `held` (owner-only; notify),
+- no match: `published`,
+- HMA error/timeout (5 s): `held` with "pending automated checks" (fail closed-to-owner, not open).
+Then *always* submit to Coop via the outbox. Coop rules re-run the same bank matches plus caption
+rules and send webhooks: `remove` for known-bad (no-op on an already-blocked photo, but it records
+the enforcement needed for an appeal and applies a strike), `hold` for graylist/caption matches.
+So the app supports both pre-publish blocking (HMA) and post-publish takedown/quarantine (Coop).
+Measured: HMA lookup 10-40 ms per upload; Coop `/items/async` 60-600 ms (it hashes the image via HMA
+inside the request); Coop rule webhook arrives ~1-3 s after submission. Waiting for Coop before
+publishing would add seconds and, without a "no match" callback, an arbitrary timeout.
+
+### 3.2 [glue] Outbox for app -> Coop (`src/ts/outbox.js`, ~70 LOC)
+Uploads must not fail when Coop is down. SQLite outbox, immediate kick + 2 s poll, backoff
+1s/5s/30s/2m/10m, 4xx parked. [gap:coop] No idempotency key on `/items/async`: re-sending an item
+id re-runs rules and re-fires actions (webhooks), so the receiving side must be idempotent anyway.
+
+### 3.3 [glue] Media URLs (`src/media.js`, ~55 LOC)
+HMAC-signed `/media/<id>.<ext>?exp=&sig=` URLs, 30-day expiry, `MEDIA_BASE_URL` host (see 2.8).
+Extension in the path because Coop infers media kind from the URL extension
+(`fieldTypeHandlers.ts MEDIA_EXTENSION_TO_KIND`). [pain] Privacy: Coop and every moderator browser
+get a bearer URL that bypasses visibility rules for 30 days; Coop stores it in its DB/warehouse.
+There is no way for Coop to fetch media with credentials (docs: "Fetches are unauthenticated").
+For a deleted photo the URL 404s, and the review console shows a broken image.
+
+### 3.4 [glue] Webhook receiver (`src/server.js` coopWebhook, `src/ts/webhookVerify.js`)
+Raw-body route, verify `Coop-Signature` (Node `crypto.verify('sha256', body, {key, padding: PKCS1})`
+works; the docs' WebCrypto example also does). 401 on bad signature, 200 on unknown items (Coop
+stops retrying 4xx, and we don't want it to retry for an item we deleted), 500 on transient errors.
+Three handlers because Coop sends three different payload shapes to three different URLs:
+action webhooks (`{item, action, policies, rules, custom, actorEmail, creator, ...}`), the
+ignore callback (`{id, typeId, data}`), and appeal decisions (`{appealId, item, appealedBy, appealDecision}`).
+
+### 3.5 [decision] Decision -> app effect mapping, idempotency and ordering (`moderation.js`)
+- `custom.effect` dispatch: remove / removeAndBan / hold / approve / suspendUploader.
+- Dedupe key: sha256 of the raw body (no event id from Coop), stored in `moderation_events`
+  (also the audit trail the debug endpoint and tests read).
+- All effects are idempotent state transitions (no-op if already in the target state).
+- **Human beats automation**: a webhook without `actorEmail` (rule-triggered) never overrides a
+  photo a moderator has already decided (`human_decided_at`). Without this, a late rule "hold" could
+  re-quarantine a photo a moderator just approved. Coop gives no ordering/timestamp in the payload.
+- Deleted-by-owner photos: every decision is a 200 no-op (logged).
+- `hold` only applies to `published` photos; it never resurrects a removed/blocked one.
+- Appeals need `actionsTaken` (Coop action ids) and policies from the *original* webhook, so the
+  app must persist the last enforcement payload per photo (`photos.last_enforcement`). A photo
+  blocked by the app's own HMA check is only appealable once Coop's rule webhook has arrived.
+
+### 3.6 [glue] Uploader notifications
+In-app `notifications` table; written by each effect. Coop tells the app *what* happened (action +
+policy name + optional decision reason), the wording and delivery are the app's job. Policy names
+are moderator-facing; a library would want a user-facing description per policy.
+
+## 4. Testing
+
+### 4.1 [pain][time] Playwright browser without root (~40 min)
+`playwright install chromium` worked but the headless shell lacked 17 shared libraries
+(`libnspr4`, `libnss3`, `libgbm1`, X libs...) and the box has no fonts (Coop's UI rendered with no
+visible text). `--with-deps` needs root. `scripts/install-browser-libs.sh` downloads the Ubuntu debs
+with a private apt index, unpacks them under `.cache/root`, writes a `fonts.conf`, and
+`playwright.config.js` sets `LD_LIBRARY_PATH`/`FONTCONFIG_FILE`. Not a ROOST issue, but any
+library test harness that drives Coop's UI will hit it in CI containers.
+
+### 4.2 [decision] Moderator via Coop's real review console, GraphQL only for test plumbing
+Decisions are made by Playwright clicking in http://localhost:3000 (login, queue, decision, policy,
+reason, Submit), because that is what moderators actually do and it exercises the ignore/appeal
+callback paths end to end. GraphQL (as the admin user) is used only for things a moderator wouldn't
+click: `getExistingJobsForItem` to wait until Coop has created the job, and `deleteAllJobsFromQueue`
+before each moderator test.
+
+### 4.3 [pain] The review console has no deep link to a specific job
+`/dashboard/manual_review/queues/review/:queueId` dequeues "the next job" and locks it to the
+reviewer (`QueueOperations.dequeueNextJobWithLock`, lock token = reviewer's user id). A test can't
+open "the job for photo X". My first matcher missed (text split across elements), clicked Skip, and
+Skip hides that job from this reviewer for a while (Redis per-reviewer skip set), so the next run
+couldn't find it. Fix: clear the org's queues before each moderator test, match by item id text,
+skip only foreign jobs. When the queue is empty the console silently redirects to the queue list.
+
+### 4.4 [pain] No "nothing happened" signal makes negative assertions slow
+"Benign upload stays published" can only be asserted as "no webhook arrived within N seconds".
