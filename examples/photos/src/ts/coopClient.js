@@ -47,7 +47,7 @@ export class CoopClient {
 // [glue] Item ids are the app's own ids; typeIds come from coop-config.json (setup script).
 
 export function userToCoopItem(user, cfg) {
-  return { id: user.id, typeId: cfg.itemTypes.user, data: { name: user.username } };
+  return { id: user.id, typeId: cfg.itemTypes.user, data: { name: user.username, joinedAt: user.created_at } };
 }
 
 export function photoToCoopItem(photo, imageUrl, cfg) {

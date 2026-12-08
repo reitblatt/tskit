@@ -259,3 +259,75 @@ skip only foreign jobs. When the queue is empty the console silently redirects t
 
 ### 4.4 [pain] No "nothing happened" signal makes negative assertions slow
 "Benign upload stays published" can only be asserted as "no webhook arrived within N seconds".
+
+### 4.5 Measured latencies (from `moderation_events`, ~40 uploads during test runs)
+- App -> HMA synchronous lookup (bytes upload + PDQ + index query): p50 29 ms, p95 76 ms, max 106 ms.
+- Upload committed -> Coop rule-triggered webhook received: p50 141 ms, max ~2.9 s (includes the
+  outbox send, Coop's inline HMA hashing and the async worker).
+- Moderator clicks Submit -> app webhook: well under a second in every test.
+- Moderator bans an image -> identical/altered re-upload blocked: ~1 min in my runs; up to ~3 min
+  by HMA config (index rebuild every 120 s + index cache refresh 60 s).
+
+## 5. Moderator workflow, reports, appeals, strikes
+
+### 5.1 Review console works for this app with zero custom UI
+The job page shows the caption, owner (after fixing the User type's display name, 5.2), the image
+(blurred/greyscale by default: moderator safety settings), which rule created the job, the policy,
+and earlier actions on the item. Decision panel lists "Ignore" + every custom action attached to the
+item type + "Move". Policy picker is a tree select; decision reason is free text and arrives as
+`decisionReason` (and `custom.reason`) in the webhook. Selecting two actions (Remove + Suspend) sends
+two webhooks.
+
+### 5.2 [pain] Default User item type has no display-name role
+Fresh orgs get a `User` type with one field `name` and no `schemaFieldRoles`, so the review console
+shows uploaders as raw ids (`u_141e...`). `setup-coop.js` adds `displayName`/`createdAt` roles via
+`updateUserItemType`. A library should own the user type schema.
+
+### 5.3 Reports
+`POST /report` with the full photo item (the reported item must carry `data` again, including
+the signed image URL) -> job in the default queue showing the reporter's reason and report count.
+Decisions on reported items add `custom.reportHistory` to the webhook. Nothing to configure beyond
+having a default queue.
+
+### 5.4 Appeals
+Needed: `updateHasAppealsEnabled(true)`, `updateAppealSettings({appealsCallbackUrl})`, and an
+appeals queue (first appeals queue = default). The app must send `actionsTaken` (Coop action ids)
+and optionally `violatingPolicies`, which it only knows from an earlier webhook, so it has to persist
+them per item. The appeal decision callback is a third payload shape (`appealDecision: ACCEPT|REJECT`,
+your own `appealId`) and does not include the moderator, reason or which action to undo; on ACCEPT
+the app has to decide what "undo" means (here: publish).
+
+### 5.5 Strikes -> suspension
+`setAllUserStrikeThresholds({thresholds: [{threshold: 3, actions: [suspendUploader]}]})`. Every
+action with `applyUserStrikes` adds a strike even with policy penalty `NONE`; webhooks carry
+`userStrikeCount`. At the threshold Coop sends the "Suspend uploader" webhook with `item` = the
+*photo* that crossed it (plus `creator` = user), not a user item, so the handler resolves the user
+from `creator` when the item isn't a user. Test: 3 known-bad uploads -> suspended.
+
+### 5.6 [gap:coop] Webhook loss when the app is down (verified)
+Experiment: stopped the app, submitted an item whose caption triggers the Hold rule (Coop answered
+202), restarted the app after 15 s, waited 20 s: no delivery ever arrived. Matches
+`ActionPublisher.ts` (5 retries, max 500 ms apart). There is no dead-letter queue, no redelivery
+endpoint, and no API to list "actions executed for item X since T" with the API key, so the app
+can't reconcile. A library needs either Coop-side durable delivery or a reconciliation poll.
+
+### 5.7 [gap:coop] No way to withdraw an item / close its job when the user deletes it
+Uploader deletes a held photo -> the review job stays in the queue with a broken image; the
+moderator's eventual decision is a webhook the app answers with a no-op (test `race: ...`).
+Resubmitting the item with an `isDeleted` role would re-run rules and re-fire actions. A library
+would want `DELETE /items/{id}` (close open jobs, mark deleted).
+
+## 6. Not used
+
+### 6.1 [decision] Osprey not used
+Evaluated the repo (shallow clone, docs): an event-stream rules engine (Kafka, Druid, Zookeeper,
+Postgres, MinIO...) with SML rules and Python UDFs. It has no perceptual image hashing, no review
+UI integration with Coop, and its value is behavioural signals across event streams (rate, account
+age, label history). For a photo app at this scale, Coop's rules on item fields + HMA cover the
+needs, and Osprey would add ~10 containers. Revisit for spam/abuse patterns (e.g. "new account
+uploads 20 photos in a minute"), which Coop's per-item rules can't express well.
+
+### 6.2 [decision] No HMA CLIP / semantic matching
+Requires building the 3.9 GB CLIP HMA image and restarting HMA with `HMA_CLIP_ENABLED` on Coop; out
+of scope (can't restart shared services). PDQ handled the "slightly altered copy" case
+(brightness -8 %, noise, JPEG q70 re-encode: PDQ Hamming distance 2-4 of 256 bits, vs ~120 between unrelated images; HMA default threshold is 31).

@@ -27,7 +27,7 @@ const { me, myOrg } = await gql.request(`{
   me { id email }
   myOrg {
     id name publicSigningKey hasAppealsEnabled ignoreCallbackUrl
-    itemTypes { __typename ... on ItemTypeBase { id name } ... on UserItemType { isDefaultUserType } }
+    itemTypes { __typename ... on ItemTypeBase { id name } ... on UserItemType { isDefaultUserType schemaFieldRoles { displayName } } }
     actions { __typename ... on ActionBase { id name } ... on CustomAction { callbackUrl } }
     policies { id name }
     mrtQueues { id name isDefaultQueue isAppealsQueue }
@@ -40,6 +40,22 @@ log(`org ${myOrg.name} (${myOrg.id}) as ${me.email}`);
 // ---------------------------------------------------------------- item types
 const userType = myOrg.itemTypes.find((t) => t.__typename === 'UserItemType' && t.isDefaultUserType);
 if (!userType) throw new Error('org has no default user item type');
+
+// The org's default User type ships with no displayName role, so the review console shows uploaders
+// as raw ids. Give it one (and a createdAt) so moderators see usernames.
+if (!userType.schemaFieldRoles?.displayName) await gql.request(
+  `mutation($i: UpdateUserItemTypeInput!) { updateUserItemType(input: $i) { __typename } }`,
+  {
+    i: {
+      id: userType.id,
+      fields: [
+        { name: 'name', type: 'STRING', required: false },
+        { name: 'joinedAt', type: 'DATETIME', required: false },
+      ],
+      fieldRoles: { displayName: 'name', createdAt: 'joinedAt' },
+    },
+  },
+);
 
 const photoFields = [
   { name: 'image', type: 'IMAGE', required: true },

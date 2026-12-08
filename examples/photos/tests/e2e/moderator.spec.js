@@ -61,6 +61,25 @@ test('caption rule -> moderator removes in Coop -> uploader appeals -> moderator
   await expectNotification(page, id, 'appeal-accepted');
 });
 
+test('race: uploader deletes a held photo before the moderator decides; the decision is a no-op', async ({ page, browser, request }) => {
+  await signup(page, 'race');
+  const id = await upload(page, images.unique(), `cash app me ${runId()}`);
+  await expectMyStatus(page, id, 'held');
+  await waitForCoopJob(id);
+
+  await page.goto('/me');
+  await page.locator(`[data-testid=my-photo][data-photo-id="${id}"] [data-testid=delete]`).click();
+  await expect(page.locator(`[data-testid=my-photo][data-photo-id="${id}"]`)).toHaveCount(0);
+
+  const mod = await browser.newPage({ viewport: { width: 1400, height: 1100 } });
+  await coopLogin(mod);
+  await openReviewJob(mod, cfg.queues.review, id); // job still there; its image URL now 404s
+  await decide(mod, 'Remove photo', { policy: 'Spam and scams' });
+  await mod.close();
+
+  await expectEvent(request, id, { source: 'coop-action', effect: 'remove', outcome: 'noop:deleted-by-owner' });
+});
+
 test('user report -> moderator removes and suspends the uploader in Coop', async ({ page, browser, request }) => {
   await signup(page, 'reported');
   const id = await upload(page, images.unique(), `nice view ${runId()}`);
