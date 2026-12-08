@@ -107,3 +107,71 @@ A moderator's "Ignore" (= content is fine) does not go to any action URL. It goe
 (`{id, typeId, data}`, no action/policy/actor), sent once with no retries
 (`iocContainer/index.ts` ~L1145), and the URL is cached for 10 min (`freshUntilAge: 600`). For a
 quarantine flow "ignore" is the *restore* decision, so the app needs a second webhook handler.
+
+## 2. Provisioning Coop (scripts/setup-coop.js)
+
+### 2.1 [pain][glue] Config is GraphQL-only and needs a logged-in *user* session (~1.5 h)
+`scripts/setup-coop.js` (~290 LOC) + `src/ts/coopGraphql.js` (~45 LOC). The org API key only works
+for the handful of REST endpoints; item types, actions, policies, banks, rules, queues, appeal
+settings and the ignore callback are GraphQL mutations that require `login` (email + password ->
+`connect.sid` cookie). So CI/provisioning needs a human account's password in `.env`. No upsert or
+declarative config: every object is "list, find by name, create if missing". The union return
+types (`... on MutateXSuccessResponse { data { id } }`) and interface fragments
+(`... on ActionBase { id name }` because `Action` is a union) took a couple of failed runs to get
+right. GraphQL errors come back with full server stack traces in dev mode; I trimmed them.
+
+### 2.2 [docs] Rule condition JSON is undocumented
+Learned from `client/src/webpages/dashboard/rules/rule_form/RuleFormUtils.ts` and
+`server/services/orgAwareSignalExecutionService/signalExecutionService.ts`:
+`{ input: { type: 'CONTENT_FIELD', name: 'image', contentTypeId }, signal: { id: JSON.stringify({type}), type },
+matchingValues: { imageBankIds: ['<coop bank id as string>'] } }`. The signal `id` is itself a JSON
+string. Bank ids are numeric DB ids passed as strings (the loader falls back to lookup-by-name).
+
+### 2.3 [docs] `data.images` vs any IMAGE field
+`docs/api/items.md` says hashing is triggered by `data.images` (array of URLs). The code
+(`routes/items/hashImageFields.ts`) hashes *every* IMAGE/MEDIA-typed field in the schema, any name,
+single or array. I used a single required field `image: IMAGE`. Docs are misleading.
+
+### 2.4 [decision] Item type design
+`Photo` (CONTENT): `image` IMAGE (required), `caption` STRING, `owner` RELATED_ITEM -> default User
+type (role `creatorId`), `uploadedAt` DATETIME (role `createdAt`), `caption` as `displayName`.
+Users are submitted as items of the org's default `User` type on signup (`moderation.onSignup`) so
+the creator resolves in the review console and strikes have a target. `USER_ID` field type is marked
+deprecated in code (`fieldTypeHandlers.ts` TODO COOP-745), so RELATED_ITEM.
+
+### 2.5 [decision] Action design: one webhook URL, effect in `callbackUrlBody`
+Five custom actions (Remove photo [strikes], Remove photo and ban image [strikes], Hold photo for
+review, Approve photo, Suspend uploader), all pointing at `/webhooks/coop/action`, each with
+`callbackUrlBody: { effect: '<name>' }`. Coop merges that into the webhook's `custom` object, so the
+handler dispatches on a stable string, not on opaque action ids from config. This is a nice
+pattern a library could standardise.
+Coop automatically attached its built-in actions (Enqueue to MRT/NCMEC/author) to the new item type;
+my attempt to `updateAction` the built-in enqueue action failed with "Action not found" (built-ins
+aren't updatable) but was unnecessary.
+
+### 2.6 [decision] Rules
+- *Known-bad image match* (IMAGE_SIMILARITY_MATCH, known-bad bank) -> Remove photo.
+- *Needs-review image match* (graylist bank) -> Hold photo + built-in Enqueue to MRT.
+- *Caption review terms* (TEXT_MATCHING_CONTAINS_TEXT on caption) -> Hold photo + Enqueue to MRT.
+"Enqueue to MRT" is a built-in action that does **not** call the app, so a rule that sends to
+review must also fire a custom "Hold" action, or the app never learns the item is under review.
+[gap:coop] no "item entered review" event.
+
+### 2.7 [pain] Two queues; the first one created becomes the default
+`createManualReviewQueue` has no `isDefault` flag; the first non-appeals queue and the first
+appeals queue an org creates become defaults (`QueueOperations.ts`, `is_default_queue: !orgHasQueuesAlready`).
+A fresh org has **no queues**, so enqueue actions would fail until one exists. Not documented.
+
+### 2.8 [gap:hma][time] HMA in Docker can't fetch `localhost` media URLs (~30 min)
+First end-to-end try: the caption rule fired, the image rules silently didn't. Cause: Coop hashes by
+asking HMA `GET /h/hash?url=...`; HMA runs in a container, so `http://localhost:4200/...` is the
+container itself. `hashImageFields.ts` swallows the failure (`hashes: {}`), then
+`ImageSimilarityMatch` throws "No hashes found", and the rule just doesn't match. **No error is
+visible anywhere the app developer can see.** Fix: `MEDIA_BASE_URL=http://172.18.0.1:4200`
+(Docker bridge gateway, reachable from HMA, Coop and the local browser). A library's dev tooling
+should check media reachability *from HMA* at startup.
+
+### 2.9 [glue] Bank seeding goes straight to HMA, then waits for the index
+`setup-coop.js` adds the seed images with `POST /c/bank/<hma_name>/content` (Coop can't), records
+them in `coop-config.json` for idempotency (HMA has no "find content by my id" lookup), then polls
+`/m/lookup` until the index includes them. First run waited ~30-90 s.
