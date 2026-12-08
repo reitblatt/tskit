@@ -303,7 +303,7 @@ These were found independently by both apps unless marked. Ranked by how much th
 | R6 | Coop | No add-to-bank from a decision | `ban` effect calls HMA | built-in "add to bank" action type |
 | R7 | Coop | No idempotency key on `/report` or `/items/async`; 201 before enqueue, enqueue errors swallowed (forum) | outbox; `doctor` checks queues exist | `Idempotency-Key`; enqueue before 2xx |
 | R8 | Coop | No withdraw/delete; no deep link or "job for item" in the console; first queue silently becomes default; default User type lacks display role | resubmit with `isDeleted`; test kit locks by item; `sync` creates queues in order and sets user roles | `DELETE /items/:id` closes jobs; job-by-item URL; explicit default flag |
-| R9 | HMA | No auth; lookups unscoped unless `banks=` given (Coop's own matcher queries all banks) | always pass `banks=` | auth + tenant scoping (or only reach HMA through Coop) |
+| R9 | HMA | No auth; lookups unscoped unless `banks=` given (Coop passes it for CLIP lookups, but its PDQ matcher, `hmaService/index.ts:1245`, queries all banks and filters afterwards) | always pass `banks=` | auth + tenant scoping (or only reach HMA through Coop) |
 | R10 | HMA | Bank additions take up to ~3 min to match; no forced rebuild; Docker HMA can't fetch `localhost` media | `waitForBankIndex`; `doctor` media check; `mediaBaseUrl` | index refresh endpoint / incremental index |
 | R11 | Coop docs | 201 vs 204 for report; `t=,v1=` signature format that isn't sent; retries overstated; `data.images` vs any IMAGE field; no docs for field roles, rule JSON, GraphQL config | n/a | doc fixes |
 

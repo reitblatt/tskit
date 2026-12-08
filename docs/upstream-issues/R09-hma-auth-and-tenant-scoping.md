@@ -3,7 +3,7 @@
 - **Target repo:** HMA lives in meta/ThreatExchange (`hasher-matcher-actioner/`, Coop pins `ghcr.io/meta/threatexchange/hma:1.2.2` in `hma/Dockerfile`). A short companion issue in roostorg/coop covers the docs.
 - **Title (meta/ThreatExchange):** `[hma] Add API authentication and restrict callers to their own banks`
 - **Title (roostorg/coop, docs):** `Document that HMA must not be reachable except from Coop`
-- **Existing:** no matching open issue found in meta/ThreatExchange by search (searched with GitHub's public search API, since the org blocks fine-grained tokens; worth a manual check). Possibly related: meta/ThreatExchange#1831 ([hma] Design a v2 API), #1884 (closed, [hma] Add hook for setting up deployment-specific details, which may allow auth middleware), #2012 (closed, scope exchange credentials per exchange). On the Coop side, lookups already pass `banks=` (since roostorg/coop#1553).
+- **Existing:** no matching open issue found in meta/ThreatExchange by search (searched with GitHub's public search API, since the org blocks fine-grained tokens; worth a manual check). Possibly related: meta/ThreatExchange#1831 ([hma] Design a v2 API), #1884 (closed, [hma] Add hook for setting up deployment-specific details, which may allow auth middleware), #2012 (closed, scope exchange credentials per exchange). On the Coop side, only the CLIP lookup passes `banks=` (`hmaService/index.ts:1085-1089`, since roostorg/coop#1553); the PDQ image matcher (`:1245-1248`) still queries every bank and filters the result, so Coop should also pass `banks=` there.
 
 ## Problem
 
