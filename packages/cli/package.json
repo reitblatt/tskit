@@ -14,10 +14,14 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "bin"
   ],
   "dependencies": {
     "@tskit/core": "workspace:*",
     "@tskit/media": "workspace:*"
+  },
+  "bin": {
+    "tskit": "./bin/tskit.js"
   }
 }

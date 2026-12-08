@@ -1,0 +1,346 @@
+{
+ "me": {
+  "id": "e83ddcacc4c"
+ },
+ "org": {
+  "id": "4e83ddcacc4",
+  "name": "Forum Example",
+  "publicSigningKey": "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAn6DxHjO8kS8yJ8BwnRQZ+ggG+cWlIunFEFAdHOdxiVq/XhR4kCn/RPPLTWYcNFlZ8kM1fQULyCd/630pS8mAcJOCOVb4acTsf8pusyghjXjlpePsL259ImDCxkgIeQScpkIgjEaYUA1UVp2TLoL2aE6aJllFBKLxNyTYyR79s/NG59LK2bdKLzg5Xrkxn7iF0Ax5rGQcjIce3jgtVsKeTHny7tWIFoZqx/e+/g0nVM05pfJEu2hOxHbaz/ikoZI32vbceMyYTbU7zbmmXeJCkRtDmg2X6azL4gb9F5bEXmdXJK6q6chS3AVzUtqulRutcPysIrc8bWYiuU8dOgcWJQIDAQAB\n-----END PUBLIC KEY-----",
+  "hasAppealsEnabled": true,
+  "ignoreCallbackUrl": "http://localhost:4100/webhooks/coop/ignore",
+  "userStrikeThresholds": [],
+  "itemTypes": [
+   {
+    "__typename": "UserItemType",
+    "id": "83ddcacc4cc",
+    "name": "User",
+    "description": "Forum member account",
+    "baseFields": [
+     {
+      "name": "username",
+      "type": "STRING",
+      "required": true
+     },
+     {
+      "name": "bio",
+      "type": "STRING",
+      "required": false
+     },
+     {
+      "name": "joinedAt",
+      "type": "DATETIME",
+      "required": true
+     },
+     {
+      "name": "suspended",
+      "type": "BOOLEAN",
+      "required": false
+     }
+    ],
+    "isDefaultUserType": true,
+    "schemaFieldRoles": {
+     "displayName": "username",
+     "createdAt": "joinedAt",
+     "profileIcon": null,
+     "backgroundImage": null,
+     "isDeleted": null,
+     "ipAddress": null,
+     "email": null
+    }
+   },
+   {
+    "__typename": "ContentItemType",
+    "id": "e8828b88a6f",
+    "name": "Post",
+    "description": "Top-level forum post",
+    "baseFields": [
+     {
+      "name": "title",
+      "type": "STRING",
+      "required": true
+     },
+     {
+      "name": "body",
+      "type": "STRING",
+      "required": true
+     },
+     {
+      "name": "author",
+      "type": "RELATED_ITEM",
+      "required": true
+     },
+     {
+      "name": "createdAt",
+      "type": "DATETIME",
+      "required": true
+     },
+     {
+      "name": "url",
+      "type": "URL",
+      "required": false
+     },
+     {
+      "name": "deleted",
+      "type": "BOOLEAN",
+      "required": false
+     }
+    ],
+    "schemaFieldRoles": {
+     "displayName": "title",
+     "parentId": null,
+     "threadId": null,
+     "createdAt": "createdAt",
+     "creatorId": "author",
+     "isDeleted": "deleted",
+     "ipAddress": null
+    }
+   },
+   {
+    "__typename": "ContentItemType",
+    "id": "8828b88a6f5",
+    "name": "Comment",
+    "description": "Comment on a forum post",
+    "baseFields": [
+     {
+      "name": "body",
+      "type": "STRING",
+      "required": true
+     },
+     {
+      "name": "author",
+      "type": "RELATED_ITEM",
+      "required": true
+     },
+     {
+      "name": "post",
+      "type": "RELATED_ITEM",
+      "required": true
+     },
+     {
+      "name": "createdAt",
+      "type": "DATETIME",
+      "required": true
+     },
+     {
+      "name": "url",
+      "type": "URL",
+      "required": false
+     },
+     {
+      "name": "deleted",
+      "type": "BOOLEAN",
+      "required": false
+     }
+    ],
+    "schemaFieldRoles": {
+     "displayName": null,
+     "parentId": null,
+     "threadId": "post",
+     "createdAt": "createdAt",
+     "creatorId": "author",
+     "isDeleted": "deleted",
+     "ipAddress": null
+    }
+   }
+  ],
+  "actions": [
+   {
+    "__typename": "EnqueueAuthorToMrtAction",
+    "id": "ddcacc4ccae",
+    "name": "Enqueue Author for Manual Review",
+    "description": "Sends the author of the matched content to a manual review queue, with the matched item attached as context.",
+    "applyUserStrikes": false,
+    "itemTypes": [
+     {
+      "id": "e8828b88a6f"
+     },
+     {
+      "id": "8828b88a6f5"
+     }
+    ]
+   },
+   {
+    "__typename": "EnqueueToMrtAction",
+    "id": "3ddcacc4cca",
+    "name": "Enqueue Item to Manual Review",
+    "description": "Sends the matched item directly to a manual review queue, routed by the org’s MRT routing rules.",
+    "applyUserStrikes": false,
+    "itemTypes": [
+     {
+      "id": "83ddcacc4cc"
+     },
+     {
+      "id": "e8828b88a6f"
+     },
+     {
+      "id": "8828b88a6f5"
+     }
+    ]
+   },
+   {
+    "__typename": "CustomAction",
+    "id": "8a6f5b3fa3b",
+    "name": "Remove content",
+    "description": "Hide the post/comment from the forum",
+    "applyUserStrikes": false,
+    "itemTypes": [
+     {
+      "id": "e8828b88a6f"
+     },
+     {
+      "id": "8828b88a6f5"
+     }
+    ],
+    "callbackUrl": "http://localhost:4100/webhooks/coop/action/remove-content",
+    "callbackUrlBody": null
+   },
+   {
+    "__typename": "CustomAction",
+    "id": "a6f5b3fa3bb",
+    "name": "Suspend user",
+    "description": "Suspend the account (cannot post, comment or report)",
+    "applyUserStrikes": false,
+    "itemTypes": [
+     {
+      "id": "83ddcacc4cc"
+     }
+    ],
+    "callbackUrl": "http://localhost:4100/webhooks/coop/action/suspend-user",
+    "callbackUrlBody": null
+   },
+   {
+    "__typename": "CustomAction",
+    "id": "6f5b3fa3bb3",
+    "name": "Warn user",
+    "description": "Send the user an in-app warning",
+    "applyUserStrikes": false,
+    "itemTypes": [
+     {
+      "id": "83ddcacc4cc"
+     },
+     {
+      "id": "e8828b88a6f"
+     },
+     {
+      "id": "8828b88a6f5"
+     }
+    ],
+    "callbackUrl": "http://localhost:4100/webhooks/coop/action/warn-user",
+    "callbackUrlBody": null
+   }
+  ],
+  "policies": [
+   {
+    "id": "28b88a6f5b3",
+    "name": "Harassment",
+    "policyText": "No targeted abuse, threats or bullying of other members.",
+    "policyType": "HARRASSMENT"
+   },
+   {
+    "id": "8b88a6f5b3f",
+    "name": "Hate speech",
+    "policyText": "No attacks on people based on protected characteristics.",
+    "policyType": "HATE"
+   },
+   {
+    "id": "88a6f5b3fa3",
+    "name": "Other",
+    "policyText": "x",
+    "policyType": null
+   },
+   {
+    "id": "828b88a6f5b",
+    "name": "Spam",
+    "policyText": "No unsolicited advertising, scams or repetitive content.",
+    "policyType": "SPAM"
+   }
+  ],
+  "rules": [
+   {
+    "__typename": "ContentRule",
+    "id": "6b4902433d8",
+    "name": "Auto-remove crypto giveaway scams",
+    "description": "Known scam phrase in a post or comment body",
+    "status": "LIVE",
+    "policies": [
+     {
+      "id": "828b88a6f5b"
+     }
+    ],
+    "actions": [
+     {
+      "id": "8a6f5b3fa3b"
+     }
+    ],
+    "itemTypes": [
+     {
+      "id": "8828b88a6f5"
+     },
+     {
+      "id": "e8828b88a6f"
+     }
+    ],
+    "conditionSet": {
+     "conjunction": "OR",
+     "conditions": [
+      {
+       "__typename": "LeafCondition",
+       "input": {
+        "type": "CONTENT_FIELD",
+        "name": "body",
+        "contentTypeId": "e8828b88a6f"
+       },
+       "signal": {
+        "id": "{\"type\":\"TEXT_MATCHING_CONTAINS_TEXT\"}",
+        "type": "TEXT_MATCHING_CONTAINS_TEXT"
+       },
+       "matchingValues": {
+        "strings": [
+         "free-crypto-giveaway"
+        ],
+        "imageBankIds": null
+       }
+      },
+      {
+       "__typename": "LeafCondition",
+       "input": {
+        "type": "CONTENT_FIELD",
+        "name": "body",
+        "contentTypeId": "8828b88a6f5"
+       },
+       "signal": {
+        "id": "{\"type\":\"TEXT_MATCHING_CONTAINS_TEXT\"}",
+        "type": "TEXT_MATCHING_CONTAINS_TEXT"
+       },
+       "matchingValues": {
+        "strings": [
+         "free-crypto-giveaway"
+        ],
+        "imageBankIds": null
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "mrtQueues": [
+   {
+    "id": "57e236b0-f2a3-11f1-a665-9161f02b9144",
+    "name": "Forum appeals",
+    "isDefaultQueue": true,
+    "isAppealsQueue": true
+   },
+   {
+    "id": "57deb440-f2a3-11f1-a665-9161f02b9144",
+    "name": "Forum reports",
+    "isDefaultQueue": true,
+    "isAppealsQueue": false
+   }
+  ]
+ },
+ "hashBanks": [],
+ "appealSettings": {
+  "appealsCallbackUrl": "http://localhost:4100/webhooks/coop/appeal",
+  "appealsCallbackBody": {}
+ }
+}
