@@ -107,6 +107,60 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
     });
   });
 
+  describe('Ignore and item versions', () => {
+    const photoRef = { entity: 'photo', id: 'ph_1' };
+    // Coop returns media fields transformed, and the app's media URLs are re-signed per submission.
+    const coopIgnore = (caption: string, sig: string) =>
+      JSON.stringify({
+        ...photo,
+        data: { caption, owner: { id: 'u_author', typeId: 'T_user' }, image: { url: `http://app.test/media/ph_1.png?sig=${sig}`, hashes: { pdq: 'f0' }, matchedBanks: [] } },
+      });
+
+    it("an Ignore whose data is the item's current version is a full dismiss", async () => {
+      const app = setup();
+      await submitted(app, photoRef);
+      await deliver(app.ts, actionBody({ effect: 'hold', item: photo, rule: 'Caption terms' }));
+      expect((await deliver(app.ts, coopIgnore('sunset', 'a'))).body.outcome).toBe('dismissed; resolved 0 report(s); lifted 1 hold(s)');
+      expect(app.ts.status(photoRef).state).toBe('published');
+      // The dismiss stands against rule hits on that version.
+      expect((await deliver(app.ts, actionBody({ effect: 'hold', item: photo, rule: 'Other terms' }))).body.outcome).toBe('ignored: moderator decision stands');
+    });
+
+    it('a replayed Ignore for an older version leaves the hold and report on the current version alone', async () => {
+      const app = setup();
+      const refused: string[] = [];
+      app.ts.on('webhook.refused', (e) => void refused.push(e.reason));
+      await submitted(app, photoRef);
+      const ignore = coopIgnore('sunset', 'a');
+      await deliver(app.ts, ignore);
+      app.db.photos.get('ph_1')!.caption = 'cheap pills';
+      await submitted(app, photoRef);
+      await deliver(app.ts, actionBody({ effect: 'hold', item: photo, rule: 'Caption terms' }));
+      await sleep(2);
+      await app.ts.report({ reporter: user('u_rep'), target: photoRef, policy: 'spam' });
+      await app.ts.outbox.drain();
+      expect((await deliver(app.ts, ignore)).body.outcome).toBe('dismissed an older version; resolved 0 report(s)');
+      expect(app.ts.status(photoRef)).toMatchObject({ state: 'held' });
+      expect(app.ts.reportsBy(user('u_rep'))[0]).toMatchObject({ status: 'submitted' });
+      expect(refused).toHaveLength(1);
+      // No new moderator decision was recorded: rules on the current version still act.
+      expect((await deliver(app.ts, actionBody({ effect: 'remove', item: photo, rule: 'Scam' }))).body.outcome).toMatch(/^applied remove/);
+    });
+
+    it('a late Ignore for an older version lifts the holds and resolves the reports from before the edit', async () => {
+      const app = setup();
+      await submitted(app, photoRef);
+      await deliver(app.ts, actionBody({ effect: 'hold', item: photo, rule: 'Caption terms' }));
+      await app.ts.report({ reporter: user('u_rep'), target: photoRef, policy: 'spam' });
+      await app.ts.outbox.drain();
+      await sleep(2);
+      app.db.photos.get('ph_1')!.caption = 'sunset, edited';
+      await submitted(app, photoRef);
+      expect((await deliver(app.ts, coopIgnore('sunset', 'a'))).body.outcome).toBe('dismissed an older version; resolved 1 report(s); lifted 1 hold(s)');
+      expect(app.ts.status(photoRef).state).toBe('published');
+    });
+  });
+
   describe('dedupe and replay', () => {
     it('a second Ignore on an unchanged item (byte-identical body) resolves the second report too', async () => {
       const app = setup();

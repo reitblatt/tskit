@@ -30,6 +30,7 @@ import {
 import {
   bodyHash,
   classifyPayload,
+  type CoopIgnorePayload,
   eventIdFor,
   type ModerationEvent,
   normalizePayload,
@@ -180,6 +181,35 @@ const nowIso = () => new Date().toISOString();
 /** Outcome prefix for a delivery that repeats one already applied (answered `duplicate: true`). */
 const DUPLICATE = 'duplicate';
 // Rows written before `seq` existed fall back to their timestamps (`nextSeq()` is ms × 1000).
+/**
+ * Whether Coop's copy of an item's data (an Ignore body) is the version in an outbox payload.
+ * Only fields we sent and Coop returned are compared. Coop returns media as `{ url, hashes, ... }`,
+ * and media URLs may be re-signed per submission, so media compares by URL without its query.
+ */
+function sameVersion(payload: unknown, coopData: unknown): boolean {
+  const sent = (payload as { items?: { data?: Record<string, unknown> }[] } | undefined)?.items?.[0]?.data;
+  if (!sent || !coopData || typeof coopData !== 'object') return true;
+  const got = coopData as Record<string, unknown>;
+  return Object.entries(sent).every(([k, v]) => !Object.hasOwn(got, k) || canonical(v) === canonical(got[k]));
+}
+
+function canonical(v: unknown): string {
+  const media = v && typeof v === 'object' && typeof (v as { url?: unknown }).url === 'string' ? (v as { url: string }).url : v;
+  if (typeof media === 'string' && /^https?:\/\//i.test(media)) {
+    try {
+      const u = new URL(media);
+      return JSON.stringify(u.origin + u.pathname);
+    } catch {
+      return JSON.stringify(media);
+    }
+  }
+  if (Array.isArray(media)) return `[${media.map(canonical).join(',')}]`;
+  if (media && typeof media === 'object') {
+    return `{${Object.keys(media).sort().map((k) => `${JSON.stringify(k)}:${canonical((media as Record<string, unknown>)[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(media ?? null);
+}
+
 const seqOf = (e: EnforcementRow) => e.seq ?? Date.parse(e.createdAt) * 1000;
 const reversedSeqOf = (e: EnforcementRow) => (e.reversedAt ? (e.reversedSeq ?? Date.parse(e.reversedAt) * 1000) : Infinity);
 
@@ -579,7 +609,7 @@ export class TrustSafety<M = undefined> {
 
   #dispatch(event: ModerationEvent, row: WebhookEventRow): Promise<string> {
     if (event.kind === 'action') return this.#applyAction(event, row);
-    if (event.kind === 'dismiss') return this.#applyDismiss(event);
+    if (event.kind === 'dismiss') return this.#applyDismiss(event, row);
     return this.#applyAppeal(event);
   }
 
@@ -758,12 +788,20 @@ export class TrustSafety<M = undefined> {
     return `applied ${effect}${banked ? `; banked in ${banked.bank}` : ''}${gated && subject && action.message !== false ? '; owner already notified by the gate' : ''}`;
   }
 
-  async #applyDismiss(event: ModerationEvent): Promise<string> {
+  async #applyDismiss(event: ModerationEvent, row: WebhookEventRow): Promise<string> {
     const refKey = formatRef(event.ref);
     const data = await this.load(event.ref);
+    // Coop's Ignore body carries the item data the job was about. If the item changed since, the
+    // moderator ignored an older version (or the body is replayed): leave what is about the newer
+    // version (holds and reports after it was submitted, rules on it) alone.
+    const latest = this.#lastSubmitted(event.ref);
+    const newer = latest && !sameVersion(latest.payload, (event.raw as CoopIgnorePayload | undefined)?.data) ? latest.seq : null;
+    if (newer !== null) this.#refuse(event, row, 'Ignore is for an older version of the item; only what came before the current version is dismissed');
     // A dismiss lifts review holds (photos: "Ignore" on a held photo publishes it). A gate block
     // is a known-bad match, not a hold: dismissing a job about the item doesn't publish it.
-    const holds = this.#active(refKey).filter((e) => this.config.actions[e.effect]?.review || (e.by === 'gate' && e.effect === 'gate:hold'));
+    const holds = this.#active(refKey)
+      .filter((e) => this.config.actions[e.effect]?.review || (e.by === 'gate' && e.effect === 'gate:hold'))
+      .filter((e) => newer === null || seqOf(e) < newer);
     for (const hold of holds) {
       const undo = hold.by === 'gate' ? this.config.media?.gate?.release : this.config.actions[hold.effect]?.undo;
       if (undo && data) await this.#runEffect(undo, { ref: event.ref, event, enforcement: hold, reversal: true });
@@ -774,6 +812,7 @@ export class TrustSafety<M = undefined> {
     const resolved = await this.#write(() => {
       for (const hold of holds) this.#reverse(hold);
       if (released) this.notify(makeRef(this.userEntity, owner!), { kind: 'released', message: released, ref: refKey });
+      if (newer !== null) return this.#resolveReports(refKey, 'no_violation', render(this.messages.reportDismissed, { reported }), newer);
       this.storage.insert('tskit_enforcements', {
         id: newId('enf'),
         ref: refKey,
@@ -794,7 +833,7 @@ export class TrustSafety<M = undefined> {
       return this.#resolveReports(refKey, 'no_violation', render(this.messages.reportDismissed, { reported }));
     });
     for (const report of resolved) this.#emit('report.resolved', { report, event });
-    return `dismissed; resolved ${resolved.length} report(s)${holds.length ? `; lifted ${holds.length} hold(s)` : ''}`;
+    return `dismissed${newer !== null ? ' an older version' : ''}; resolved ${resolved.length} report(s)${holds.length ? `; lifted ${holds.length} hold(s)` : ''}`;
   }
 
   async #applyAppeal(event: ModerationEvent): Promise<string> {
@@ -839,8 +878,9 @@ export class TrustSafety<M = undefined> {
    * Only reports Coop has accepted are resolved: one still in the outbox will join or
    * open a Coop job of its own and get its own decision.
    */
-  #resolveReports(refKey: string, resolution: 'actioned' | 'no_violation', message: string): ReportRow[] {
-    const open = this.storage.find('tskit_reports', { target: refKey, status: 'submitted' });
+  /** Resolves the item's open reports (only those made in a millisecond before sequence number `before`, when given). */
+  #resolveReports(refKey: string, resolution: 'actioned' | 'no_violation', message: string, before = Infinity): ReportRow[] {
+    const open = this.storage.find('tskit_reports', { target: refKey, status: 'submitted' }).filter((r) => Date.parse(r.createdAt) < Math.floor(before / 1000));
     const now = nowIso();
     return open.map((r) => {
       this.storage.update('tskit_reports', r.id, { status: 'resolved', resolution, resolvedAt: now });
