@@ -13,6 +13,7 @@ import { classifyCoopResponse, CoopClient, CoopError, CoopRetryableError } from 
 import { Delivery, type DeliveryConfig, type DeliveryTestHooks } from './delivery.js';
 import { type EntityData, type MediaUrlFn, refValueId, toCoopItem } from './items.js';
 import { DEFAULT_MESSAGES, listNames, render } from './messages.js';
+import { inboxNotify, isInbox, type Notice, NOTIFY_INTERNAL, type NotifyContext, type NotifyHook, type NotifyInternal } from './notify.js';
 import { createR3Guard, DUPLICATE, holdsInScope, type LedgerWriter, type R3Guard, reportsBefore } from './r3/guard.js';
 import { eventIdFor, nextSeq } from './r3/seq.js';
 import { versionHash } from './r3/versions.js';
@@ -131,6 +132,11 @@ export interface TrustSafetyOptions<M = undefined> {
   coop?: Pick<CoopClient, 'submitItems' | 'submitReport' | 'submitAppeal'>;
   /** The poller that sends reports, appeals and `enqueueSync` items (design-storage.md §3.3). */
   delivery?: DeliveryConfig;
+  /**
+   * How notices reach users. Default `inboxNotify()`: the `tskit_notifications` inbox,
+   * `/me/notifications` and `<ts-notifications>`. `false` sends none (and those routes answer 404).
+   */
+  notify?: NotifyHook | false;
   webhooks?: {
     /** Postgres: dispatch transactions at once (each holds a pool connection). Default 4. */
     maxConcurrent?: number;
@@ -213,6 +219,8 @@ export interface TrustSafetyEvents {
    */
   'webhook.refused': { event: ModerationEvent; reason: string; eventId: string; deliveryId: string | null };
   'notification.created': { notification: NotificationRow };
+  /** The `notify` hook threw: its writes rolled back and the decision committed without the notice. */
+  'notify.failed': { notice: Notice; error: unknown };
   /** Coop will never accept the item's current data (400, 413, 422): it waits for the next edit. */
   'item.rejected': { ref: EntityRef; error: Error };
   /** Coop rejected a report or appeal (400, 413, 422): it is `failed`, and the user may file it again. */
@@ -264,6 +272,7 @@ export class TrustSafety<M = undefined> {
   readonly #listeners = new Map<string, Set<(payload: never) => unknown>>();
   readonly #log: Pick<Console, 'info' | 'warn' | 'error'>;
   readonly #delivery: Delivery;
+  readonly #notifyHook: NotifyHook | false;
   readonly #r3: R3Guard;
   readonly #test: TestHooks;
   #ready = false;
@@ -298,6 +307,8 @@ export class TrustSafety<M = undefined> {
     this.userEntity = userEntityKey(opts.config);
     this.messages = { ...DEFAULT_MESSAGES, ...opts.config.notifications?.messages };
     this.#log = opts.log ?? console;
+    this.#notifyHook = opts.notify === undefined ? inboxNotify() : opts.notify;
+    if (this.#notifyHook !== false && typeof this.#notifyHook !== 'function') throw new ConfigError('notify must be a function, or false');
     this.#publicKey = createPublicKey(this.state.publicSigningKey);
     this.#entityByTypeId = new Map(Object.entries(this.state.itemTypes).map(([entity, typeId]) => [typeId, entity]));
     this.#effectByActionId = new Map(Object.entries(this.state.actions).map(([effect, id]) => [id, effect]));
@@ -985,7 +996,7 @@ export class TrustSafety<M = undefined> {
       if (now) await t.update('enforcements', { id: now.id }, { eventHashes: [...(now.eventHashes ?? []), row.hash] });
       else await t.insert('enforcements', enforcement);
       if (notice && !now) {
-        await this.#notify(t, makeRef(this.userEntity, subject!), { kind: effect, message: notice, link: enforcement.appealable ? this.#links.appeal : null, ref: refKey }, ctx.after);
+        await this.#notify(t, { user: makeRef(this.userEntity, subject!), kind: effect, message: notice, link: enforcement.appealable ? this.#links.appeal : null, ref: refKey, cause: 'decision' }, ctx.after);
       }
       // A review hold sends the item to moderators; their decision resolves the reports.
       const resolved = action.review ? [] : await this.#resolveReports(t, refKey, 'actioned', render(this.messages.reportActioned, { reported, policies }), Infinity, ctx.after);
@@ -1039,7 +1050,7 @@ export class TrustSafety<M = undefined> {
       // Only holds still active: another decision may have lifted them since.
       let lifted = 0;
       for (const hold of holds) if (await this.#reverse(t, hold)) lifted++;
-      if (released && lifted) await this.#notify(t, makeRef(this.userEntity, owner!), { kind: 'released', message: released, ref: refKey }, ctx.after);
+      if (released && lifted) await this.#notify(t, { user: makeRef(this.userEntity, owner!), kind: 'released', message: released, link: null, ref: refKey, cause: 'released' }, ctx.after);
       const message = render(this.messages.reportDismissed, { reported });
       if (newer !== null) return { lifted, resolved: await this.#resolveReports(t, refKey, 'no_violation', message, newer, ctx.after) };
       await t.insert('enforcements', {
@@ -1101,12 +1112,13 @@ export class TrustSafety<M = undefined> {
       await t.update('appeals', { id: appeal.id }, { status: accepted ? 'accepted' : 'rejected', decidedAt: nowIso() });
       await this.#notify(
         t,
-        makeRef(this.userEntity, appeal.userId),
         {
+          user: makeRef(this.userEntity, appeal.userId),
           kind: accepted ? 'appeal_accepted' : 'appeal_rejected',
           message: render(accepted ? this.messages.appealAccepted : this.messages.appealRejected, { target }),
           link: this.#links.appeal,
           ref: enforcement.ref,
+          cause: 'appeal_decided',
         },
         ctx.after,
       );
@@ -1128,7 +1140,7 @@ export class TrustSafety<M = undefined> {
     const resolved: ReportRow[] = [];
     for (const r of open) {
       if (!(await t.update('reports', { id: r.id, status: 'submitted' }, { status: 'resolved', resolution, resolvedAt: now })).length) continue;
-      await this.#notify(t, makeRef(this.userEntity, r.reporter), { kind: 'report_resolved', message, link: this.#links.reports, ref: refKey }, after);
+      await this.#notify(t, { user: makeRef(this.userEntity, r.reporter), kind: 'report_resolved', message, link: this.#links.reports, ref: refKey, cause: 'report_resolved' }, after);
       resolved.push({ ...r, status: 'resolved', resolution, resolvedAt: now });
     }
     return resolved;
@@ -1226,7 +1238,7 @@ export class TrustSafety<M = undefined> {
         user: { id: user.id },
         active: status.state !== 'suspended',
         suspension: suspension ? { enforcementId: suspension.id, policies: suspension.policies } : null,
-        unread: await t.count('notifications', { userId: user.id, readAt: null }),
+        unread: this.hasInbox ? await t.count('notifications', { userId: user.id, readAt: null }) : 0,
       };
     });
   }
@@ -1276,11 +1288,13 @@ export class TrustSafety<M = undefined> {
     },
     opts: TxOptions = {},
   ): Promise<EnforcementRow> {
-    const after: (() => unknown)[] = [];
+    let after: (() => unknown)[] = [];
     const row = await this.#tx(
       'recordEnforcement',
       opts.tx,
       async (t) => {
+        // Per attempt: a retried transaction drops what the failed attempt queued.
+        after = [];
         await t.lock('ref', formatRef(input.ref));
         const h = t.handle;
         const data = input.subject === undefined || input.notice ? await this.#load(input.ref, h).catch(() => null) : null;
@@ -1306,38 +1320,64 @@ export class TrustSafety<M = undefined> {
           reversedSeq: null,
         };
         await t.insert('enforcements', row);
-        if (message) await this.#notify(t, makeRef(this.userEntity, subject!), { kind: input.effect, message, ref: row.ref }, after);
+        if (message) await this.#notify(t, { user: makeRef(this.userEntity, subject!), kind: input.effect, message, link: null, ref: row.ref, cause: 'gate' }, after, opts.tx !== undefined);
         return row;
       },
       RC_OR_SERIALIZABLE,
     );
-    for (const f of after) f();
+    this.#runAfter(after);
     return row;
   }
 
-  /** In-app notification to `user`. */
-  async notify(user: EntityRef, n: { kind: string; message: string; link?: string | null; ref?: string | null }, opts: TxOptions = {}): Promise<NotificationRow> {
-    const after: (() => unknown)[] = [];
-    const row = await this.#tx('notify', opts.tx, (t) => this.#notify(t, user, n, after));
-    for (const f of after) f();
-    return row;
+  /** Sends `user` a notice of the app's own through the `notify` hook (`cause: 'app'`). */
+  async notify(user: EntityRef, n: { kind: string; message: string; link?: string | null; ref?: string | null }, opts: TxOptions = {}): Promise<void> {
+    let after: (() => unknown)[] = [];
+    const notice: Notice = { user, kind: n.kind, message: n.message, link: n.link ?? null, ref: n.ref ?? null, cause: 'app' };
+    await this.#tx('notify', opts.tx, (t) => this.#notify(t, notice, (after = []), opts.tx !== undefined));
+    this.#runAfter(after);
   }
 
-  async #notify(t: StorageTx, user: EntityRef, n: { kind: string; message: string; link?: string | null; ref?: string | null }, after: (() => unknown)[]): Promise<NotificationRow> {
-    const row: NotificationRow = {
-      id: newId('ntf'),
-      seq: nextSeq(),
-      userId: user.id,
-      kind: n.kind,
-      message: n.message,
-      link: n.link ?? null,
-      ref: n.ref ?? null,
-      createdAt: nowIso(),
-      readAt: null,
+  #runAfter(after: (() => unknown)[]): void {
+    for (const f of after) {
+      try {
+        const r = f();
+        if (r instanceof Promise) r.catch((e) => this.#log.error('[tskit] after-commit step failed', e));
+      } catch (e) {
+        this.#log.error('[tskit] after-commit step failed', e);
+      }
+    }
+  }
+
+  /**
+   * Runs the `notify` hook in a savepoint of `t`. Its `afterCommit` callbacks join `after` only if
+   * it succeeds; a throw rolls its writes back and the caller's transaction carries on.
+   */
+  async #notify(t: StorageTx, notice: Notice, after: (() => unknown)[], joined = false): Promise<void> {
+    const hook = this.#notifyHook;
+    if (!hook) return;
+    const queued: (() => unknown)[] = [];
+    const internal: NotifyInternal = { t, created: (row) => queued.push(() => this.#emit('notification.created', { notification: row })) };
+    const ctx: NotifyContext & { [NOTIFY_INTERNAL]: NotifyInternal } = {
+      tx: t.handle,
+      joined,
+      afterCommit: (fn) => {
+        if (joined) throw new Error('afterCommit is unavailable inside your transaction: use ctx.tx, or deliver after your own commit');
+        queued.push(fn);
+      },
+      [NOTIFY_INTERNAL]: internal,
     };
-    await t.insert('notifications', row);
-    after.push(() => this.#emit('notification.created', { notification: row }));
-    return row;
+    try {
+      await t.savepoint(() => this.#hook('notify', t.handle, () => hook(notice, ctx)));
+      after.push(...queued);
+    } catch (error) {
+      this.#log.error(`[tskit] notify hook failed (${notice.cause} ${notice.kind} to ${formatRef(notice.user)}); the decision stands without the notice`, error);
+      this.#emit('notify.failed', { notice, error });
+    }
+  }
+
+  /** Whether notices go to tskit's own inbox (`inboxNotify()`, the default). */
+  get hasInbox(): boolean {
+    return isInbox(this.#notifyHook);
   }
 
   inbox(user: EntityRef, opts: TxOptions = {}) {

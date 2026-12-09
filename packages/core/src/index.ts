@@ -4,6 +4,7 @@ export * from './delivery.js';
 export * from './items.js';
 export * from './messages.js';
 export * from './migrations.js';
+export { inboxNotify, isInbox, type Notice, type NotifyContext, type NotifyHook } from './notify.js';
 export type { LedgerWriter, R3Guard } from './r3/guard.js';
 export { eventIdFor, nextSeq } from './r3/seq.js';
 export { versionHash } from './r3/versions.js';
