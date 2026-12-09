@@ -1,6 +1,6 @@
 # Design revision: storage
 
-Status: proposed, 2026-12-09 (revision 4, after review rounds 1–3). Supersedes [design.md](design.md) §3.6 and the two §7 rows on synchronous storage. Everything else in design.md stands.
+Status: proposed, 2026-12-09 (revision 5, after review rounds 1–5). Supersedes [design.md](design.md) §3.6 and the two §7 rows on synchronous storage. Everything else in design.md stands.
 
 The prototype's storage is a synchronous adapter over `node:sqlite`, so that `ts.submit()` could write its outbox row inside the app's own `BEGIN … COMMIT` on a shared connection. That is what `busy()`, `whenIdle`, `whenIdleThen`, `StorageBusyError` and `busyTimeoutMs` exist for. Real apps run Postgres (or MySQL) through Kysely, Prisma, Drizzle, Knex or Lucid. These are all async, often run as several instances, and sometimes come with a job queue. This revision makes storage async, passes the app's transaction explicitly, and makes the outbox and webhook handling correct across instances.
 
@@ -26,9 +26,9 @@ MySQL is out of scope for this revision (§12).
 | `await ts.ready()` is required once at startup. Before it has succeeded, every storage-touching method throws "call await ts.ready() first" | The schema check runs once, outside any app transaction, instead of on whichever call comes first |
 | Locks are native and transaction-scoped. On Postgres, `pg_advisory_xact_lock(class, fnv1a32(key))`, with one class id per lock kind. On SQLite and memory, `lock()` does nothing: library transactions start with `BEGIN IMMEDIATE`, on the one connection | No lock table, and it works inside joined app transactions and under PgBouncer transaction pooling |
 | `submit` takes `item:<entity>:<id>` as its first lock and runs the loader under it | Outbox order (`pos`) then follows the order in which versions were loaded, and so committed |
-| Isolation of joined transactions, checked on Postgres: `submit` accepts only READ COMMITTED; `report`, `appeal` and `recordEnforcement` accept READ COMMITTED or SERIALIZABLE. Library-owned Postgres transactions run at READ COMMITTED, with 3 attempts in total on 40001/40P01 | Under REPEATABLE READ or SERIALIZABLE, the snapshot can be taken before the item lock is granted. The loader then reads the version an earlier submit has since replaced, and sends it last; SERIALIZABLE raises no 40001 for it |
-| Duplicate reports and appeals are refused by unique indexes (`INSERT … ON CONFLICT DO NOTHING`) | A natural key exists. It holds under any interleaving and doesn't abort a joined transaction |
-| On single-connection storages (SQLite, memory), every wait for the connection and every app hook the library calls inside a transaction (its own or a joined one) is bounded by 5 s. Past it, the call rejects with an error naming the cause, and the transaction rolls back | A hook or call that ignores `{ tx }` would otherwise freeze the database forever |
+| Isolation of joined transactions, checked on Postgres: `submit` accepts only READ COMMITTED; `report`, `appeal` and `recordEnforcement` accept READ COMMITTED or SERIALIZABLE; read-only methods accept any level. Each passes its accepted levels as `transaction({ join, isolation })`. Library-owned Postgres transactions run at READ COMMITTED, with 3 attempts in total on 40001/40P01 | Under REPEATABLE READ or SERIALIZABLE, the snapshot can be taken before the item lock is granted. The loader then reads the version an earlier submit has since replaced, and sends it last; SERIALIZABLE raises no 40001 for it |
+| Duplicate reports and appeals are refused by unique indexes (`INSERT … ON CONFLICT DO NOTHING`) | A natural key exists. It holds under any interleaving and doesn't abort a READ COMMITTED joined transaction. Under SERIALIZABLE, a concurrent duplicate can surface as 40001 from `ON CONFLICT DO NOTHING`, which the app retries |
+| On single-connection storages (SQLite, memory), every wait for the connection and every app hook the library calls inside a transaction (its own or a joined one) is bounded by 5 s. Past it, the call rejects with an error naming the cause, and the transaction rolls back. A joined `schedule()` gets the same limit; its timeout is logged and swallowed, and the sweep delivers the row | A hook or call that ignores `{ tx }` would otherwise freeze the database forever |
 | Effects run outside library transactions, as today, at least once, and must be idempotent | A transaction held across app code invites deadlocks and holds locks during the app's I/O |
 | The outbox is ordered by a database-assigned `pos`. A row is claimed with a lease. Claim and record are each fenced by a conditional `UPDATE … RETURNING id` | Per-key order doesn't depend on instance clocks. A crashed instance's rows are re-sent after the lease ends. Delivery stays at least once (R7) |
 | R3 copy serialization is a lock on the body hash, held while the copy is dispatched. On Postgres that is `wh:` in one dispatch transaction that also holds the ledger writes. On SQLite and memory it is an in-process keyed mutex. A copy that gets the lock is processed normally | It adds the least R3 code. The Postgres lock is released by commit or by a dead connection, so it fences itself |
@@ -89,7 +89,10 @@ export interface Storage<Tx = unknown> extends StorageOps {
    * rollback or retry. A `join` that isn't a transaction handle, or has an isolation level the
    * calling method doesn't accept (§1), throws.
    */
-  transaction<R>(fn: (tx: StorageTx) => Promise<R>, opts?: { join?: Tx; retry?: boolean }): Promise<R>;
+  transaction<R>(
+    fn: (tx: StorageTx) => Promise<R>,
+    opts?: { join?: Tx; retry?: boolean; isolation?: readonly ('read committed' | 'repeatable read' | 'serializable')[] },   // isolation: levels a joined tx may have; default any
+  ): Promise<R>;
   migrate(): Promise<string[]>;
   /** Migration ids the database lacks. Throws on prototype tables (§3.2). */
   missingMigrations(): Promise<string[]>;
@@ -330,9 +333,9 @@ The ledger write, after `lock('ref', refKey)`:
 2. Start the dispatch deadline, `webhooks.dispatchMs` (default 60 s).
 3. `lock('wh', hash, { timeoutMs: remaining })` (a `pg_try_advisory_xact_lock` loop, so no session setting outlives it).
 4. Delivery-id dedupe, then insert this delivery's `webhook_events` row.
-5. Pre-check, then HMA banking. Write `banked` on the row.
+5. Pre-check, then HMA banking. Write `banked` on the row. If `addToBank` resolves only after the deadline (it reads media through the app's `read` hook, with no time limit), its `banked` is written in autocommit onto the row step 7 already committed, so that `bankedByFailedAttempt` reuses it on retry.
 6. `savepoint(effects + ledger write)`. The ledger write runs in this transaction under `ref:`. HMA banking (step 5) and effects race the deadline; on expiry they count as an error, and a late effect is harmless (idempotent).
-7. On error or expiry, the savepoint has rolled back. Write `error` on the row, keeping `banked`, and commit, so a retry reuses the banked content (`bankedByFailedAttempt`). On success, write `outcome` and commit.
+7. On error or expiry (rolled back to the savepoint if one was open), write `error` on the row, keeping `banked`, and commit, so a retry reuses the banked content (`bankedByFailedAttempt`). On success, write `outcome` and commit.
 
 The deadline is enforced in the process, not with `idle_in_transaction_session_timeout`: Postgres would end the session with a FATAL while no query runs, and `pg` emits that as an `error` event that nothing listens to on a checked-out client, so the process crashes. A crashed instance's socket closes, which rolls back and releases `wh:`. Everything since step 4 is lost, including `banked`, so Coop's retry banks the content a second time. Today the same happens if the process dies between banking and recording; here the window runs until commit. The cost of this path is one pool connection per in-flight webhook, bounded by the cap and the deadline.
 
@@ -365,7 +368,7 @@ There are three ways to drain the outbox:
 - **Poll (default).** Every instance runs the claim loop every `intervalMs`. Library-owned commits kick it at once.
 - **Manual.** With `intervalMs: false`, nothing runs in the background: a serverless runtime freezes after the response and would leave claimed rows leased. A cron job calls `await ts.drain({ maxMs })` and `await ts.prune()`.
 - **Queue.** `schedule` is called for each new row and after each retryable failure (`runAt: nextAttemptAt`):
-  - In a joined `submit`, `report` or `appeal`, it is called inside the app's transaction with `{ tx }`, wrapped in `t.savepoint()`. A queue on the same database (pg-boss, graphile-worker) can then enqueue in that transaction. If its SQL fails, the savepoint rolls back only the enqueue: otherwise Postgres would abort the app's transaction, and its `COMMIT` would silently roll back the app's write and the outbox row. The error is logged, and the sweep delivers the row.
+  - In a joined `submit`, `report` or `appeal`, it is called inside the app's transaction with `{ tx }`, wrapped in `t.savepoint()`. A queue on the same database (pg-boss, graphile-worker) can then enqueue in that transaction. If its SQL fails, the savepoint rolls back only the enqueue: otherwise Postgres would abort the app's transaction, and its `COMMIT` would silently roll back the app's write and the outbox row. The error is logged, and the sweep delivers the row. On single-connection storages it is also bounded by 5 s; a timeout is logged and swallowed the same way.
   - Otherwise it is called after the library's commit, without `tx`, so a retried transaction can't enqueue twice and a job can't run before its row exists.
   - A job that runs before the app's commit finds nothing and ends. A BullMQ app should delay the job; the sweep catches the rest.
 
@@ -379,7 +382,8 @@ Everything that exists only because Coop sends no delivery or decision id and si
 export interface R3Guard {
   /** Holds the body-hash lock while `run` dispatches (§4.4). */
   /** `tx` is the dispatch transaction on Postgres (webhook row, banked, outcome, error go on it); undefined on SQLite and memory. */
-  serialize(hash: string, run: (tx: StorageTx | undefined, write: LedgerWriter) => Promise<WebhookResult>): Promise<WebhookResult>;
+  /** `signal` fires at the dispatch deadline started in §4.4 step 2. */
+  serialize(hash: string, run: (tx: StorageTx | undefined, write: LedgerWriter, signal: AbortSignal) => Promise<WebhookResult>): Promise<WebhookResult>;
   /** Pure: duplicate body, replay refusal after reversal, "moderator decision stands". Null to proceed. */
   checkAction(event: ModerationEvent, row: WebhookEventRow, ledger: EnforcementRow[], lastSent: OutboxRow | undefined): { outcome: string; refused?: string } | null;
   ignoreScope(event: ModerationEvent, refKey: string, tx?: StorageTx): Promise<{ version: number; next: number } | null>;
@@ -494,7 +498,7 @@ No SQLite driver is added. Every addition needs mark's approval before installin
 - A method, `drain` or `drainKey` called before `ready()` throws "call await ts.ready() first", and no poller runs. `ready()` after a failed check succeeds once the app has migrated. The first call after startup can be `submit(…, { tx })` inside an app transaction on SQLite.
 - On SQLite and memory, `submit`, `report` and `isActive` without `tx` inside an open app transaction reject within the timeout, and the app's transaction still commits.
 - A loader that queries `db` instead of `tx` rejects with the hook error, inside a library transaction and inside a joined app transaction (which rolls back). The database stays usable.
-- A joined duplicate report answers `duplicate` without aborting the app's transaction.
+- A joined duplicate report under READ COMMITTED answers `duplicate` without aborting the app's transaction.
 - `ts.in(tx)` forwards `tx` to every bound method.
 
 **Multi-instance (Postgres only).** Two `TrustSafety` instances on one database. Interleavings are forced with barriers through an injected `testHooks` option (`afterLoad`, `beforeInsert`, `afterClaimRead`, `beforeRecord`, `afterBank`, `afterEffects`, `beforeLedgerTx`); no random latency or sleeps.
@@ -506,6 +510,7 @@ No SQLite driver is added. Every addition needs mark's approval before installin
 - **Copies of one body.**
   - The same body on both instances: the second is processed after the first and answers `duplicate`.
   - The first copy fails after banking: the second copy reuses the banked content.
+  - `addToBank` resolves after the dispatch deadline: its id is written onto the committed row, and the retry reuses it.
   - A different delivery id goes through the ledger.
   - The holder runs in a child process that is killed mid-dispatch: the waiter processes the copy.
   - A hung effect: the dispatch deadline rolls back to the savepoint, records the error, answers 500, and releases `wh:`.
