@@ -11,6 +11,14 @@ const user = (id: string) => ({ entity: 'user', id });
 const itemTypeMissing = { errors: [{ status: 400, title: 'We could not find an Item Type with the given ID', detail: 'T_post' }] };
 const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Holds a send until another one is in flight too, or `alone()` says none will come (for at most
+ * 2 s), so that whether sends overlap doesn't depend on how fast the database claims rows.
+ */
+async function awaitPartner(inFlight: () => number, alone: () => boolean): Promise<void> {
+  for (let i = 0; i < 400 && inFlight() < 2 && !alone(); i++) await tick(5);
+}
+
 function barrier() {
   let open!: () => void;
   let reached!: () => void;
@@ -248,7 +256,8 @@ describe.each(storageFactories)('item sync and delivery on %s', (_name, make) =>
       const sent: string[] = [];
       app.coop.submitReport = async (report: unknown) => {
         most = Math.max(most, ++inFlight);
-        await tick(10);
+        await awaitPartner(() => inFlight, () => sent.length >= 4);
+        await tick(5);
         inFlight--;
         sent.push((report as { reportedItem: { id: string } }).reportedItem.id);
         return { reportId: `coop-${sent.length}` };
@@ -270,6 +279,7 @@ describe.each(storageFactories)('item sync and delivery on %s', (_name, make) =>
       const submitItems = app.coop.submitItems;
       app.coop.submitItems = async (items) => {
         most = Math.max(most, ++inFlight);
+        await awaitPartner(() => inFlight, () => app.coop.calls.length >= 11);
         await tick(5);
         inFlight--;
         return submitItems(items);
@@ -316,7 +326,10 @@ describe.each(storageFactories)('item sync and delivery on %s', (_name, make) =>
 
     it('with 1,000 due items and one report, the report is claimed first', async () => {
       const app = await setup();
-      for (let i = 0; i < 1000; i++) await app.ts.enqueueSync({ entity: 'post', id: `p${i}` });
+      // In batches: 1,000 round trips one after another take seconds on a busy Postgres.
+      for (let i = 0; i < 1000; i += 20) {
+        await Promise.all(Array.from({ length: 20 }, (_, j) => app.ts.enqueueSync({ entity: 'post', id: `p${i + j}` })));
+      }
       await app.ts.report({ reporter: user('u_rep'), target: post, policy: 'spam' });
       expect(await app.ts.deliver({ limit: 1 })).toEqual({ items: 0, reports: 1, appeals: 0 });
     });
