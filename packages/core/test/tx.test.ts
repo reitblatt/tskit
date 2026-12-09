@@ -65,11 +65,14 @@ describe.each(storageFactories)('transactions and { tx } on %s', (name, make) =>
     await expect(appTx((tx) => ts.syncItem(post, { tx } as never))).rejects.toThrow(/syncItem takes no tx/);
   });
 
-  it.runIf(single)('without tx inside an open app transaction, calls reject within waitMs and the app still commits', async () => {
+  it.runIf(single)('without tx inside an open app transaction, calls wait out waitMs, then reject; the app still commits', async () => {
     const { ts, appTx } = await setup();
     await appTx(async (tx) => {
       for (const call of [() => ts.enqueueSync(post), () => ts.report({ reporter: user('u_rep'), target: post, policy: 'spam' }), () => ts.isActive(user('u_rep'))]) {
+        const started = performance.now();
         await expect(call()).rejects.toBeInstanceOf(ConnectionTimeoutError);
+        // Timers may fire a millisecond early; no upper bound, which would depend on the machine's load.
+        expect(performance.now() - started).toBeGreaterThanOrEqual(WAIT - 5);
       }
       await expect(ts.isActive(user('u_rep'))).rejects.toThrow('pass { tx } to ts.isActive()');
       await expect(ts.enqueueSync(post)).rejects.toThrow('pass { tx } to ts.enqueueSync()');
