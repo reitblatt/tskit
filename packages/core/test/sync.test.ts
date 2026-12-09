@@ -1,5 +1,5 @@
 // Item sync, the delivery poller's claims, and Coop's answers (design-storage.md §3, §4, §13).
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { backoffDelay, classifyCoopResponse, CoopRetryableError, type DeliveryTable, type TrustSafetyOptions } from '@tskit/core';
 
@@ -262,6 +262,27 @@ describe.each(storageFactories)('item sync and delivery on %s', (_name, make) =>
       expect(sent).toHaveLength(5);
       expect(most).toBe(2);
       expect(await app.ts.storage.count('reports', { status: 'submitted' })).toBe(5);
+    });
+
+    it('deliver() beside the poller and another deliver() keeps to `concurrency`', async () => {
+      const app = await setup({ delivery: { intervalMs: 5, concurrency: 2 } });
+      let inFlight = 0;
+      let most = 0;
+      const submitItems = app.coop.submitItems;
+      app.coop.submitItems = async (items) => {
+        most = Math.max(most, ++inFlight);
+        await tick(5);
+        inFlight--;
+        return submitItems(items);
+      };
+      for (let i = 0; i < 12; i++) {
+        app.db.posts.set(`p${i}`, { title: 't', body: 'b', author: 'u_author' });
+        await app.ts.enqueueSync({ entity: 'post', id: `p${i}` });
+      }
+      await Promise.all([app.ts.deliver(), app.ts.deliver()]);
+      await vi.waitFor(() => expect(app.coop.calls).toHaveLength(12), { timeout: 30_000, interval: 10 });
+      await app.ts.close();
+      expect(most).toBe(2);
     });
 
     it('a queued ref whose entity is no longer configured is finished as rejected', async () => {

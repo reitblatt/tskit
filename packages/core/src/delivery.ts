@@ -51,6 +51,10 @@ const PICKS = 3;
 export class Delivery {
   readonly #o: Required<Pick<DeliveryOptions, 'concurrency' | 'backoffMs' | 'visibilityMs' | 'now' | 'log'>> & DeliveryOptions;
   readonly #inflight = new Set<Promise<void>>();
+  /** Claims under way (poller and `deliver()` calls): with `#inflight`, what `concurrency` bounds. */
+  #claiming = 0;
+  /** Waiters for a free slot: woken when a claim or a send ends. */
+  #waiters: (() => void)[] = [];
   #filling: Promise<void> | null = null;
   #timer: NodeJS.Timeout | undefined;
   #closing = false;
@@ -75,8 +79,33 @@ export class Delivery {
     this.#fill();
   }
 
-  /** Claims the next due row; undefined when none is due or `PICKS` claims were lost. */
+  #busy(): number {
+    return this.#inflight.size + this.#claiming;
+  }
+
+  #wake(): void {
+    for (const w of this.#waiters.splice(0)) w();
+  }
+
+  /**
+   * Claims the next due row in a slot of its own; undefined when none is due or `PICKS` claims
+   * were lost. A claimed row keeps the slot until `#launch` moves it to `#inflight`.
+   */
   async #claimNext(): Promise<Claimed | undefined> {
+    this.#claiming++;
+    let c: Claimed | undefined;
+    try {
+      c = await this.#pickAndClaim();
+      return c;
+    } finally {
+      if (!c) {
+        this.#claiming--;
+        this.#wake();
+      }
+    }
+  }
+
+  async #pickAndClaim(): Promise<Claimed | undefined> {
     const { storage, now: clock, visibilityMs, testHooks } = this.#o;
     let lost = 0;
     for (const table of ORDER) {
@@ -116,11 +145,17 @@ export class Delivery {
   }
 
   #launch(c: Claimed, then?: () => void): Promise<void> {
-    const p: Promise<void> = this.#send(c).finally(() => {
-      this.#inflight.delete(p);
-      then?.();
-    });
+    let p!: Promise<void>;
+    p = Promise.resolve()
+      .then(() => this.#send(c))
+      .finally(() => {
+        this.#inflight.delete(p);
+        this.#wake();
+        then?.();
+      });
+    // The claim's slot passes to the send.
     this.#inflight.add(p);
+    this.#claiming--;
     return p;
   }
 
@@ -128,7 +163,7 @@ export class Delivery {
   #fill(): void {
     if (this.#filling || this.#closing) return;
     this.#filling = (async () => {
-      while (!this.#closing && this.#inflight.size < this.#o.concurrency) {
+      while (!this.#closing && this.#busy() < this.#o.concurrency) {
         const c = await this.#claimNext();
         if (!c) break;
         this.#launch(c, () => this.#fill());
@@ -142,17 +177,19 @@ export class Delivery {
 
   /**
    * Sends until none is due, `limit` sends were started, or `maxMs` has passed; then stops
-   * claiming and awaits in-flight sends. Returns the sends started per kind.
+   * claiming and awaits in-flight sends. Returns the sends started per kind. Shares `concurrency`
+   * with the poller and other `deliver()` calls in this process.
    */
   async deliver(opts: { limit?: number; maxMs?: number } = {}): Promise<{ items: number; reports: number; appeals: number }> {
     const limit = opts.limit ?? Infinity;
-    const deadline = Date.now() + (opts.maxMs ?? Infinity);
+    const { now } = this.#o;
+    const deadline = now() + (opts.maxMs ?? Infinity);
     const counts = { items: 0, reports: 0, appeals: 0 };
     const mine = new Set<Promise<void>>();
     let started = 0;
-    while (!this.#closing && started < limit && Date.now() < deadline) {
-      if (mine.size >= this.#o.concurrency) {
-        await Promise.race(mine);
+    while (!this.#closing && started < limit && now() < deadline) {
+      if (this.#busy() >= this.#o.concurrency) {
+        await new Promise<void>((r) => this.#waiters.push(r));
         continue;
       }
       const c = await this.#claimNext();
