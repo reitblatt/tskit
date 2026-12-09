@@ -13,11 +13,13 @@
 
 - `server/routes/reporting/submitReport.ts:53`: `const reportId = uuidv1()`; `:275`: `res.status(201).json({ reportId })`; `:290-416`: enqueue afterwards, failures logged ("Failed to enqueue report to manual review queue").
 - Forum example (C4, C5): reports filed before the first queue existed returned 201 and vanished; the outbox can duplicate a report on timeout.
+- Item types are read with `getItemTypeEventuallyConsistent` in `makeItemSubmission.ts`; a miss answers 400 "We could not find an Item Type…", the same status as a malformed payload.
 - Photos example (G8): resubmitting an item re-runs rules and re-fires actions.
 
 ## Proposed fix
 
 - Enqueue (or at least persist durably) before responding. Return 201 only after the job is in a queue; return 503 for a transient failure and 422 for "no queue can take this report", so clients retry or fix configuration.
+- Give "item type not found" on `/items/async`, `/report` and `/report/appeal` a distinct, documented error code (or answer 503 while the item-type cache hasn't caught up). Item types are read from an eventually consistent cache, so this 400 is transient right after a config change; clients today match the message text to tell it from a payload Coop will never accept.
 - Accept an `Idempotency-Key` header (or a client `reportId` field) on `/report`, `/report/appeal` and `/items/async`. Store key → response for 24 h per org (Redis is enough); a repeat with the same key and body returns the stored response without side effects, a repeat with a different body returns 409.
 
 ## Why it matters for SDK integrations
