@@ -38,7 +38,8 @@ export const syncToCoop = (boss, tx, ref) =>
 
 /** The worker: loads the item's current version and sends it. A throw retries the job. */
 export const workSyncQueue = (boss, ts) =>
-  boss.work(SYNC_QUEUE, async ([job]) => {
+  // pg-boss's shortest poll: a new item reaches Coop soon after the write that queued it.
+  boss.work(SYNC_QUEUE, { pollingIntervalSeconds: 0.5 }, async ([job]) => {
     await ts.syncItem(ts.ref(job.data.entity, job.data.id));
   });
 
