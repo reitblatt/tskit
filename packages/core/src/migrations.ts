@@ -1,5 +1,5 @@
-/** Column types; `iso` is text in time order, `identity` the database-assigned `outbox.pos`. */
-export type ColumnType = 'text' | 'iso' | 'json' | 'int' | 'bigint' | 'bool' | 'identity';
+/** Column types; `iso` is text in time order. */
+export type ColumnType = 'text' | 'iso' | 'json' | 'int' | 'bigint' | 'bool';
 
 export interface Column {
   /** snake_case column name. */
@@ -10,7 +10,7 @@ export interface Column {
 }
 
 export type Step =
-  | { op: 'createTable'; table: string; columns: Column[] }
+  | { op: 'createTable'; table: string; columns: Column[]; primaryKey?: string }
   | { op: 'addColumn'; table: string; column: Column }
   | { op: 'dropColumn'; table: string; column: string }
   | { op: 'createIndex'; table: string; name: string; columns: string[]; unique?: boolean; where?: string }
@@ -33,7 +33,13 @@ function columns(spec: Record<string, string>): Column[] {
   });
 }
 
-export const createTable = (table: string, spec: Record<string, string>): Step => ({ op: 'createTable', table, columns: columns(spec) });
+/** Primary key `id` unless `primaryKey` names another column. */
+export const createTable = (table: string, spec: Record<string, string>, opts: { primaryKey?: string } = {}): Step => ({
+  op: 'createTable',
+  table,
+  columns: columns(spec),
+  ...(opts.primaryKey ? { primaryKey: opts.primaryKey } : {}),
+});
 export const addColumn = (table: string, name: string, spec: string): Step => ({ op: 'addColumn', table, column: columns({ [name]: spec })[0]! });
 export const dropColumn = (table: string, column: string): Step => ({ op: 'dropColumn', table, column });
 export const createIndex = (table: string, cols: string[], opts: { unique?: boolean; where?: string; name?: string } = {}): Step => ({
@@ -51,15 +57,15 @@ export const MIGRATIONS: Migration[] = [
   {
     id: '0001_init',
     steps: [
-      createTable('outbox', {
-        id: 'text', pos: 'identity', seq: 'bigint', kind: 'text', order_key: 'text', ref_id: 'text?', payload: 'json', status: 'text',
-        attempts: 'int', next_attempt_at: 'bigint', lease_until: 'bigint=0', claim_token: 'text?', last_error: 'text?',
-        created_at: 'iso', delivered_at: 'iso?', by_effect: 'bool',
-      }),
-      createIndex('outbox', ['pos'], { unique: true }),
-      createIndex('outbox', ['order_key', 'pos'], { where: "status = 'pending'", name: 'pending_order_key_pos' }),
-      createIndex('outbox', ['status', 'next_attempt_at']),
-      createIndex('outbox', ['status', 'delivered_at']),
+      createTable(
+        'items',
+        {
+          ref: 'text', sent_version: 'text?', sent_seq: 'bigint?', queued_gen: 'bigint=0', done_gen: 'bigint=0', rejected_at: 'iso?', updated_at: 'iso',
+          next_attempt_at: 'bigint=0', claimed_until: 'bigint?', attempts: 'int=0', last_error: 'text?',
+        },
+        { primaryKey: 'ref' },
+      ),
+      createIndex('items', ['next_attempt_at'], { where: 'queued_gen > done_gen', name: 'due' }),
       createTable('webhook_events', {
         id: 'text', event_id: 'text', hash: 'text', delivery_id: 'text?', kind: 'text', ref: 'text?', body: 'text', signature: 'text?',
         received_at: 'bigint', processed_at: 'bigint?', outcome: 'text?', error: 'text?', banked: 'json?',
@@ -77,12 +83,18 @@ export const MIGRATIONS: Migration[] = [
       createIndex('enforcements', ['subject']),
       createTable('reports', {
         id: 'text', reporter: 'text', target: 'text', policy: 'text', details: 'text', status: 'text', coop_report_id: 'text?',
-        resolution: 'text?', created_at: 'iso', resolved_at: 'iso?',
+        resolution: 'text?', created_at: 'iso', resolved_at: 'iso?', payload: 'json',
+        next_attempt_at: 'bigint', claimed_until: 'bigint?', attempts: 'int=0', last_error: 'text?',
       }),
+      createIndex('reports', ['next_attempt_at'], { where: "status = 'pending'", name: 'due' }),
       createIndex('reports', ['reporter', 'created_at']),
       createIndex('reports', ['target', 'status']),
       createIndex('reports', ['reporter', 'target'], { unique: true, where: "status IN ('pending', 'submitted')", name: 'open_reporter_target' }),
-      createTable('appeals', { id: 'text', enforcement_id: 'text', user_id: 'text', reason: 'text', status: 'text', created_at: 'iso', decided_at: 'iso?' }),
+      createTable('appeals', {
+        id: 'text', enforcement_id: 'text', user_id: 'text', reason: 'text', status: 'text', created_at: 'iso', decided_at: 'iso?', payload: 'json',
+        coop_appeal_id: 'text?', next_attempt_at: 'bigint', claimed_until: 'bigint?', attempts: 'int=0', last_error: 'text?',
+      }),
+      createIndex('appeals', ['next_attempt_at'], { where: "status = 'pending'", name: 'due' }),
       createIndex('appeals', ['enforcement_id'], { unique: true }),
       createIndex('appeals', ['user_id']),
       createTable('notifications', {
@@ -118,11 +130,10 @@ export function namer(n: Naming) {
 
 function sqlType(dialect: SqlDialect, c: Column): string {
   if (dialect === 'postgres') {
-    const t = { text: 'text', json: 'text', iso: 'text COLLATE "C"', int: 'integer', bigint: 'bigint', bool: 'boolean', identity: 'bigint GENERATED ALWAYS AS IDENTITY' }[c.type];
+    const t = { text: 'text', json: 'text', iso: 'text COLLATE "C"', int: 'integer', bigint: 'bigint', bool: 'boolean' }[c.type];
     const def = c.default === undefined ? '' : ` DEFAULT ${typeof c.default === 'string' ? `'${c.default.replace(/'/g, "''")}'` : String(c.default)}`;
     return `${t}${c.nullable ? '' : ' NOT NULL'}${def}`;
   }
-  if (c.type === 'identity') return 'INTEGER PRIMARY KEY AUTOINCREMENT';
   const t = c.type === 'int' || c.type === 'bigint' || c.type === 'bool' ? 'INTEGER' : 'TEXT';
   const v = c.default === true ? 1 : c.default === false ? 0 : c.default;
   const def = v === undefined ? '' : ` DEFAULT ${typeof v === 'string' ? `'${v.replace(/'/g, "''")}'` : String(v)}`;
@@ -154,9 +165,8 @@ export function compileMigrations(n: Naming, migrations: Migration[] = MIGRATION
     for (const s of m.steps) {
       switch (s.op) {
         case 'createTable': {
-          const identity = n.dialect === 'sqlite' && s.columns.some((c) => c.type === 'identity');
-          const cols = s.columns.map((c) => `${quoteIdent(c.name)} ${c.name === 'id' && identity ? 'TEXT NOT NULL UNIQUE' : sqlType(n.dialect, c)}`);
-          if (!identity) cols.push('PRIMARY KEY (id)');
+          const cols = s.columns.map((c) => `${quoteIdent(c.name)} ${sqlType(n.dialect, c)}`);
+          cols.push(`PRIMARY KEY (${quoteIdent(s.primaryKey ?? 'id')})`);
           sql.push(`CREATE TABLE ${names.qualify(s.table)} (${cols.join(', ')})`);
           break;
         }
@@ -200,6 +210,18 @@ export function migrationsSql(n: Naming & { since?: string }, migrations: Migrat
   if (n.since && from === 0) throw new Error(`unknown migration ${n.since}`);
   const body = compiled.slice(from).map((m) => `-- ${m.id}\n${m.sql.map((s) => `${s};`).join('\n')}`);
   return `${[`-- tskit schema (${n.dialect})`, ...preambleSql(n).map((s) => `${s};`), ...body].join('\n')}\n`;
+}
+
+/** What `tskit migrations sql --out <dir>` writes: one file per migration after `since`, each with the preamble. */
+export function migrationFiles(n: Naming & { since?: string }, migrations: Migration[] = MIGRATIONS): { name: string; sql: string }[] {
+  const compiled = compileMigrations(n, migrations);
+  const from = n.since ? compiled.findIndex((m) => m.id === n.since) + 1 : 0;
+  if (n.since && from === 0) throw new Error(`unknown migration ${n.since}`);
+  const preamble = preambleSql(n).map((s) => `${s};`);
+  return compiled.slice(from).map((m) => ({
+    name: `tskit_${m.id}.sql`,
+    sql: `${[`-- tskit ${m.id} (${n.dialect})`, ...preamble, ...m.sql.map((s) => `${s};`)].join('\n')}\n`,
+  }));
 }
 
 const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());

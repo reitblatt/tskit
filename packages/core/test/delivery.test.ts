@@ -2,7 +2,7 @@
 // library writes on a shared connection.
 import { describe, expect, it } from 'vitest';
 
-import { ConfigError, type EffectHandler, memoryStorage, Outbox, TsError } from '@tskit/core';
+import { ConfigError, Delivery, type EffectHandler, memoryStorage, TsError } from '@tskit/core';
 
 import { storages } from '../../kysely/test/storages.js';
 import { actionBody, type App, config as harnessConfig, coopError, deliver, makeApp, signBody } from './harness.js';
@@ -32,14 +32,13 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
   const setup = async (overrides = {}) => makeApp({ storage: await makeStorage(), overrides });
 
   async function submitted(app: App, ref: { entity: string; id: string }) {
-    await app.ts.submit(ref);
-    await app.ts.outbox.drain();
+    expect(await app.ts.syncItem(ref)).toEqual({ status: 'sent' });
   }
 
   async function appealAccepted(app: App, item: { id: string; typeId: string }, effect: string) {
     const enf = (await app.ts.enforcementsFor(user('u_author'))).find((e) => e.effect === effect && !e.reversedAt)!;
     const appeal = await app.ts.appeal({ user: user('u_author'), enforcementId: enf.id, reason: 'please' });
-    await app.ts.outbox.drain();
+    await app.ts.deliver();
     expect((await deliver(app.ts, appealBody(appeal.id, item))).body.outcome).toMatch(/^appeal accepted/);
   }
 
@@ -90,20 +89,23 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
         return submitItems(input);
       };
       app.db.posts.get('p_1')!.body = 'free-crypto-giveaway';
-      await app.ts.submit(postRef);
-      const drained = app.ts.outbox.drain();
+      const synced = app.ts.syncItem(postRef);
       await sleep(5);
       expect((await deliver(app.ts, actionBody({ effect: 'remove', item: post, rule: 'Scam phrase' }))).body.outcome).toBe('applied remove');
       release();
-      await drained;
+      await synced;
     });
 
-    it("an Ignore on the user holds back strike actions from posts Coop had before it, not from later ones", async () => {
+    it("an Ignore on the user holds back strike actions from post versions Coop had before it, not from later ones", async () => {
       const app = await setup();
       await submitted(app, postRef);
       await deliver(app.ts, ignoreBody({ id: 'u_author', typeId: 'T_user' }));
       const strikes = actionBody({ effect: 'suspend', item: post, rule: 'Strikes' });
       expect((await deliver(app.ts, strikes)).body.outcome).toBe('ignored: moderator decision stands');
+      // A resend of the same version is not a newer one.
+      await submitted(app, postRef);
+      expect((await deliver(app.ts, strikes)).body.outcome).toBe('ignored: moderator decision stands');
+      app.db.posts.get('p_1')!.body = 'buy now, really';
       await submitted(app, postRef);
       expect((await deliver(app.ts, strikes)).body.outcome).toBe('applied suspend');
       expect(app.db.users.get('u_author')!.suspended).toBe(true);
@@ -128,7 +130,7 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
         Object.assign(app.db.posts.get('p_1')!, { createdAt });
         await submitted(app, postRef);
         await app.ts.report({ reporter: user('u_rep'), target: postRef, policy: 'spam' });
-        await app.ts.outbox.drain();
+        await app.ts.deliver();
         // Coop stores the datetime as toISOString() and sends that back.
         const ignore = ignoreBody(post, { ...coopData.T_post, createdAt: '2026-12-01T10:00:00.000Z' });
         expect((await deliver(app.ts, ignore)).body.outcome).toBe('dismissed; resolved 1 report(s)');
@@ -157,17 +159,16 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       expect((await app.ts.status(photoRef)).state).toBe('held');
     });
 
-    it('a version Coop rejected is not the latest version: a genuine Ignore on the one before is a full dismiss', async () => {
+    it('degradation: a version Coop rejected counts as sent, so a genuine Ignore on the one before is stale', async () => {
       const app = await setup();
       await submitted(app, photoRef);
       app.db.photos.get('ph_1')!.caption = 'edited';
       app.coop.failWith = coopError(400);
-      await submitted(app, photoRef);
+      expect(await app.ts.syncItem(photoRef)).toMatchObject({ status: 'rejected' });
       app.coop.failWith = null;
-      expect(await app.ts.outbox.parked()).toHaveLength(1);
       await deliver(app.ts, actionBody({ effect: 'hold', item: photo, rule: 'Caption terms' }));
-      expect((await deliver(app.ts, coopIgnore('sunset', 'a'))).body.outcome).toBe('dismissed; resolved 0 report(s); lifted 1 hold(s)');
-      expect((await app.ts.status(photoRef)).state).toBe('published');
+      expect((await deliver(app.ts, coopIgnore('sunset', 'a'))).body.outcome).toBe('dismissed an older version; resolved 0 report(s)');
+      expect((await app.ts.status(photoRef)).state).toBe('held');
     });
 
     it("a late Ignore about an older version leaves the gate hold of the version after it", async () => {
@@ -181,17 +182,17 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       expect((await app.ts.status(photoRef)).state).toBe('held');
     });
 
-    it("a late Ignore about an older version lifts that version's own gate hold", async () => {
+    it("degradation: a late Ignore about an older version leaves even that version's own gate hold", async () => {
       const app = await setup();
       await app.ts.recordEnforcement({ ref: photoRef, effect: 'gate:hold', state: 'held', by: 'gate' });
       await submitted(app, photoRef);
       app.db.photos.get('ph_1')!.caption = 'edited';
       await submitted(app, photoRef);
-      expect((await deliver(app.ts, coopIgnore('sunset', 'a'))).body.outcome).toBe('dismissed an older version; resolved 0 report(s); lifted 1 hold(s)');
-      expect((await app.ts.status(photoRef)).state).toBe('published');
+      expect((await deliver(app.ts, coopIgnore('sunset', 'a'))).body.outcome).toBe('dismissed an older version; resolved 0 report(s)');
+      expect((await app.ts.status(photoRef)).state).toBe('held');
     });
 
-    it('a late Ignore about the first of three versions leaves a hold placed on the second', async () => {
+    it('degradation: a late Ignore about the first of three versions also lifts a hold placed on the second', async () => {
       const app = await setup();
       await submitted(app, photoRef);
       app.db.photos.get('ph_1')!.caption = 'second';
@@ -199,54 +200,87 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       await deliver(app.ts, actionBody({ effect: 'hold', item: photo, rule: 'Caption terms' }));
       app.db.photos.get('ph_1')!.caption = 'third';
       await submitted(app, photoRef);
-      expect((await deliver(app.ts, coopIgnore('sunset', 'a'))).body.outcome).toBe('dismissed an older version; resolved 0 report(s)');
-      expect((await app.ts.status(photoRef)).state).toBe('held');
+      // The stale scope is "before the latest version", not "before the version after the Ignore's".
+      expect((await deliver(app.ts, coopIgnore('sunset', 'a'))).body.outcome).toBe('dismissed an older version; resolved 0 report(s); lifted 1 hold(s)');
+      expect((await app.ts.status(photoRef)).state).toBe('published');
     });
 
-    it("a version an effect submitted (a suspension) doesn't make a moderator's Ignore look stale", async () => {
-      const userRef = user('u_author');
-      const withSuspended = { ...harnessConfig, entities: { ...harnessConfig.entities, user: { kind: 'user' as const, fields: { username: 'string!', suspended: 'boolean' } } } };
+    it('degradation: an item with no sync row, or one never sent, reads as current and as never submitted', async () => {
+      const app = await setup();
+      // No row at all.
+      await deliver(app.ts, actionBody({ effect: 'hold', item: photo, rule: 'Caption terms' }));
+      expect((await deliver(app.ts, coopIgnore('anything', 'a'))).body.outcome).toBe('dismissed; resolved 0 report(s); lifted 1 hold(s)');
+      // A backfilled row that was never sent: still current, and the dismiss stands against rules
+      // as for an item never submitted (sent_seq 0).
+      await app.ts.enqueueSync(postRef);
+      expect(await app.ts.syncStatus(postRef)).toEqual({ pending: true, lastError: null, rejectedAt: null });
+      expect((await deliver(app.ts, ignoreBody(post, { ...coopData.T_post, title: 'other' }))).body.outcome).toBe('dismissed; resolved 0 report(s)');
+      expect((await deliver(app.ts, actionBody({ effect: 'remove', item: post, rule: 'Scam phrase' }))).body.outcome).toBe('ignored: moderator decision stands');
+      // A row a `gone` sync left behind.
+      app.db.comments.delete('c_1');
+      expect(await app.ts.syncItem({ entity: 'comment', id: 'c_1' })).toEqual({ status: 'gone' });
+      expect(await app.ts.storage.get('items', 'comment:c_1')).toMatchObject({ sentVersion: null, sentSeq: null });
+      const comment = { id: 'c_1', typeId: 'T_comment' };
+      expect((await deliver(app.ts, ignoreBody(comment, { body: 'whatever' }))).body.outcome).toBe('dismissed; resolved 0 report(s)');
+    });
+
+    it('degradation: a version is dated by its sync, so an Ignore between an edit and its sync is a full dismiss', async () => {
+      const app = await setup();
+      await submitted(app, photoRef);
+      await app.ts.report({ reporter: user('u_rep'), target: photoRef, policy: 'spam' });
+      await app.ts.deliver();
+      await deliver(app.ts, actionBody({ effect: 'hold', item: photo, rule: 'Caption terms' }));
+      // Edited and enqueued, not synced yet: Coop hasn't seen the edit, and neither has R3.
+      app.db.photos.get('ph_1')!.caption = 'cheap pills';
+      await app.ts.enqueueSync(photoRef);
+      expect((await deliver(app.ts, coopIgnore('sunset', 'a'))).body.outcome).toBe('dismissed; resolved 1 report(s); lifted 1 hold(s)');
+    });
+
+    /** The harness app with a `suspended` user field that the suspend effect writes and syncs, like the forum. */
+    async function withSuspendedField(unversioned?: string[]) {
+      const user = { kind: 'user' as const, fields: { username: 'string!', suspended: 'boolean' }, ...(unversioned ? { unversioned } : {}) };
       const app: App = await setup({
-        config: withSuspended,
+        config: { ...harnessConfig, entities: { ...harnessConfig.entities, user } },
         effects: effects([], {
-          // Like the forum: the effect records the suspension and re-submits the user.
           suspend: async (c) => {
             app.db.users.get(c.ref.id)!.suspended = true;
-            await c.ts.submit(c.ref);
+            await c.ts.enqueueSync(c.ref);
           },
         }),
       });
       const refused: string[] = [];
       app.ts.on('webhook.refused', (e) => void refused.push(e.reason));
-      await submitted(app, userRef);
+      return { app, refused };
+    }
+
+    it("an unversioned field an effect changes (a suspension) doesn't make a moderator's Ignore look stale", async () => {
+      const { app, refused } = await withSuspendedField(['suspended']);
+      await submitted(app, user('u_author'));
       await deliver(app.ts, actionBody({ effect: 'suspend', item: { id: 'u_author', typeId: 'T_user' }, moderator: true }));
-      await app.ts.outbox.drain();
-      expect((await app.ts.storage.find('outbox', { orderKey: 'item:user:u_author' })).map((r) => Boolean(r.byEffect))).toEqual([false, true]);
+      expect(await app.ts.deliver()).toMatchObject({ items: 1 });
+      expect(app.coop.calls.at(-1)).toMatchObject({ kind: 'item', payload: { items: [{ data: { username: 'author', suspended: true } }] } });
       // A job on the user opened before the suspension, ignored after it.
       expect((await deliver(app.ts, ignoreBody({ id: 'u_author', typeId: 'T_user' }))).body.outcome).toBe('dismissed; resolved 0 report(s)');
       expect(refused).toEqual([]);
     });
 
-    it('an Ignore about a version an effect submitted (a report on a suspended user) is a full dismiss', async () => {
-      const userRef = user('u_author');
-      const withSuspended = { ...harnessConfig, entities: { ...harnessConfig.entities, user: { kind: 'user' as const, fields: { username: 'string!', suspended: 'boolean' } } } };
-      const app: App = await setup({
-        config: withSuspended,
-        effects: effects([], {
-          suspend: async (c) => {
-            app.db.users.get(c.ref.id)!.suspended = true;
-            await c.ts.submit(c.ref);
-          },
-        }),
-      });
-      const refused: string[] = [];
-      app.ts.on('webhook.refused', (e) => void refused.push(e.reason));
-      await submitted(app, userRef);
+    it('degradation: a version an effect made counts as newer unless its fields are unversioned', async () => {
+      const { app, refused } = await withSuspendedField();
+      await submitted(app, user('u_author'));
       await deliver(app.ts, actionBody({ effect: 'suspend', item: { id: 'u_author', typeId: 'T_user' }, moderator: true }));
-      await app.ts.outbox.drain();
-      await app.ts.report({ reporter: user('u_rep'), target: userRef, policy: 'spam' });
-      await app.ts.outbox.drain();
-      // Coop's job is about the suspended user, as the effect submitted it.
+      await app.ts.deliver();
+      expect((await deliver(app.ts, ignoreBody({ id: 'u_author', typeId: 'T_user' }))).body.outcome).toBe('dismissed an older version; resolved 0 report(s)');
+      expect(refused).toHaveLength(1);
+    });
+
+    it('an Ignore about a version an effect synced (a report on a suspended user) is a full dismiss', async () => {
+      const { app, refused } = await withSuspendedField();
+      await submitted(app, user('u_author'));
+      await deliver(app.ts, actionBody({ effect: 'suspend', item: { id: 'u_author', typeId: 'T_user' }, moderator: true }));
+      await app.ts.deliver();
+      await app.ts.report({ reporter: user('u_rep'), target: user('u_author'), policy: 'spam' });
+      await app.ts.deliver();
+      // Coop's job is about the suspended user, as the effect synced it.
       const ignore = ignoreBody({ id: 'u_author', typeId: 'T_user' }, { username: 'author', suspended: true });
       expect((await deliver(app.ts, ignore)).body.outcome).toBe('dismissed; resolved 1 report(s)');
       expect(refused).toEqual([]);
@@ -299,7 +333,7 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       await deliver(app.ts, actionBody({ effect: 'hold', item: photo, rule: 'Caption terms' }));
       await sleep(2);
       await app.ts.report({ reporter: user('u_rep'), target: photoRef, policy: 'spam' });
-      await app.ts.outbox.drain();
+      await app.ts.deliver();
       expect((await deliver(app.ts, ignore)).body.outcome).toBe('dismissed an older version; resolved 0 report(s)');
       expect(await app.ts.status(photoRef)).toMatchObject({ state: 'held' });
       expect((await app.ts.reportsBy(user('u_rep')))[0]).toMatchObject({ status: 'submitted' });
@@ -313,7 +347,7 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       await submitted(app, photoRef);
       await deliver(app.ts, actionBody({ effect: 'hold', item: photo, rule: 'Caption terms' }));
       await app.ts.report({ reporter: user('u_rep'), target: photoRef, policy: 'spam' });
-      await app.ts.outbox.drain();
+      await app.ts.deliver();
       await sleep(2);
       app.db.photos.get('ph_1')!.caption = 'sunset, edited';
       await submitted(app, photoRef);
@@ -326,10 +360,10 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
     it('a second Ignore on an unchanged item (byte-identical body) resolves the second report too', async () => {
       const app = await setup();
       await app.ts.report({ reporter: user('u_rep'), target: postRef, policy: 'spam' });
-      await app.ts.outbox.drain();
+      await app.ts.deliver();
       expect((await deliver(app.ts, ignoreBody(post))).body.outcome).toBe('dismissed; resolved 1 report(s)');
       await app.ts.report({ reporter: user('u_rep2'), target: postRef, policy: 'spam' });
-      await app.ts.outbox.drain();
+      await app.ts.deliver();
       expect((await deliver(app.ts, ignoreBody(post))).body).toMatchObject({ outcome: 'dismissed; resolved 1 report(s)' });
       expect((await app.ts.reportsBy(user('u_rep2')))[0]).toMatchObject({ status: 'resolved', statusLabel: 'No violation found' });
     });
@@ -413,13 +447,13 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
     it('Coop-Delivery-Id: a retry of a processed delivery is a duplicate; other deliveries of the same body are not', async () => {
       const app = await setup();
       await app.ts.report({ reporter: user('u_rep'), target: postRef, policy: 'spam' });
-      await app.ts.outbox.drain();
+      await app.ts.deliver();
       const body = ignoreBody(post);
       const send = (deliveryId: string) => app.ts.handleWebhook({ rawBody: Buffer.from(body), signature: signBody(body), deliveryId });
       expect((await send('d-1')).body).toMatchObject({ outcome: 'dismissed; resolved 1 report(s)', eventId: 'd-1' });
       expect((await send('d-1')).body).toMatchObject({ duplicate: true, eventId: 'd-1' });
       await app.ts.report({ reporter: user('u_rep2'), target: postRef, policy: 'spam' });
-      await app.ts.outbox.drain();
+      await app.ts.deliver();
       expect((await send('d-2')).body.outcome).toBe('dismissed; resolved 1 report(s)');
       expect((await app.ts.webhookEvents()).map((e) => e.deliveryId).sort()).toEqual(['d-1', 'd-2']);
     });
@@ -591,23 +625,20 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       const target = { entity: 'comment', id: 'c_2' };
       const reports = await Promise.all([1, 2].map(() => code(app.ts.report({ reporter: user('u_rep'), target, policy: 'spam' }))));
       expect(reports.sort()).toEqual(['duplicate', 'ok']);
-      await app.ts.outbox.drain();
+      await app.ts.deliver();
       expect(app.coop.calls.map((c) => c.kind).sort()).toEqual(['appeal', 'report']);
     });
   });
 
   describe('retention', () => {
-    it('prunes old webhook deliveries and delivered outbox rows, and keeps the rest', async () => {
+    it('prunes old webhook deliveries, and keeps the ledger and item rows', async () => {
       const app = await setup();
       await deliver(app.ts, actionBody({ effect: 'warn', item: post, moderator: true }));
       await submitted(app, postRef);
-      app.coop.failWith = new Error('down');
-      await app.ts.submit({ entity: 'comment', id: 'c_1' });
-      await app.ts.outbox.drain();
-      expect(await app.ts.prune()).toEqual({ webhookEvents: 0, outbox: 0 });
-      expect(await app.ts.prune(Date.now() + 8 * 24 * 3600_000)).toEqual({ webhookEvents: 1, outbox: 1 });
+      expect(await app.ts.prune()).toEqual({ webhookEvents: 0 });
+      expect(await app.ts.prune(Date.now() + 8 * 24 * 3600_000)).toEqual({ webhookEvents: 1 });
       expect(await app.ts.webhookEvents()).toEqual([]);
-      expect(await app.ts.outbox.parked()).toHaveLength(1);
+      expect(await app.ts.syncStatus(postRef)).toMatchObject({ pending: false });
       expect(await app.ts.enforcementsFor(user('u_author'))).toHaveLength(1);
     });
   });
@@ -618,15 +649,17 @@ describe('construction', () => {
     await expect(makeApp({ overrides: { canReport: undefined as never } })).rejects.toThrow(ConfigError);
   });
 
-  it('refuses the removed busyTimeoutMs and outbox.autoStart options', async () => {
+  it('refuses the removed busyTimeoutMs and outbox options', async () => {
     await expect(makeApp({ overrides: { busyTimeoutMs: 5000 } as never })).rejects.toThrow(/busyTimeoutMs is gone/);
-    await expect(makeApp({ overrides: { outbox: { autoStart: false } } as never })).rejects.toThrow(/outbox.intervalMs: false/);
+    await expect(makeApp({ overrides: { outbox: { intervalMs: false } } as never })).rejects.toThrow(/outbox is gone/);
   });
 
-  it('refuses a lease shorter than twice the Coop client timeout', async () => {
-    await expect(makeApp({ overrides: { outbox: { leaseMs: 39_999 } } })).rejects.toThrow(ConfigError);
-    expect(() => new Outbox({ storage: memoryStorage(), send: async () => ({}), leaseMs: 1000 })).toThrow(RangeError);
-    await expect(makeApp({ overrides: { outbox: { leaseMs: 40_000 } } })).resolves.toBeTruthy();
+  it('refuses a claim shorter than twice the Coop client timeout, and a concurrency below 1', async () => {
+    await expect(makeApp({ overrides: { delivery: { visibilityMs: 39_999 } } })).rejects.toThrow(ConfigError);
+    await expect(makeApp({ overrides: { delivery: { concurrency: 0 } } })).rejects.toThrow(ConfigError);
+    const send = { items: async () => {}, reports: async () => {}, appeals: async () => {} };
+    expect(() => new Delivery({ storage: memoryStorage(), send, visibilityMs: 1000 })).toThrow(RangeError);
+    await expect(makeApp({ overrides: { delivery: { intervalMs: false, visibilityMs: 40_000 } } })).resolves.toBeTruthy();
   });
 
   it('refuses undo, then and gate release names with no effect handler', async () => {

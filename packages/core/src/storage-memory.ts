@@ -2,8 +2,9 @@ import { schemaOf } from './migrations.js';
 import {
   type Cond,
   ConnectionTimeoutError,
+  type DeliveryTable,
   type FindOptions,
-  type OutboxRow,
+  primaryKey,
   type Storage,
   type StorageOps,
   type StorageTx,
@@ -14,11 +15,10 @@ import {
 } from './storage.js';
 
 type Row = Record<string, unknown>;
-type Data = { tables: Record<string, Map<string, Row>>; pos: number };
+type Data = { tables: Record<string, Map<string, Row>> };
 
 /** Unique indexes, enforced as in SQL: a key with a `null` (or a row outside `where`) never conflicts. */
 const UNIQUE: Partial<Record<TableName, { columns: string[]; where?: (r: Row) => boolean }[]>> = {
-  outbox: [{ columns: ['pos'] }],
   reports: [{ columns: ['reporter', 'target'], where: (r) => r.status === 'pending' || r.status === 'submitted' }],
   appeals: [{ columns: ['enforcementId'] }],
 };
@@ -30,6 +30,7 @@ function matches(row: Row, where: Row): boolean {
     if (cond && typeof cond === 'object' && !Array.isArray(cond)) {
       const c = cond as Exclude<Cond<never>, null>;
       if (v == null) return false;
+      if ('notNull' in c) return true;
       if ('in' in c) return (c.in as readonly unknown[]).includes(v);
       if ('lt' in c) return (v as number) < (c.lt as number);
       if ('lte' in c) return (v as number) <= (c.lte as number);
@@ -48,7 +49,18 @@ function matches(row: Row, where: Row): boolean {
 export function memoryStorage(opts: { waitMs?: number } = {}): Storage {
   const waitMs = opts.waitMs ?? 5_000;
   const schema = schemaOf();
-  const fresh = (): Data => ({ tables: Object.fromEntries([...schema.keys()].map((t) => [t, new Map<string, Row>()])), pos: 0 });
+  const fresh = (): Data => ({ tables: Object.fromEntries([...schema.keys()].map((t) => [t, new Map<string, Row>()])) });
+  /** Column defaults, as the migrations declare them. */
+  const DEFAULTS: Record<string, Row> = {
+    items: { sentVersion: null, sentSeq: null, queuedGen: 0, doneGen: 0, rejectedAt: null, nextAttemptAt: 0, claimedUntil: null, attempts: 0, lastError: null },
+  };
+  const isDue: Record<DeliveryTable, (r: Row) => boolean> = {
+    items: (r) => (r.queuedGen as number) > (r.doneGen as number),
+    reports: (r) => r.status === 'pending',
+    appeals: (r) => r.status === 'pending',
+  };
+  const claimable = (t: DeliveryTable, r: Row, now: number) =>
+    isDue[t](r) && (r.nextAttemptAt as number) <= now && (r.claimedUntil == null || (r.claimedUntil as number) <= now);
   let data = fresh();
   const clone = <T>(v: T): T => structuredClone(v);
   const handles = new WeakSet<object>();
@@ -78,11 +90,11 @@ export function memoryStorage(opts: { waitMs?: number } = {}): Storage {
     const table = (t: TableName) => get().tables[t]!;
     return {
       async insert(t, row, o) {
-        const r = clone(row) as Row;
+        const r = { ...DEFAULTS[t], ...(clone(row) as unknown as Row) };
         for (const [k, v] of Object.entries(r)) if (v === undefined) r[k] = null;
-        if (t === 'outbox') r.pos = get().pos + 1;
+        const key = r[primaryKey(t)] as string;
         const conflict =
-          table(t).has(r.id as string) ||
+          table(t).has(key) ||
           (UNIQUE[t] ?? []).some(
             ({ columns, where }) =>
               (!where || where(r)) &&
@@ -93,8 +105,7 @@ export function memoryStorage(opts: { waitMs?: number } = {}): Storage {
           if (o?.onConflict === 'nothing') return false;
           throw new Error(`${t}: duplicate key for ${String(r.id)}`);
         }
-        if (t === 'outbox') get().pos = r.pos as number;
-        table(t).set(r.id as string, r);
+        table(t).set(key, r);
         return true;
       },
       async get(t, id) {
@@ -121,7 +132,7 @@ export function memoryStorage(opts: { waitMs?: number } = {}): Storage {
         for (const r of table(t).values()) {
           if (!matches(r, where as Row)) continue;
           for (const [k, v] of Object.entries(clone(patch) as Row)) if (v !== undefined) r[k] = v;
-          ids.push(r.id as string);
+          ids.push(r[primaryKey(t)] as string);
         }
         return ids;
       },
@@ -137,16 +148,40 @@ export function memoryStorage(opts: { waitMs?: number } = {}): Storage {
         }
         return n;
       },
-      async dueOutboxHeads(now, limit, key) {
-        const pending = [...table('outbox').values()].filter((r) => r.status === 'pending').sort((a, b) => (a.pos as number) - (b.pos as number));
-        const seen = new Set<unknown>();
-        const heads: Row[] = [];
-        for (const r of pending) {
-          if (seen.has(r.orderKey)) continue;
-          seen.add(r.orderKey);
-          if ((r.nextAttemptAt as number) <= now && (r.leaseUntil as number) < now && (key === undefined || r.orderKey === key)) heads.push(r);
+      async pickDue(t, now) {
+        const due = [...table(t).values()].filter((r) => claimable(t, r, now));
+        due.sort((a, b) => (a.nextAttemptAt as number) - (b.nextAttemptAt as number));
+        return due[0] ? (due[0][primaryKey(t)] as string) : undefined;
+      },
+      async claim(t, key, now, until) {
+        const r = table(t).get(key);
+        if (!r || !claimable(t, r, now)) return undefined;
+        r.claimedUntil = until;
+        r.attempts = (r.attempts as number) + 1;
+        return clone(r) as never;
+      },
+      async enqueueItem(ref, now) {
+        const updatedAt = new Date(now).toISOString();
+        const r = table('items').get(ref);
+        if (!r) {
+          table('items').set(ref, { ...DEFAULTS.items, ref, queuedGen: 1, nextAttemptAt: now, updatedAt });
+          return;
         }
-        return heads.slice(0, limit).map((r) => clone(r) as unknown as OutboxRow);
+        const pending = (r.queuedGen as number) > (r.doneGen as number);
+        Object.assign(r, { queuedGen: (r.queuedGen as number) + 1, rejectedAt: null, updatedAt });
+        if (!pending) Object.assign(r, { nextAttemptAt: now, attempts: 0 });
+      },
+      async recordItem(ref, rec) {
+        let r = table('items').get(ref);
+        if (!r) table('items').set(ref, (r = { ...DEFAULTS.items, ref }));
+        r.updatedAt = new Date().toISOString();
+        if (rec.version) {
+          if (r.sentVersion !== rec.version.hash) r.sentSeq = rec.version.seq;
+          r.sentVersion = rec.version.hash;
+        }
+        if (rec.doneGen !== undefined) r.doneGen = Math.max(r.doneGen as number, rec.doneGen);
+        if (rec.lastError !== undefined) r.lastError = rec.lastError;
+        if (rec.rejectedAt !== undefined) r.rejectedAt = rec.rejectedAt;
       },
     };
   }

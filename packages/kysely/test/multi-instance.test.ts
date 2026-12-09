@@ -2,7 +2,7 @@
 // with barriers through `testHooks`; no random latency.
 import { spawn } from 'node:child_process';
 
-import { bodyHash, type EffectHandler, fnv1a32, LOCK_KINDS, type OutboxRow, type TestHooks, type TrustSafetyOptions } from '@tskit/core';
+import { bodyHash, type DeliveryTable, type EffectHandler, fnv1a32, LOCK_KINDS, type TrustSafetyOptions } from '@tskit/core';
 import { kyselyStorage } from '@tskit/kysely';
 import { describe, expect, it } from 'vitest';
 
@@ -50,133 +50,119 @@ async function pair(a: Partial<TrustSafetyOptions<unknown>> = {}, b: Partial<Tru
 }
 
 describe.runIf(PG_URL)('multiple instances on Postgres', () => {
-  describe('submit order', () => {
-    it('the version sent last is the one committed last, with and without tx', async () => {
-      const hold = barrier();
-      let title = 'v1';
-      const load = (id: string) => (id === 'p_1' ? { title, body: 'b', author: 'u_author' } : null);
-      const loads = { post: load, user: () => null, comment: () => null, photo: () => null };
-      let holdNext = true;
-      const testHooks: TestHooks = {
-        afterLoad: async () => {
-          if (holdNext) {
-            holdNext = false;
-            await hold.wait();
-          }
-        },
-      };
-      const { A, B, storage } = await pair({ load: loads, testHooks }, { load: loads });
-      const first = A.ts.submit(postRef);
-      await hold.arrived;
-      title = 'v2';
-      let secondLoaded = false;
-      const second = B.ts.submit(postRef).then((r) => ((secondLoaded = true), r));
-      await tick(50);
-      // B waits on the item lock A holds.
-      expect(secondLoaded).toBe(false);
-      hold.open();
-      await Promise.all([first, second]);
-      const rows = await storage.find('outbox', { orderKey: 'item:post:p_1' }, { orderBy: 'pos' });
-      expect(rows.map((r) => (r.payload as { items: { data: { title: string } }[] }).items[0]!.data.title)).toEqual(['v1', 'v2']);
-
-      // Joined: the app's transaction holds the item lock until it commits.
-      const db = await pgDb();
-      const appCommitted = barrier();
-      title = 'v3';
-      const joined = db.transaction().execute(async (tx) => {
-        await A.ts.submit(postRef, undefined, { tx });
-        await appCommitted.wait();
-      });
-      await appCommitted.arrived;
-      title = 'v4';
-      const after = B.ts.submit(postRef);
-      await tick(50);
-      appCommitted.open();
-      await Promise.all([joined, after]);
-      const all = await storage.find('outbox', { orderKey: 'item:post:p_1' }, { orderBy: 'pos' });
-      expect(all.map((r) => (r.payload as { items: { data: { title: string } }[] }).items[0]!.data.title)).toEqual(['v1', 'v2', 'v3', 'v4']);
-    });
-  });
-
-  describe('outbox', () => {
-    it('claims: 10 keys with 20 rows each are each sent once, each key in pos order', async () => {
-      const { A, B, storage } = await pair();
-      const sent: string[] = [];
-      for (const app of [A, B]) app.coop.submitItems = async (items: unknown) => (sent.push((items as { data: { title: string } }[])[0]!.data.title), {});
-      for (let i = 0; i < 200; i++) {
-        const key = i % 10;
-        A.db.posts.set(`p${key}`, { title: `${key}:${Math.floor(i / 10)}`, body: 'b', author: 'u_author' });
-        await A.ts.submit({ entity: 'post', id: `p${key}` });
+  describe('claims', () => {
+    /** Makes one row of `table` due, through A. */
+    async function due(app: App, table: DeliveryTable): Promise<void> {
+      if (table === 'items') await app.ts.enqueueSync(postRef);
+      if (table === 'reports') await app.ts.report({ reporter: user('u_rep'), target: postRef, policy: 'spam' });
+      if (table === 'appeals') {
+        await deliver(app.ts, actionBody({ effect: 'remove', item: post, moderator: true }));
+        const [enf] = await app.ts.enforcementsFor(user('u_author'));
+        await app.ts.appeal({ user: user('u_author'), enforcementId: enf!.id, reason: 'please' });
       }
-      await Promise.all([A.ts.drain(), B.ts.drain(), A.ts.drain(), B.ts.drain()]);
+    }
+    const kinds = { items: 'item', reports: 'report', appeals: 'appeal' } as const;
+
+    it.each(['items', 'reports', 'appeals'] as const)('two instances polling one due %s row send it once (barrier between pick and claim)', async (table) => {
+      const picked = barrier();
+      let first = true;
+      const { A, B } = await pair(
+        { testHooks: { afterPick: (t) => (t === table && first ? ((first = false), picked.wait()) : undefined) } },
+        {},
+      );
+      await due(A, table);
+      const a = A.ts.deliver();
+      await picked.arrived;
+      // B picks the same row and claims it while A sits between its pick and its claim.
+      const b = await B.ts.deliver();
+      picked.open();
+      const counted = await a;
+      const sends = [...A.coop.calls, ...B.coop.calls].filter((c) => c.kind === kinds[table]);
+      expect(sends).toHaveLength(1);
+      expect(b[table]).toBe(1);
+      expect(counted[table]).toBe(0);
+    });
+
+    it('200 due items across two instances are each sent once', async () => {
+      const { A, B, storage } = await pair({ delivery: { intervalMs: false, concurrency: 8 } });
+      for (let i = 0; i < 200; i++) {
+        A.db.posts.set(`p${i}`, { title: `t${i}`, body: 'b', author: 'u_author' });
+        B.db.posts.set(`p${i}`, { title: `t${i}`, body: 'b', author: 'u_author' });
+        await A.ts.enqueueSync({ entity: 'post', id: `p${i}` });
+      }
+      await Promise.all([A.ts.deliver(), B.ts.deliver(), A.ts.deliver(), B.ts.deliver()]);
+      const sent = [...A.coop.calls, ...B.coop.calls].map((c) => (c.payload as { items: { id: string }[] }).items[0]!.id);
       expect(sent).toHaveLength(200);
       expect(new Set(sent).size).toBe(200);
-      for (let key = 0; key < 10; key++) {
-        const seq = sent.filter((t) => t.startsWith(`${key}:`)).map((t) => Number(t.split(':')[1]));
-        expect(seq).toEqual([...seq].sort((x, y) => x - y));
-      }
-      expect(await storage.count('outbox', { status: 'pending' })).toBe(0);
+      expect(await storage.count('items', { claimedUntil: { notNull: true } })).toBe(0);
     });
 
-    it('a late record between a claim read and its UPDATE: no re-send, no second park', async () => {
+    it('an expired claim is sent again by the other instance; the late finisher does not clear the new claim', async () => {
       let now = 1_000_000;
       const clock = () => now;
-      const atRead = barrier();
-      const atRecord = barrier();
-      const parked: OutboxRow[] = [];
-      const { A, B, storage } = await pair({ testHooks: { now: clock, afterClaimRead: (rows) => (rows.length ? atRead.wait() : undefined) } }, { testHooks: { now: clock, beforeRecord: () => atRecord.wait() } });
-      A.ts.on('outbox.parked', ({ row }) => void parked.push(row));
-      B.ts.on('outbox.parked', ({ row }) => void parked.push(row));
-      await A.ts.submit(postRef);
-      const bDrain = B.ts.drain();
-      await atRecord.arrived;
-      // B's lease ends; A reads the row as due.
-      now += 120_000;
-      const aDrain = A.ts.drain();
-      await atRead.arrived;
-      atRecord.open();
-      await bDrain;
-      atRead.open();
-      await aDrain;
-      expect(A.coop.calls.length + B.coop.calls.length).toBe(1);
-      expect(parked).toEqual([]);
-      expect((await storage.find('outbox', {}))[0]).toMatchObject({ status: 'done', attempts: 1 });
-    });
-
-    it('lease expiry: the other instance re-sends once, and the first record is fenced off', async () => {
-      let now = 1_000_000;
-      const clock = () => now;
-      const held = barrier();
+      const aSend = barrier();
+      const bSend = barrier();
       const warnings: string[] = [];
       const { A, B, storage } = await pair(
-        { testHooks: { now: clock, beforeRecord: () => held.wait() }, log: { info() {}, warn: (m: string) => void warnings.push(m), error() {} } },
-        { testHooks: { now: clock } },
+        { testHooks: { now: clock, beforeItemSend: () => aSend.wait() }, log: { info() {}, warn: (m: string) => void warnings.push(m), error() {} } },
+        { testHooks: { now: clock, beforeItemSend: () => bSend.wait() } },
       );
-      await A.ts.submit(postRef);
-      const aDrain = A.ts.drain();
-      await held.arrived;
+      await A.ts.enqueueSync(postRef);
+      const a = A.ts.deliver();
+      await aSend.arrived;
+      // A hangs before its send until its claim has expired; B takes the row over.
       now += 120_000;
-      await B.ts.drain();
-      held.open();
-      await aDrain;
-      expect(A.coop.calls).toHaveLength(1);
-      expect(B.coop.calls).toHaveLength(1);
+      const b = B.ts.deliver();
+      await bSend.arrived;
+      aSend.open();
+      await a;
       expect(warnings).toContainEqual(expect.stringContaining('claim lost'));
-      expect((await storage.find('outbox', {}))[0]).toMatchObject({ status: 'done', attempts: 2, claimToken: null });
+      expect(await storage.get('items', 'post:p_1')).toMatchObject({ claimedUntil: now + 60_000, attempts: 2 });
+      bSend.open();
+      await b;
+      expect(A.coop.calls.length + B.coop.calls.length).toBe(2);
+      expect(await storage.get('items', 'post:p_1')).toMatchObject({ claimedUntil: null, attempts: 0 });
     });
 
-    it('with a 5 s clock offset, order still follows pos', async () => {
-      let now = 1_000_000;
-      const { A, B } = await pair({ testHooks: { now: () => now } }, { testHooks: { now: () => now - 5_000 } });
-      const sent: string[] = [];
-      for (const app of [A, B]) app.coop.submitItems = async (items: unknown) => (sent.push((items as { data: { title: string } }[])[0]!.data.title), {});
-      for (const [i, app] of [A, B, A, B].entries()) {
-        app.db.posts.set('p_1', { title: `v${i}`, body: 'b', author: 'u_author' });
-        await app.ts.submit(postRef);
-      }
-      now += 10_000;
-      await Promise.all([A.ts.drain(), B.ts.drain()]);
-      expect(sent).toEqual(['v0', 'v1', 'v2', 'v3']);
+    it("an enqueue in the app's transaction during a send: no second sync in flight, and the item is sent again after", async () => {
+      const sending = barrier();
+      let hold = true;
+      const { A, B, storage } = await pair({ testHooks: { beforeItemSend: () => (hold ? ((hold = false), sending.wait()) : undefined) } }, {});
+      const titles: string[] = [];
+      for (const app of [A, B]) app.coop.submitItems = async (items: unknown) => (titles.push((items as { data: { title: string } }[])[0]!.data.title), {});
+      await A.ts.enqueueSync(postRef);
+      const a = A.ts.deliver();
+      await sending.arrived;
+      A.db.posts.get('p_1')!.title = 'edited';
+      B.db.posts.get('p_1')!.title = 'edited';
+      const db = await pgDb();
+      await db.transaction().execute((tx) => B.ts.enqueueSync(postRef, { tx }));
+      // Pending again, but claimed by A: B finds nothing to claim.
+      expect(await B.ts.deliver()).toEqual({ items: 0, reports: 0, appeals: 0 });
+      sending.open();
+      // A's own deliver picks the row up again once its finish clears the claim.
+      expect((await a).items).toBe(2);
+      expect(titles).toEqual(['Cheap watches', 'edited']);
+      expect(await storage.get('items', 'post:p_1')).toMatchObject({ queuedGen: 2, doneGen: 2, claimedUntil: null });
+    });
+
+    it("syncItem's writes wait for the app transaction that holds the item's row", async () => {
+      const { A, B } = await pair();
+      await A.ts.syncItem(postRef);
+      const db = await pgDb();
+      const committed = barrier();
+      let synced = false;
+      const app = db.transaction().execute(async (tx) => {
+        await A.ts.enqueueSync(postRef, { tx });
+        await committed.wait();
+      });
+      await committed.arrived;
+      const sync = B.ts.syncItem(postRef).then(() => (synced = true));
+      await tick(100);
+      expect(synced).toBe(false);
+      committed.open();
+      await Promise.all([app, sync]);
+      expect(await B.ts.syncStatus(postRef)).toMatchObject({ pending: true });
     });
   });
 
@@ -347,6 +333,15 @@ describe.runIf(PG_URL)('multiple instances on Postgres', () => {
   });
 
   describe('reports and appeals', () => {
+    it('a report inserted by one instance is sent by the other\'s poll; a crash after insert leaves it due', async () => {
+      const { A, B } = await pair();
+      await A.ts.report({ reporter: user('u_rep'), target: postRef, policy: 'spam' });
+      // A "crashes": it never polls. B's poll sends the report.
+      await A.ts.close();
+      expect(await B.ts.deliver()).toMatchObject({ reports: 1 });
+      expect((await B.ts.reportsBy(user('u_rep')))[0]).toMatchObject({ status: 'submitted' });
+    });
+
     it('two concurrent reports: one is created, the other is a duplicate', async () => {
       const { A, B } = await pair();
       const results = await Promise.allSettled([
@@ -362,7 +357,7 @@ describe.runIf(PG_URL)('multiple instances on Postgres', () => {
       await deliver(A.ts, actionBody({ effect: 'remove', item: post, moderator: true }));
       const [enf] = await A.ts.enforcementsFor(user('u_author'));
       const appeal = await A.ts.appeal({ user: user('u_author'), enforcementId: enf!.id, reason: 'please' });
-      await A.ts.drain();
+      await A.ts.deliver();
       const body = appealBody(appeal.id, post);
       const results = await Promise.all([deliver(A.ts, body), deliver(B.ts, body)]);
       expect(results.map((r) => r.body.outcome).sort()).toEqual(['already accepted', 'appeal accepted; reversed'].sort());

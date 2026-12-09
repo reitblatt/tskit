@@ -1,4 +1,38 @@
-/** Coop REST error. `retryable` is false for 4xx other than 429: those won't fix themselves. */
+/** What a Coop answer means for a delivery (design-storage.md §3.1). */
+export type CoopOutcome = 'sent' | 'rejected' | 'retryable' | 'misconfigured';
+
+/**
+ * Classifies a Coop REST answer for items, reports and appeals. `status` 0 or undefined is a
+ * network failure. Coop reads item types from an eventually consistent cache, so a 400 naming an
+ * unknown item type (just after `tskit sync`) is retried (upstream R07 asks for an error code).
+ */
+export function classifyCoopResponse(status: number | undefined, body?: unknown): CoopOutcome {
+  if (status !== undefined && status >= 200 && status < 300) return 'sent';
+  if (status === 401 || status === 403) return 'misconfigured';
+  if (status === 400) {
+    const errors = (body as { errors?: unknown } | null | undefined)?.errors;
+    const unknownType =
+      Array.isArray(errors) && errors.some((e) => typeof (e as { title?: unknown })?.title === 'string' && (e as { title: string }).title.startsWith('We could not find an Item Type'));
+    return unknownType ? 'retryable' : 'rejected';
+  }
+  if (status === 413 || status === 422) return 'rejected';
+  return 'retryable';
+}
+
+/** A Coop or network failure that may succeed later. `misconfigured`: Coop answered 401 or 403 (check the API key). */
+export class CoopRetryableError extends Error {
+  override name = 'CoopRetryableError';
+  readonly status: number | undefined;
+  readonly misconfigured: boolean;
+
+  constructor(message: string, opts: { status?: number; misconfigured?: boolean; cause?: unknown }) {
+    super(message, { cause: opts.cause });
+    this.status = opts.status;
+    this.misconfigured = opts.misconfigured ?? false;
+  }
+}
+
+/** Coop REST error. `retryable` is false only when Coop will never accept the request (`classifyCoopResponse`). */
 export class CoopError extends Error {
   override name = 'CoopError';
   readonly status: number;
@@ -57,7 +91,7 @@ export class CoopClient {
       throw new CoopError(`Coop ${method} ${path} -> ${res.status}: ${detail ?? text.slice(0, 500)}`, {
         status: res.status,
         body: json,
-        retryable: res.status === 429 || res.status >= 500,
+        retryable: classifyCoopResponse(res.status, json) !== 'rejected',
       });
     }
     return json;

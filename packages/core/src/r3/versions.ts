@@ -1,4 +1,6 @@
 // R3: Coop's Ignore body names no version, so the item data it carries is compared with what was sent.
+import { createHash } from 'node:crypto';
+
 import { type EntityConfig, entityFields, type ParsedField } from '../config.js';
 import { coopDateTime, coopValue, type EntityData, MEDIA } from '../items.js';
 
@@ -27,12 +29,14 @@ function comparable(f: ParsedField, v: unknown): string | undefined {
 }
 
 /**
- * Whether item data Coop sent back (an Ignore body's `data`) is the version the app sent (an
- * outbox `items` payload's data). Every schema field is compared, missing on either side
- * included, except `ignore` (fields that don't make a new version for a moderator).
+ * R3: the version of Coop-shaped item data (`toCoopItem(…).data`, or an Ignore body's `data`):
+ * SHA-256 over every schema field's comparable value, except the `isDeleted` role (the owner
+ * deleting the item doesn't change what the moderator judged) and the entity's `unversioned` fields.
  */
-export function sameItemVersion(entity: EntityConfig, sent: EntityData, coopData: EntityData, ignore: ReadonlySet<string> = new Set()): boolean {
-  return entityFields(entity)
-    .filter((f) => !ignore.has(f.name))
-    .every((f) => comparable(f, sent[f.name]) === comparable(f, coopData[f.name]));
+export function versionHash(entity: EntityConfig, coopData: EntityData): string {
+  const skip = new Set([...(entity.roles?.isDeleted ? [entity.roles.isDeleted] : []), ...(entity.unversioned ?? [])]);
+  const values = entityFields(entity)
+    .filter((f) => !skip.has(f.name))
+    .map((f) => [f.name, comparable(f, coopData[f.name]) ?? null]);
+  return createHash('sha256').update(JSON.stringify(values)).digest('base64url');
 }

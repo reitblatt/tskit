@@ -1,12 +1,12 @@
 export * from './config.js';
 export * from './coop.js';
+export * from './delivery.js';
 export * from './items.js';
 export * from './messages.js';
 export * from './migrations.js';
-export * from './outbox.js';
 export type { LedgerWriter, R3Guard } from './r3/guard.js';
 export { eventIdFor, nextSeq } from './r3/seq.js';
-export { sameItemVersion } from './r3/versions.js';
+export { versionHash } from './r3/versions.js';
 export * from './refs.js';
 export * from './sql-storage.js';
 export * from './state.js';

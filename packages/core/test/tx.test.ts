@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { ConnectionTimeoutError, type EntityRef, memoryStorage, type ScheduleJob, type Storage, type TrustSafetyOptions } from '@tskit/core';
+import { ConnectionTimeoutError, type EntityRef, memoryStorage, type Storage, type TrustSafetyOptions } from '@tskit/core';
 import { kyselyStorage } from '@tskit/kysely';
 
 import { type AnyDb, sql, sqliteDb, storageFactories } from '../../kysely/test/storages.js';
@@ -21,27 +21,30 @@ describe.each(storageFactories)('transactions and { tx } on %s', (name, make) =>
     return { ...app, storage, db, appTx };
   }
 
-  it('a submit in a rolled-back transaction leaves no row; a committed one is delivered by the next drain', async () => {
-    const { ts, appTx, storage, coop } = await setup();
+  it('enqueueSync in a rolled-back transaction leaves nothing pending; a committed one is sent by the next poll', async () => {
+    const { ts, appTx, coop } = await setup();
     await expect(
       appTx(async (tx) => {
-        await ts.submit(post, undefined, { tx });
+        await ts.enqueueSync(post, { tx });
         throw new Error('app rollback');
       }),
     ).rejects.toThrow('app rollback');
-    expect(await storage.count('outbox', {})).toBe(0);
-    await appTx((tx) => ts.in(tx).submit(post));
-    await ts.drain();
+    expect(await ts.syncStatus(post)).toBeUndefined();
+    expect(await ts.deliver()).toEqual({ items: 0, reports: 0, appeals: 0 });
+    await appTx((tx) => ts.in(tx).enqueueSync(post));
+    expect(await ts.syncStatus(post)).toEqual({ pending: true, lastError: null, rejectedAt: null });
+    expect(await ts.deliver()).toEqual({ items: 1, reports: 0, appeals: 0 });
     expect(coop.calls.map((c) => c.kind)).toEqual(['item']);
+    expect(await ts.syncStatus(post)).toEqual({ pending: false, lastError: null, rejectedAt: null });
   });
 
-  it('methods, drain and drainKey throw before ready(); ready() succeeds once the database is migrated', async () => {
+  it('methods and deliver throw before ready(); ready() succeeds once the database is migrated', async () => {
     const storage = name === 'sqlite' ? kyselyStorage(sqliteDb()) : (await make()).storage;
     const { ts } = await makeApp({ storage, ready: false });
     await expect(ts.status(post)).rejects.toThrow('call await ts.ready() first');
-    await expect(ts.submit(post)).rejects.toThrow('call await ts.ready() first');
-    expect(() => ts.drain()).toThrow('call await ts.ready() first');
-    expect(() => ts.outbox.drainKey('k')).toThrow('call await ts.ready() first');
+    await expect(ts.enqueueSync(post)).rejects.toThrow('call await ts.ready() first');
+    await expect(ts.syncItem(post)).rejects.toThrow('call await ts.ready() first');
+    expect(() => ts.deliver()).toThrow('call await ts.ready() first');
     if (name === 'sqlite') {
       await expect(ts.ready()).rejects.toThrow('missing tskit migrations: 0001_init; run `tskit migrate` or apply `tskit migrations sql`');
       await expect(ts.status(post)).rejects.toThrow('call await ts.ready() first');
@@ -51,24 +54,29 @@ describe.each(storageFactories)('transactions and { tx } on %s', (name, make) =>
     await expect(ts.status(post)).resolves.toMatchObject({ state: 'published' });
   });
 
-  it('the first call after ready() can be a joined submit', async () => {
-    const { ts, appTx, storage } = await setup();
-    await appTx((tx) => ts.submit(post, undefined, { tx }));
-    expect(await storage.count('outbox', {})).toBe(1);
+  it('the first call after ready() can be a joined enqueueSync', async () => {
+    const { ts, appTx } = await setup();
+    await appTx((tx) => ts.enqueueSync(post, { tx }));
+    expect(await ts.syncStatus(post)).toMatchObject({ pending: true });
+  });
+
+  it('syncItem refuses a transaction', async () => {
+    const { ts, appTx } = await setup();
+    await expect(appTx((tx) => ts.syncItem(post, { tx } as never))).rejects.toThrow(/syncItem takes no tx/);
   });
 
   it.runIf(single)('without tx inside an open app transaction, calls reject within waitMs and the app still commits', async () => {
-    const { ts, appTx, storage } = await setup();
+    const { ts, appTx } = await setup();
     const started = Date.now();
     await appTx(async (tx) => {
-      for (const call of [() => ts.submit(post), () => ts.report({ reporter: user('u_rep'), target: post, policy: 'spam' }), () => ts.isActive(user('u_rep'))]) {
+      for (const call of [() => ts.enqueueSync(post), () => ts.report({ reporter: user('u_rep'), target: post, policy: 'spam' }), () => ts.isActive(user('u_rep'))]) {
         await expect(call()).rejects.toBeInstanceOf(ConnectionTimeoutError);
       }
       await expect(ts.isActive(user('u_rep'))).rejects.toThrow('pass { tx } to ts.isActive()');
-      await ts.submit(post, undefined, { tx });
+      await ts.enqueueSync(post, { tx });
     });
     expect(Date.now() - started).toBeLessThan(WAIT * 4 + 1000);
-    expect(await storage.count('outbox', {})).toBe(1);
+    expect(await ts.syncStatus(post)).toMatchObject({ pending: true });
   });
 
   it.runIf(single)('a loader that queries the database instead of tx fails with the hook error; the database stays usable', async () => {
@@ -79,7 +87,7 @@ describe.each(storageFactories)('transactions and { tx } on %s', (name, make) =>
         post: async () => {
           // Wrong: ignores { tx }, so it waits for the connection the transaction holds.
           if (dbRef) await sql`SELECT 1`.execute(dbRef);
-          else await storageRef.count('outbox', {});
+          else await storageRef.count('items', {});
           return { title: 't', body: 'b', author: 'u_author' };
         },
         user: () => null,
@@ -90,9 +98,10 @@ describe.each(storageFactories)('transactions and { tx } on %s', (name, make) =>
     storageRef = storage;
     dbRef = db;
     const hookError = /hook load\.post did not finish in 0\.2 s \(does it query db instead of tx\?\)/;
-    await expect(ts.submit(post)).rejects.toThrow(hookError);
-    await expect(appTx((tx) => ts.submit(post, undefined, { tx }))).rejects.toThrow(hookError);
-    expect(await storage.count('outbox', {})).toBe(0);
+    const report = { reporter: user('u_rep'), target: post, policy: 'spam' };
+    await expect(ts.report(report)).rejects.toThrow(hookError);
+    await expect(appTx((tx) => ts.report(report, { tx }))).rejects.toThrow(hookError);
+    expect(await storage.count('reports', {})).toBe(0);
     await new Promise((r) => setTimeout(r, 20));
     await expect(ts.status(post)).resolves.toMatchObject({ state: 'published' });
   });
@@ -121,7 +130,7 @@ describe.each(storageFactories)('transactions and { tx } on %s', (name, make) =>
       joins.length = 0;
       hookTx.length = 0;
       const t = ts.in(tx);
-      await t.submit(post);
+      await t.enqueueSync(post);
       const rep = await t.report({ reporter: user('u_rep'), target: post, policy: 'spam' });
       const enf = await t.recordEnforcement({ ref: post, effect: 'gate:hold', state: 'held' });
       await t.notify(user('u_rep'), { kind: 'k', message: 'm' });
@@ -133,77 +142,23 @@ describe.each(storageFactories)('transactions and { tx } on %s', (name, make) =>
       await t.reportsBy(user('u_rep'));
       await t.inbox(user('u_rep')).list();
       await t.webhookEvents();
-      await t.outbox.pending();
-      await t.outbox.parked();
       await t.canView(user('u_rep'), post);
       await t.load(post);
       await t.ownerOf(post);
       expect(rep.status).toBe('pending');
-      expect(joins.length).toBeGreaterThanOrEqual(13);
+      expect(joins.length).toBeGreaterThanOrEqual(12);
       expect(joins.every((j) => j === tx)).toBe(true);
       expect(hookTx.length).toBeGreaterThan(0);
       expect(hookTx.every((h) => h === tx)).toBe(true);
     });
   });
 
-  describe('queue hook', () => {
-    it('gets the app tx when joined; failing SQL in it rolls back to its savepoint and the app commit persists both rows', async () => {
-      const jobs: { job: ScheduleJob; tx: unknown }[] = [];
-      let fail = false;
-      const { ts, appTx, storage, db } = await setup({
-        outbox: {
-          backoffMs: [0],
-          schedule: async (job, o) => {
-            jobs.push({ job, tx: o.tx });
-            if (fail) {
-              if (db) await sql`INSERT INTO no_such_table VALUES (1)`.execute(o.tx as AnyDb);
-              else throw new Error('queue down');
-            }
-          },
-        },
-      });
-      if (db) await sql`CREATE TABLE app_rows (id text)`.execute(db);
-      let appTxHandle: unknown;
-      await appTx(async (tx) => {
-        appTxHandle = tx;
-        await ts.submit(post, undefined, { tx });
-      });
-      expect(jobs).toHaveLength(1);
-      expect(jobs[0]!.tx).toBe(appTxHandle);
-      fail = true;
-      await appTx(async (tx) => {
-        await ts.submit(post, undefined, { tx });
-        if (db) await sql`INSERT INTO app_rows VALUES ('kept')`.execute(tx as AnyDb);
-      });
-      expect(await storage.count('outbox', {})).toBe(2);
-      if (db) expect((await sql`SELECT id FROM app_rows`.execute(db)).rows).toEqual([{ id: 'kept' }]);
-    });
-
-    it.runIf(name === 'postgres')('schedules once after commit for library-owned rows, across a retried transaction', async () => {
-      const jobs: ScheduleJob[] = [];
-      let first = true;
-      const { ts } = await setup({
-        outbox: { backoffMs: [0], schedule: async (job) => void jobs.push(job) },
-        testHooks: {
-          beforeInsert: () => {
-            if (first) {
-              first = false;
-              throw Object.assign(new Error('serialization failure'), { code: '40001' });
-            }
-          },
-        },
-      });
-      await ts.submit(post);
-      await new Promise((r) => setTimeout(r, 10));
-      expect(jobs.map((j) => j.key)).toEqual(['item:post:p_1']);
-    });
-  });
-
-  it.runIf(name === 'postgres')('joined isolation: submit needs READ COMMITTED; report also takes SERIALIZABLE', async () => {
+  it.runIf(name === 'postgres')('joined isolation: enqueueSync takes any level; report takes READ COMMITTED or SERIALIZABLE', async () => {
     const { ts, db } = await setup();
     for (const level of ['repeatable read', 'serializable'] as const) {
-      await expect(db!.transaction().setIsolationLevel(level).execute((tx) => ts.submit(post, undefined, { tx }))).rejects.toThrow(/can't be joined/);
+      await db!.transaction().setIsolationLevel(level).execute((tx) => ts.enqueueSync(post, { tx }));
     }
+    expect(await ts.syncStatus(post)).toMatchObject({ pending: true });
     await expect(
       db!.transaction().setIsolationLevel('repeatable read').execute((tx) => ts.report({ reporter: user('u_rep'), target: post, policy: 'spam' }, { tx })),
     ).rejects.toThrow(/can't be joined/);
@@ -212,7 +167,7 @@ describe.each(storageFactories)('transactions and { tx } on %s', (name, make) =>
     ).resolves.toMatchObject({ status: 'pending' });
   });
 
-  it.runIf(name === 'postgres')('the loader sees the uncommitted row through tx', async () => {
+  it.runIf(name === 'postgres')('a joined report snapshots the uncommitted row through tx', async () => {
     let dbRef!: AnyDb;
     const { ts, db } = await setup({
       load: {
@@ -226,9 +181,9 @@ describe.each(storageFactories)('transactions and { tx } on %s', (name, make) =>
     await sql`CREATE TABLE app_posts (id text, title text, body text, author text)`.execute(db!);
     const row = await db!.transaction().execute(async (tx) => {
       await tx.insertInto('app_posts').values({ id: 'p_new', title: 'New', body: 'b', author: 'u_author' }).execute();
-      return ts.submit({ entity: 'post', id: 'p_new' }, undefined, { tx });
+      return ts.report({ reporter: user('u_rep'), target: { entity: 'post', id: 'p_new' }, policy: 'spam', context: 'none' }, { tx });
     });
-    expect((row.payload as { items: { data: { title: string } }[] }).items[0]!.data.title).toBe('New');
+    expect((row.payload as { reportedItem: { data: { title: string } } }).reportedItem.data.title).toBe('New');
   });
 });
 

@@ -1,6 +1,7 @@
 import { generateKeyPairSync, sign } from 'node:crypto';
 
 import {
+  classifyCoopResponse,
   CoopError,
   createTrustSafety,
   defineConfig,
@@ -76,8 +77,17 @@ export class FakeCoop {
   }
 }
 
-export const coopError = (status: number) =>
-  new CoopError(`HTTP ${status}`, { status, retryable: status === 429 || status >= 500 });
+export const coopError = (status: number, body?: unknown) =>
+  new CoopError(`HTTP ${status}`, { status, body, retryable: classifyCoopResponse(status, body) !== 'rejected' });
+
+/** The delivery clock: claims, backoff and `next_attempt_at` read it; tests move it. */
+export class Clock {
+  t = Date.now();
+  now = () => this.t;
+  advance(ms: number) {
+    this.t += ms;
+  }
+}
 
 /** A tiny app: users, posts, comments, photos in maps; effects record what they did. Ready unless `ready: false`. */
 export async function makeApp(opts: { storage?: Storage; overrides?: Partial<TrustSafetyOptions<unknown>>; ready?: boolean } = {}) {
@@ -95,12 +105,14 @@ export async function makeApp(opts: { storage?: Storage; overrides?: Partial<Tru
     apply?.(ctx);
   };
   const coop = new FakeCoop();
+  const clock = new Clock();
   const ts = createTrustSafety({
     config,
     state,
     storage: opts.storage ?? memoryStorage(),
     coop,
-    outbox: { intervalMs: false, backoffMs: [0] },
+    delivery: { intervalMs: false },
+    testHooks: { now: clock.now },
     log: { info() {}, warn() {}, error() {} },
     load: {
       user: (id) => db.users.get(id) ?? null,
@@ -150,7 +162,7 @@ export async function makeApp(opts: { storage?: Storage; overrides?: Partial<Tru
   db.comments.set('c_2', { body: 'rude', author: 'u_author', post: 'p_1' });
   db.photos.set('ph_1', { caption: 'sunset', owner: 'u_author', status: 'published' });
   if (opts.ready !== false) await ts.ready();
-  return { ts, db, coop, effectLog, banked, unbanked };
+  return { ts, db, coop, clock, effectLog, banked, unbanked };
 }
 
 /** Builds an action webhook body the way Coop's ActionPublisher does. */

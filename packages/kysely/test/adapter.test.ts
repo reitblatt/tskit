@@ -13,8 +13,9 @@ import {
   MIGRATIONS,
   preambleSql,
   migrationsSql,
+  type EnforcementRow,
+  migrationFiles,
   type NotificationRow,
-  type OutboxRow,
   type ReportRow,
   type SqlExecutor,
   sqlStorage,
@@ -74,22 +75,24 @@ const factories: [string, () => Promise<Made>][] = [
 ];
 
 let n = 0;
-const outboxRow = (o: Partial<OutboxRow> = {}): Omit<OutboxRow, 'pos'> => ({
-  id: `ob_${++n}`,
-  seq: n,
-  kind: 'item',
-  orderKey: 'k',
-  refId: null,
-  payload: {},
-  status: 'pending',
-  attempts: 0,
-  nextAttemptAt: 0,
-  leaseUntil: 0,
-  claimToken: null,
-  lastError: null,
+const enforcement = (o: Partial<EnforcementRow> = {}): EnforcementRow => ({
+  id: `enf_${++n}`,
+  ref: 'post:1',
+  effect: 'remove',
+  coopActionId: null,
+  policies: [],
+  decidedBy: 'moderator',
+  actor: null,
+  reason: null,
+  subject: null,
+  state: null,
+  appealable: false,
+  banked: null,
+  eventHashes: null,
   createdAt: '2026-01-01T00:00:00.000Z',
-  deliveredAt: null,
-  byEffect: false,
+  reversedAt: null,
+  seq: n,
+  reversedSeq: null,
   ...o,
 });
 const notification = (o: Partial<NotificationRow> = {}): NotificationRow => ({
@@ -115,8 +118,14 @@ const report = (o: Partial<ReportRow> = {}): ReportRow => ({
   resolution: null,
   createdAt: '2026-01-01T00:00:00.000Z',
   resolvedAt: null,
+  payload: {},
+  nextAttemptAt: 0,
+  claimedUntil: null,
+  attempts: 0,
+  lastError: null,
   ...o,
 });
+const appealRow = { enforcementId: 'enf_1', userId: 'u', reason: 'r', status: 'pending' as const, createdAt: 'now', decidedAt: null, payload: {}, coopAppealId: null, nextAttemptAt: 0, claimedUntil: null, attempts: 0, lastError: null };
 const ids = (rows: { id: string }[]) => rows.map((r) => r.id);
 const barrier = () => {
   let open!: () => void;
@@ -162,11 +171,14 @@ describe.each(factories)('storage on %s', (name, make) => {
     it('round-trips JSON, booleans, null and a seq above 2^32', async () => {
       const { storage } = await make();
       const payload = { items: [{ id: 'x', data: { n: 1, s: 'é', nested: [true, null] } }] };
-      await storage.insert('outbox', outboxRow({ id: 'a', payload, byEffect: true, seq: 2 ** 40 + 7, refId: null }));
-      await storage.insert('outbox', outboxRow({ id: 'b', byEffect: false }));
-      expect(await storage.get('outbox', 'a')).toMatchObject({ payload, byEffect: true, seq: 2 ** 40 + 7, refId: null });
-      expect((await storage.get('outbox', 'b'))!.byEffect).toBe(false);
-      expect(ids(await storage.find('outbox', { byEffect: true }))).toEqual(['a']);
+      await storage.insert('reports', report({ id: 'r', payload }));
+      expect((await storage.get('reports', 'r'))!.payload).toEqual(payload);
+      await storage.insert('enforcements', enforcement({ id: 'a', appealable: true, seq: 2 ** 40 + 7, actor: null }));
+      await storage.insert('enforcements', enforcement({ id: 'b', appealable: false }));
+      expect(await storage.get('enforcements', 'a')).toMatchObject({ appealable: true, seq: 2 ** 40 + 7, actor: null });
+      expect((await storage.get('enforcements', 'b'))!.appealable).toBe(false);
+      expect(ids(await storage.find('enforcements', { appealable: true }))).toEqual(['a']);
+      expect(ids(await storage.find('enforcements', { actor: { notNull: true } }))).toEqual([]);
     });
 
     it('keeps ids case-sensitive', async () => {
@@ -210,18 +222,9 @@ describe.each(factories)('storage on %s', (name, make) => {
 
     it("onConflict 'nothing' on one appeal per enforcement", async () => {
       const { storage } = await make();
-      const appeal = { enforcementId: 'enf_1', userId: 'u', reason: 'r', status: 'pending' as const, createdAt: 'now', decidedAt: null };
-      expect(await storage.insert('appeals', { id: 'a1', ...appeal }, { onConflict: 'nothing' })).toBe(true);
-      expect(await storage.insert('appeals', { id: 'a2', ...appeal }, { onConflict: 'nothing' })).toBe(false);
-      await expect(storage.insert('appeals', { id: 'a3', ...appeal })).rejects.toThrow();
-    });
-
-    it('assigns outbox pos in insert order', async () => {
-      const { storage } = await make();
-      for (const id of ['x', 'y', 'z']) await storage.insert('outbox', outboxRow({ id }));
-      const rows = await storage.find('outbox', {}, { orderBy: 'pos' });
-      expect(ids(rows)).toEqual(['x', 'y', 'z']);
-      expect(rows[0]!.pos).toBeLessThan(rows[1]!.pos);
+      expect(await storage.insert('appeals', { id: 'a1', ...appealRow }, { onConflict: 'nothing' })).toBe(true);
+      expect(await storage.insert('appeals', { id: 'a2', ...appealRow }, { onConflict: 'nothing' })).toBe(false);
+      await expect(storage.insert('appeals', { id: 'a3', ...appealRow })).rejects.toThrow();
     });
   });
 
@@ -292,8 +295,10 @@ describe.each(factories)('storage on %s', (name, make) => {
       await db!.insertInto('appPosts').values({ postId: 'p1', authorName: 'Ann' }).execute();
       const seen = await storage.transaction(async (t) => (t.handle as AnyDb).selectFrom('appPosts').selectAll().execute());
       expect(seen).toEqual([{ postId: 'p1', authorName: 'Ann' }]);
-      await storage.insert('outbox', outboxRow({ id: 'o1', orderKey: 'item:post:p1', claimToken: 'tok' }));
-      expect(await storage.get('outbox', 'o1')).toMatchObject({ orderKey: 'item:post:p1', claimToken: 'tok' });
+      await storage.insert('reports', report({ id: 'r1', coopReportId: 'c1', nextAttemptAt: 5 }));
+      expect(await storage.get('reports', 'r1')).toMatchObject({ coopReportId: 'c1', nextAttemptAt: 5 });
+      await storage.enqueueItem('post:p1', 7);
+      expect(await storage.get('items', 'post:p1')).toMatchObject({ ref: 'post:p1', queuedGen: 1, nextAttemptAt: 7 });
     });
   });
 
@@ -303,19 +308,19 @@ describe.each(factories)('storage on %s', (name, make) => {
       const held = barrier();
       const taken = barrier();
       const first = storage.transaction(async (t) => {
-        await t.lock('item', 'post:1');
+        await t.lock('wh', 'post:1');
         taken.open();
         await held.p;
       });
       await taken.p;
       let second = false;
       const waiting = storage.transaction(async (t) => {
-        await t.lock('item', 'post:1');
+        await t.lock('wh', 'post:1');
         second = true;
       });
       // Another kind with the same key doesn't collide.
       await storage.transaction((t) => t.lock('ref', 'post:1'));
-      await expect(storage.transaction((t) => t.lock('item', 'post:1', { timeoutMs: 50 }), { retry: false })).rejects.toBeInstanceOf(LockTimeout);
+      await expect(storage.transaction((t) => t.lock('wh', 'post:1', { timeoutMs: 50 }), { retry: false })).rejects.toBeInstanceOf(LockTimeout);
       expect(second).toBe(false);
       held.open();
       await Promise.all([first, waiting]);
@@ -325,21 +330,71 @@ describe.each(factories)('storage on %s', (name, make) => {
     });
   });
 
-  describe('outbox heads', () => {
-    it('selects the first pending row of each key by pos, due and not leased', async () => {
+  describe('delivery state', () => {
+    it('enqueueItem: a new row is due now; an enqueue on a pending row keeps its backoff, on a done row resets it', async () => {
       const { storage } = await make();
-      await storage.insert('outbox', outboxRow({ id: 'a1', orderKey: 'a' }));
-      await storage.insert('outbox', outboxRow({ id: 'a2', orderKey: 'a' }));
-      await storage.insert('outbox', outboxRow({ id: 'b1', orderKey: 'b', nextAttemptAt: 500 }));
-      await storage.insert('outbox', outboxRow({ id: 'c1', orderKey: 'c', leaseUntil: 500 }));
-      await storage.insert('outbox', outboxRow({ id: 'd0', orderKey: 'd', status: 'done' }));
-      await storage.insert('outbox', outboxRow({ id: 'd1', orderKey: 'd' }));
-      expect(ids(await storage.dueOutboxHeads(100, 10))).toEqual(['a1', 'd1']);
-      expect(ids(await storage.dueOutboxHeads(1000, 10))).toEqual(['a1', 'b1', 'c1', 'd1']);
-      expect(ids(await storage.dueOutboxHeads(1000, 2))).toEqual(['a1', 'b1']);
-      expect(ids(await storage.dueOutboxHeads(1000, 10, 'd'))).toEqual(['d1']);
-      await storage.update('outbox', { id: 'a1' }, { status: 'done' });
-      expect(ids(await storage.dueOutboxHeads(100, 10, 'a'))).toEqual(['a2']);
+      await storage.enqueueItem('post:1', 100);
+      expect(await storage.get('items', 'post:1')).toMatchObject({ queuedGen: 1, doneGen: 0, nextAttemptAt: 100, attempts: 0, claimedUntil: null, updatedAt: new Date(100).toISOString() });
+      await storage.claim('items', 'post:1', 100, 1000);
+      await storage.update('items', { ref: 'post:1' }, { claimedUntil: null, nextAttemptAt: 600 });
+      await storage.enqueueItem('post:1', 200);
+      // Already pending: the backoff and attempts stay; the claim is never touched.
+      expect(await storage.get('items', 'post:1')).toMatchObject({ queuedGen: 2, nextAttemptAt: 600, attempts: 1, updatedAt: new Date(200).toISOString() });
+      await storage.recordItem('post:1', { doneGen: 2, rejectedAt: 'then' });
+      await storage.enqueueItem('post:1', 300);
+      expect(await storage.get('items', 'post:1')).toMatchObject({ queuedGen: 3, doneGen: 2, nextAttemptAt: 300, attempts: 0, rejectedAt: null });
+    });
+
+    it('recordItem: a resend of an unchanged version keeps sentSeq; doneGen only rises; every write sets updatedAt', async () => {
+      const { storage } = await make();
+      await storage.recordItem('post:1', { version: { hash: 'h1', seq: 10 } });
+      const first = (await storage.get('items', 'post:1'))!;
+      expect(first).toMatchObject({ sentVersion: 'h1', sentSeq: 10, queuedGen: 0, doneGen: 0, nextAttemptAt: 0, attempts: 0 });
+      expect(first.updatedAt).toMatch(/^\d{4}-/);
+      await storage.recordItem('post:1', { version: { hash: 'h1', seq: 20 } });
+      expect(await storage.get('items', 'post:1')).toMatchObject({ sentVersion: 'h1', sentSeq: 10 });
+      await storage.recordItem('post:1', { version: { hash: 'h2', seq: 30 } });
+      expect(await storage.get('items', 'post:1')).toMatchObject({ sentVersion: 'h2', sentSeq: 30 });
+      await storage.recordItem('post:1', { doneGen: 5, lastError: 'boom' });
+      await storage.recordItem('post:1', { doneGen: 3 });
+      expect(await storage.get('items', 'post:1')).toMatchObject({ doneGen: 5, lastError: 'boom', sentSeq: 30 });
+      await storage.recordItem('post:1', { lastError: null });
+      expect((await storage.get('items', 'post:1'))!.lastError).toBeNull();
+    });
+
+    it('pickDue and claim: the oldest due, unclaimed, pending row; a claim holds it until it expires', async () => {
+      const { storage } = await make();
+      await storage.enqueueItem('post:b', 50);
+      await storage.enqueueItem('post:a', 40);
+      await storage.enqueueItem('post:later', 500);
+      await storage.recordItem('post:done', { doneGen: 0 });
+      expect(await storage.pickDue('items', 100)).toBe('post:a');
+      expect(await storage.claim('items', 'post:a', 100, 1000)).toMatchObject({ ref: 'post:a', claimedUntil: 1000, attempts: 1 });
+      // Held: another sender's claim gets nothing, and the pick moves on.
+      expect(await storage.claim('items', 'post:a', 100, 1100)).toBeUndefined();
+      expect(await storage.pickDue('items', 100)).toBe('post:b');
+      expect(await storage.claim('items', 'post:b', 100, 1000)).toBeTruthy();
+      expect(await storage.pickDue('items', 100)).toBeUndefined();
+      expect(await storage.claim('items', 'post:done', 100, 1000)).toBeUndefined();
+      // Expired at 1000: claimable again.
+      expect(await storage.pickDue('items', 1000)).toBe('post:a');
+      expect(await storage.claim('items', 'post:a', 1000, 2000)).toMatchObject({ attempts: 2, claimedUntil: 2000 });
+      // A finish conditional on an expired claim changes nothing.
+      expect(await storage.update('items', { ref: 'post:a', claimedUntil: 1000 }, { claimedUntil: null })).toEqual([]);
+      expect(await storage.update('items', { ref: 'post:a', claimedUntil: 2000 }, { claimedUntil: null, attempts: 0 })).toEqual(['post:a']);
+    });
+
+    it('reports and appeals are pending while their status is', async () => {
+      const { storage } = await make();
+      await storage.insert('reports', report({ id: 'r1', nextAttemptAt: 10 }));
+      await storage.insert('reports', report({ id: 'r2', reporter: 'v', status: 'submitted' }));
+      await storage.insert('appeals', { id: 'a1', ...appealRow, nextAttemptAt: 5 });
+      expect(await storage.pickDue('reports', 5)).toBeUndefined();
+      expect(await storage.pickDue('reports', 10)).toBe('r1');
+      expect(await storage.pickDue('appeals', 10)).toBe('a1');
+      await storage.update('reports', { id: 'r1' }, { status: 'failed' });
+      expect(await storage.pickDue('reports', 10)).toBeUndefined();
+      expect(await storage.claim('reports', 'r1', 10, 100)).toBeUndefined();
     });
   });
 
@@ -360,7 +415,7 @@ describe.each(factories)('storage on %s', (name, make) => {
       expect(await storage.missingMigrations()).toEqual(['0001_init']);
       await storage.migrate();
       const { rows } = await sql<{ t: string }>`SELECT table_name AS t FROM information_schema.tables WHERE table_schema = ${schema} ORDER BY 1`.execute(db);
-      expect(rows.map((r) => r.t)).toContain('x_outbox');
+      expect(rows.map((r) => r.t)).toContain('x_items');
       expect(rows.map((r) => r.t)).toContain('x_migrations');
     });
 
@@ -383,7 +438,7 @@ describe('migrations (SQLite)', () => {
     expect(await storage.migrate()).toEqual(['0001_init']);
     expect(await storage.migrate()).toEqual([]);
     const { rows } = await sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'app_ts_%' ORDER BY name`.execute(db);
-    expect(rows.map((r) => r.name)).toEqual(['app_ts_appeals', 'app_ts_enforcements', 'app_ts_migrations', 'app_ts_notifications', 'app_ts_outbox', 'app_ts_reports', 'app_ts_webhook_events']);
+    expect(rows.map((r) => r.name)).toEqual(['app_ts_appeals', 'app_ts_enforcements', 'app_ts_items', 'app_ts_migrations', 'app_ts_notifications', 'app_ts_reports', 'app_ts_webhook_events']);
   });
 
   it('refuses prototype tables', async () => {
@@ -419,8 +474,20 @@ describe('migrations sql', () => {
   });
 
   it('--since prints only later migrations; --schema qualifies names', () => {
-    expect(migrationsSql({ dialect: 'postgres', since: MIGRATIONS.at(-1)!.id })).not.toContain('tskit_outbox');
-    expect(migrationsSql({ dialect: 'postgres', schema: 'tskit', tablePrefix: 'p_' })).toContain('"tskit"."p_outbox"');
+    expect(migrationsSql({ dialect: 'postgres', since: MIGRATIONS.at(-1)!.id })).not.toContain('tskit_items');
+    expect(migrationsSql({ dialect: 'postgres', schema: 'tskit', tablePrefix: 'p_' })).toContain('"tskit"."p_items"');
+  });
+
+  it('--out: one file per migration, each creating the migrations table and ending with its id', () => {
+    const files = migrationFiles({ dialect: 'sqlite' });
+    expect(files.map((f) => f.name)).toEqual(['tskit_0001_init.sql']);
+    expect(files[0]!.sql).toContain('CREATE TABLE IF NOT EXISTS "tskit_migrations"');
+    expect(files[0]!.sql.trimEnd().split('\n').at(-1)).toMatch(/^INSERT INTO "tskit_migrations" \(id, applied_at\) VALUES \('0001_init'/);
+    const db = new DatabaseSync(':memory:');
+    db.exec(files[0]!.sql);
+    expect((db.prepare(`SELECT id FROM tskit_migrations`).all() as { id: string }[]).map((r) => r.id)).toEqual(['0001_init']);
+    db.close();
+    expect(migrationFiles({ dialect: 'postgres', since: '0001_init' })).toEqual([]);
   });
 });
 

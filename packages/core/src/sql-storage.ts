@@ -7,7 +7,7 @@ import {
   LOCK_KINDS,
   type LockKind,
   LockTimeout,
-  type OutboxRow,
+  primaryKey,
   type Storage,
   type StorageOps,
   type StorageTx,
@@ -86,7 +86,7 @@ export function sqlStorage<Tx>(ex: SqlExecutor<Tx>, opts: SqlStorageOptions = {}
             ? JSON.parse(v as string)
             : type === 'bool'
               ? v === true || v === 1 || v === '1' || v === 't'
-              : type === 'int' || type === 'bigint' || type === 'identity'
+              : type === 'int' || type === 'bigint'
                 ? Number(v)
                 : v;
     }
@@ -106,6 +106,7 @@ export function sqlStorage<Tx>(ex: SqlExecutor<Tx>, opts: SqlStorageOptions = {}
         if (cond === null) return `${c} IS NULL`;
         if (cond && typeof cond === 'object' && !Array.isArray(cond)) {
           const [op, v] = Object.entries(cond)[0] as [string, unknown];
+          if (op === 'notNull') return `${c} IS NOT NULL`;
           if (op === 'in') {
             const list = v as unknown[];
             return list.length ? `${c} IN (${list.map((x) => this.p(encode(type, x))).join(', ')})` : '1 = 0';
@@ -131,20 +132,29 @@ export function sqlStorage<Tx>(ex: SqlExecutor<Tx>, opts: SqlStorageOptions = {}
     }
   }
 
+  const DUE = {
+    items: 'queued_gen > done_gen',
+    reports: "status = 'pending'",
+    appeals: "status = 'pending'",
+  } as const;
+  /** Null-safe equality. */
+  const same = dialect === 'postgres' ? 'IS NOT DISTINCT FROM' : 'IS';
+
   function ops(tx: Tx | undefined): StorageOps {
     const q = (s: string, p: unknown[]) => run(s, p, tx);
+    const pk = (table: TableName) => `"${col(table, primaryKey(table)).column}"`;
     return {
       async insert(table, row, o) {
-        const entries = Object.entries(row as Record<string, unknown>).filter(([, v]) => v !== undefined);
+        const entries = Object.entries(row as unknown as Record<string, unknown>).filter(([, v]) => v !== undefined);
         const s = new Sql();
         const cols = entries.map(([f]) => `"${col(table, f).column}"`);
         const vals = entries.map(([f, v]) => s.p(encode(col(table, f).type, v)));
         const conflict = o?.onConflict === 'nothing' ? ' ON CONFLICT DO NOTHING' : '';
-        const rows = await q(`INSERT INTO ${names.qualify(table)} (${cols.join(', ')}) VALUES (${vals.join(', ')})${conflict} RETURNING id`, s.params);
+        const rows = await q(`INSERT INTO ${names.qualify(table)} (${cols.join(', ')}) VALUES (${vals.join(', ')})${conflict} RETURNING ${pk(table)}`, s.params);
         return rows.length > 0;
       },
       async get(table, id) {
-        const rows = await q(`SELECT * FROM ${names.qualify(table)} WHERE id = ${dollar ? '$1' : '?'}`, [id]);
+        const rows = await q(`SELECT * FROM ${names.qualify(table)} WHERE ${pk(table)} = ${dollar ? '$1' : '?'}`, [id]);
         return rows[0] ? decode(table, rows[0]) : undefined;
       },
       async find<T extends TableName>(table: T, where: Where<Tables[T]>, o: FindOptions<Tables[T]> = {}) {
@@ -167,26 +177,73 @@ export function sqlStorage<Tx>(ex: SqlExecutor<Tx>, opts: SqlStorageOptions = {}
           .filter(([, v]) => v !== undefined)
           .map(([f, v]) => `"${col(table, f).column}" = ${s.p(encode(col(table, f).type, v))}`);
         if (!sets.length) throw new Error(`update ${table}: empty patch`);
-        const sql = `UPDATE ${names.qualify(table)} SET ${sets.join(', ')} WHERE ${s.where(table, where as Record<string, unknown>)} RETURNING id`;
-        return (await q(sql, s.params)).map((r) => String(r.id));
+        const sql = `UPDATE ${names.qualify(table)} SET ${sets.join(', ')} WHERE ${s.where(table, where as Record<string, unknown>)} RETURNING ${pk(table)}`;
+        return (await q(sql, s.params)).map((r) => String(Object.values(r)[0]));
       },
       async delete(table, where, o) {
         const s = new Sql();
         const limit = Math.max(1, Math.trunc(o?.limit ?? 1000));
         const t = names.qualify(table);
-        const sql = `DELETE FROM ${t} WHERE id IN (SELECT id FROM ${t} WHERE ${s.where(table, where as Record<string, unknown>)} LIMIT ${limit}) RETURNING id`;
+        const sql = `DELETE FROM ${t} WHERE ${pk(table)} IN (SELECT ${pk(table)} FROM ${t} WHERE ${s.where(table, where as Record<string, unknown>)} LIMIT ${limit}) RETURNING ${pk(table)}`;
         return (await q(sql, s.params)).length;
       },
-      async dueOutboxHeads(now, limit, key) {
+      async pickDue(table, now) {
         const s = new Sql();
-        const t = names.qualify('outbox');
         const n = s.p(now);
         const sql =
-          `SELECT o.* FROM ${t} o WHERE o.status = 'pending' AND o.next_attempt_at <= ${n} AND o.lease_until < ${dollar ? n : s.p(now)}` +
-          (key === undefined ? '' : ` AND o.order_key = ${s.p(key)}`) +
-          ` AND NOT EXISTS (SELECT 1 FROM ${t} p WHERE p.order_key = o.order_key AND p.status = 'pending' AND p.pos < o.pos)` +
-          ` ORDER BY o.pos LIMIT ${Math.max(1, Math.trunc(limit))}`;
-        return (await q(sql, s.params)).map((r) => decode('outbox', r) as OutboxRow);
+          `SELECT ${pk(table)} AS k FROM ${names.qualify(table)} WHERE ${DUE[table]} AND next_attempt_at <= ${n}` +
+          ` AND (claimed_until IS NULL OR claimed_until <= ${dollar ? n : s.p(now)}) ORDER BY next_attempt_at LIMIT 1`;
+        const [row] = await q(sql, s.params);
+        return row ? String(row.k) : undefined;
+      },
+      async claim(table, key, now, until) {
+        const s = new Sql();
+        const sql =
+          `UPDATE ${names.qualify(table)} SET claimed_until = ${s.p(until)}, attempts = attempts + 1` +
+          ` WHERE ${pk(table)} = ${s.p(key)} AND ${DUE[table]} AND next_attempt_at <= ${s.p(now)}` +
+          ` AND (claimed_until IS NULL OR claimed_until <= ${s.p(now)}) RETURNING *`;
+        const [row] = await q(sql, s.params);
+        return row ? (decode(table, row) as never) : undefined;
+      },
+      async enqueueItem(ref, now) {
+        const s = new Sql();
+        const t = names.qualify('items');
+        const [r, n, iso] = [s.p(ref), s.p(now), s.p(new Date(now).toISOString())];
+        // `?` placeholders bind in text order.
+        const isoAgain = dollar ? iso : s.p(new Date(now).toISOString());
+        const nAgain = dollar ? n : s.p(now);
+        await q(
+          `INSERT INTO ${t} AS cur (ref, queued_gen, next_attempt_at, updated_at) VALUES (${r}, 1, ${n}, ${iso})` +
+            ` ON CONFLICT (ref) DO UPDATE SET queued_gen = cur.queued_gen + 1, rejected_at = NULL, updated_at = ${isoAgain},` +
+            ` next_attempt_at = CASE WHEN cur.queued_gen > cur.done_gen THEN cur.next_attempt_at ELSE ${nAgain} END,` +
+            ` attempts = CASE WHEN cur.queued_gen > cur.done_gen THEN cur.attempts ELSE 0 END`,
+          s.params,
+        );
+      },
+      async recordItem(ref, r) {
+        const s = new Sql();
+        const cols: Record<string, string> = { ref: s.p(ref), updated_at: s.p(new Date().toISOString()), done_gen: s.p(r.doneGen ?? 0) };
+        const set = ['updated_at = excluded.updated_at'];
+        if (r.version) {
+          cols.sent_version = s.p(r.version.hash);
+          cols.sent_seq = s.p(r.version.seq);
+          // Both read the old row: a resend of an unchanged version keeps its sequence number.
+          set.push(`sent_seq = CASE WHEN cur.sent_version ${same} excluded.sent_version THEN cur.sent_seq ELSE excluded.sent_seq END`, 'sent_version = excluded.sent_version');
+        }
+        if (r.doneGen !== undefined) set.push('done_gen = CASE WHEN cur.done_gen > excluded.done_gen THEN cur.done_gen ELSE excluded.done_gen END');
+        if (r.lastError !== undefined) {
+          cols.last_error = s.p(r.lastError);
+          set.push('last_error = excluded.last_error');
+        }
+        if (r.rejectedAt !== undefined) {
+          cols.rejected_at = s.p(r.rejectedAt);
+          set.push('rejected_at = excluded.rejected_at');
+        }
+        await q(
+          `INSERT INTO ${names.qualify('items')} AS cur (${Object.keys(cols).join(', ')}) VALUES (${Object.values(cols).join(', ')})` +
+            ` ON CONFLICT (ref) DO UPDATE SET ${set.join(', ')}`,
+          s.params,
+        );
       },
     };
   }

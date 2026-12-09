@@ -1,5 +1,5 @@
-import { existsSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
@@ -7,7 +7,7 @@ import {
   CoopAdmin,
   entityFields,
   loadState,
-  type OutboxRow,
+  migrationFiles,
   migrationsSql,
   saveState,
   type Storage,
@@ -30,12 +30,13 @@ Commands:
   sync                     Show what Coop needs to match tskit.config.js; --yes applies it,
                            seeds HMA banks and writes the state file
   doctor                   Check Coop, HMA, callbacks, the signing key, the webhook URL, media
-                           reachability from HMA, and the outbox
+                           reachability from HMA, and (with --db) item syncs, reports and appeals
   webhooks list            Recent webhook deliveries stored by the app (needs --db)
   webhooks replay <id>     Re-send a stored, signed delivery to the app ('latest' for the newest)
   migrate                  Apply the tskit migrations to the app's database (needs --db)
-  migrations sql           Print the migrations' SQL, for the app's own migration tool
-                           (--dialect postgres|sqlite, [--prefix], [--schema], [--since <id>])
+  migrations sql           The migrations' SQL for the app's own migration tool: one file per
+                           migration with --out <dir>, else printed (--dialect postgres|sqlite,
+                           [--prefix], [--schema], [--since <id>], [--out <dir>])
 
 Options:
   --config <path>          Config file (default: tskit.config.js in the current directory)
@@ -47,8 +48,9 @@ Options:
   --schema <name>          Postgres schema of the tskit tables
   --dialect <dialect>      postgres or sqlite (migrations sql)
   --since <id>             Only the migrations after this one (migrations sql)
+  --out <dir>              Write tskit_<id>.sql files into this directory (migrations sql)
   --url <url>              Where to replay to (default: config webhookUrl)
-  --media-url <url>        Media URL for HMA to fetch (doctor; default: the newest one in the outbox)
+  --media-url <url>        A media URL the app hands to Coop, for HMA to fetch (doctor)
 `;
 
 interface Context {
@@ -234,23 +236,16 @@ async function doctor(ctx: Context, opts: { db?: string; prefix?: string; schema
       const hma = new HmaClient({ url: config.hma.url });
       if (await hma.healthy()) {
         ok(`HMA reachable at ${config.hma.url}`);
-        await checkMediaFromHma(hma, ctx, storage, opts.mediaUrl, { ok, bad, warn });
+        await checkMediaFromHma(hma, ctx, opts.mediaUrl, { ok, bad, warn });
       } else bad(`HMA not reachable at ${config.hma.url}`);
     }
 
     if (storage) {
-      const parked = await storage.find('outbox', { status: 'parked' }, { orderBy: 'pos', limit: 10 });
-      const parkedCount = await storage.count('outbox', { status: 'parked' });
-      const pending = await storage.count('outbox', { status: 'pending' });
-      if (parkedCount) {
-        bad(`${parkedCount} outbox item(s) parked:`);
-        for (const p of parked) console.log(`    ${p.kind} ${p.orderKey}: ${p.lastError}`);
-      } else ok('no parked outbox items');
-      if (pending) warn(`${pending} outbox item(s) waiting for delivery`);
+      await checkDelivery(storage, { ok, bad, warn });
       const failedHooks = (await storage.find('webhook_events', { outcome: null })).filter((e) => e.error);
       if (failedHooks.length) warn(`${failedHooks.length} webhook delivery(ies) failed in the app; see \`tskit webhooks list\``);
     } else {
-      warn('outbox not checked: pass --db <app database> (or TSKIT_DB)');
+      warn('item syncs, reports and appeals not checked: pass --db <app database> (or TSKIT_DB)');
     }
   } finally {
     await opened?.close();
@@ -263,19 +258,37 @@ const ago = (ms: number) => {
   return s < 120 ? `${s}s ago` : s < 7200 ? `${Math.round(s / 60)} min ago` : s < 172_800 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86_400)} days ago`;
 };
 
-/** A media URL the app has sent to Coop: the newest outbox item with a URL in an image or video field. */
-export function recentMediaUrl(config: TrustSafetyConfig, rows: OutboxRow[]): string | null {
-  const mediaFields = new Set(
-    Object.values(config.entities).flatMap((e) => entityFields(e).filter((f) => f.type === 'image' || f.type === 'video').map((f) => f.name)),
-  );
-  for (const row of rows) {
-    for (const item of (row.payload as { items?: { data?: Record<string, unknown> }[] })?.items ?? []) {
-      for (const [field, value] of Object.entries(item.data ?? {})) {
-        if (mediaFields.has(field) && typeof value === 'string' && /^https?:\/\//.test(value)) return value;
-      }
+type Out = { ok: (m: string) => void; bad: (m: string) => void; warn: (m: string) => void };
+
+/** Item syncs (whichever mechanism called `syncItem`), reports and appeals that failed or are backing off. */
+export async function checkDelivery(storage: Storage, out: Out): Promise<void> {
+  const list = (rows: { key: string; lastError: string | null }[]) => {
+    for (const r of rows.slice(0, 10)) console.log(`    ${r.key}: ${r.lastError ?? ''}`);
+  };
+  const rejected = await storage.find('items', { rejectedAt: { notNull: true } }, { orderBy: 'updatedAt', desc: true });
+  if (rejected.length) {
+    out.bad(`${rejected.length} item(s) rejected by Coop; each is sent again after its next edit:`);
+    list(rejected.map((r) => ({ key: r.ref, lastError: r.lastError })));
+  } else out.ok('no item rejected by Coop');
+  const failing = await storage.find('items', { lastError: { notNull: true }, rejectedAt: null }, { orderBy: 'updatedAt', desc: true });
+  if (failing.length) {
+    out.warn(`${failing.length} item sync(s) failed on their last attempt and are retried:`);
+    list(failing.map((r) => ({ key: r.ref, lastError: r.lastError })));
+  }
+  const pendingItems = (await storage.find('items', { attempts: { gt: 0 } })).filter((r) => r.queuedGen > r.doneGen).length;
+  if (pendingItems) out.warn(`${pendingItems} enqueued item sync(s) backing off`);
+  for (const table of ['reports', 'appeals'] as const) {
+    const failed = await storage.find(table, { status: 'failed' }, { orderBy: 'createdAt', desc: true });
+    if (failed.length) {
+      out.bad(`${failed.length} ${table === 'reports' ? 'report' : 'appeal'}(s) rejected by Coop (failed):`);
+      list(failed.map((r) => ({ key: r.id, lastError: r.lastError })));
+    } else out.ok(`no failed ${table}`);
+    const retrying = await storage.find(table, { status: 'pending', attempts: { gt: 0 } }, { orderBy: 'createdAt' });
+    if (retrying.length) {
+      out.warn(`${retrying.length} ${table === 'reports' ? 'report' : 'appeal'}(s) backing off:`);
+      list(retrying.map((r) => ({ key: r.id, lastError: r.lastError })));
     }
   }
-  return null;
 }
 
 /**
@@ -285,14 +298,12 @@ export function recentMediaUrl(config: TrustSafetyConfig, rows: OutboxRow[]): st
 async function checkMediaFromHma(
   hma: HmaClient,
   ctx: Context,
-  storage: Storage | null,
-  given: string | undefined,
-  out: { ok: (m: string) => void; bad: (m: string) => void; warn: (m: string) => void },
+  url: string | undefined,
+  out: Out,
 ): Promise<void> {
-  const url = given ?? (storage ? recentMediaUrl(ctx.config, await storage.find('outbox', { kind: 'item' }, { orderBy: 'pos', desc: true, limit: 200 })) : null);
   if (!url) {
     const hasMedia = Object.values(ctx.config.entities).some((e) => entityFields(e).some((f) => f.type === 'image' || f.type === 'video'));
-    if (hasMedia) out.warn('media not checked from HMA: pass --media-url <a URL the app hands to Coop>, or --db once the app has submitted media');
+    if (hasMedia) out.warn('media not checked from HMA: pass --media-url <a URL the app hands to Coop>');
     return;
   }
   try {
@@ -362,9 +373,22 @@ async function migrate(from: string, opts: DbOptions): Promise<number> {
   }
 }
 
-function printMigrations(opts: { dialect?: string; prefix?: string; schema?: string; since?: string }): number {
-  if (opts.dialect !== 'postgres' && opts.dialect !== 'sqlite') throw new Error('usage: tskit migrations sql --dialect postgres|sqlite [--prefix <p>] [--schema <s>] [--since <id>]');
-  process.stdout.write(migrationsSql({ dialect: opts.dialect, tablePrefix: opts.prefix, schema: opts.schema, since: opts.since }));
+function printMigrations(opts: { dialect?: string; prefix?: string; schema?: string; since?: string; out?: string }): number {
+  if (opts.dialect !== 'postgres' && opts.dialect !== 'sqlite') {
+    throw new Error('usage: tskit migrations sql --dialect postgres|sqlite [--prefix <p>] [--schema <s>] [--since <id>] [--out <dir>]');
+  }
+  const naming = { dialect: opts.dialect, tablePrefix: opts.prefix, schema: opts.schema, since: opts.since } as const;
+  if (!opts.out) {
+    process.stdout.write(migrationsSql(naming));
+    return 0;
+  }
+  mkdirSync(opts.out, { recursive: true });
+  const files = migrationFiles(naming);
+  for (const f of files) {
+    writeFileSync(join(opts.out, f.name), f.sql);
+    console.log(`wrote ${join(opts.out, f.name)}`);
+  }
+  if (!files.length) console.log('no migrations after --since');
   return 0;
 }
 
@@ -394,6 +418,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       schema: { type: 'string' },
       dialect: { type: 'string' },
       since: { type: 'string' },
+      out: { type: 'string' },
       url: { type: 'string' },
       'media-url': { type: 'string' },
       help: { type: 'boolean', short: 'h' },

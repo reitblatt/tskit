@@ -12,17 +12,17 @@ describe.each(storages)('TrustSafety with %s storage', (_name, makeStorage) => {
 
   async function reportAndDeliver(app: App, reporter: string, target = { entity: 'post', id: 'p_1' }, policy = 'spam') {
     const report = await app.ts.report({ reporter: user(reporter), target, policy, details: 'ads' });
-    await app.ts.outbox.drain();
+    await app.ts.deliver();
     return report;
   }
 
   describe('reports', () => {
-    it('snapshots the target with thread context and delivers through the outbox', async () => {
+    it('snapshots the target with thread context and is sent by the next poll', async () => {
       const app = await setup();
       const report = await app.ts.report({ reporter: user('u_rep2'), target: { entity: 'comment', id: 'c_2' }, policy: 'harassment', details: ' rude ' });
       expect(report.status).toBe('pending');
       app.db.comments.get('c_2')!.body = 'edited after the report';
-      await app.ts.outbox.drain();
+      await app.ts.deliver();
       const sent = app.coop.calls.find((c) => c.kind === 'report')!.payload as Record<string, any>;
       expect(sent.reporter).toEqual({ kind: 'user', id: 'u_rep2', typeId: 'T_user' });
       expect(sent.reportedForReason).toEqual({ policyId: 'P_harassment', reason: 'rude' });
@@ -187,7 +187,7 @@ describe.each(storages)('TrustSafety with %s storage', (_name, makeStorage) => {
       expect(app.banked).toEqual(['knownBad:ph_1']);
       const enf = (await app.ts.enforcementsFor(user('u_author')))[0]!;
       const appeal = await app.ts.appeal({ user: user('u_author'), enforcementId: enf.id, reason: 'my own photo' });
-      await app.ts.outbox.drain();
+      await app.ts.deliver();
       const body = JSON.stringify({ appealDecision: 'ACCEPT', appealId: appeal.id, item: photo, custom: {} });
       expect((await deliver(app.ts, body)).body.outcome).toBe('appeal accepted; reversed; removed from knownBad');
       expect(app.unbanked).toEqual(['knownBad:41']);
@@ -200,7 +200,7 @@ describe.each(storages)('TrustSafety with %s storage', (_name, makeStorage) => {
       await deliver(app.ts, actionBody({ effect: 'ban', item: photo, moderator: true }));
       const enf = (await app.ts.enforcementsFor(user('u_author')))[0]!;
       const appeal = await app.ts.appeal({ user: user('u_author'), enforcementId: enf.id, reason: 'x' });
-      await app.ts.outbox.drain();
+      await app.ts.deliver();
       await deliver(app.ts, JSON.stringify({ appealDecision: 'REJECT', appealId: appeal.id, item: photo, custom: {} }));
       expect(app.unbanked).toEqual([]);
     });
@@ -270,7 +270,7 @@ describe.each(storages)('TrustSafety with %s storage', (_name, makeStorage) => {
       expect((await app.ts.status(ref)).state).toBe('removed');
       const enf = (await app.ts.enforcementsFor(user('u_author'))).find((e) => e.effect === 'remove')!;
       const appeal = await app.ts.appeal({ user: user('u_author'), enforcementId: enf.id, reason: 'false match' });
-      await app.ts.outbox.drain();
+      await app.ts.deliver();
       await deliver(app.ts, JSON.stringify({ appealDecision: 'ACCEPT', appealId: appeal.id, item: { id: 'ph_1', typeId: 'T_photo' }, custom: {} }));
       expect(await app.ts.status(ref)).toMatchObject({ state: 'published', enforcements: [] });
     });
@@ -340,7 +340,7 @@ describe.each(storages)('TrustSafety with %s storage', (_name, makeStorage) => {
       const app = await setup();
       const enf = await removed(app);
       const appeal = await app.ts.appeal({ user: user('u_author'), enforcementId: enf.id, reason: 'I make these myself' });
-      await app.ts.outbox.drain();
+      await app.ts.deliver();
       expect(app.coop.calls.find((c) => c.kind === 'appeal')!.payload).toMatchObject({
         appealId: appeal.id,
         appealedBy: { id: 'u_author', typeId: 'T_user' },
@@ -369,7 +369,7 @@ describe.each(storages)('TrustSafety with %s storage', (_name, makeStorage) => {
       const app = await setup();
       const enf = await removed(app);
       const appeal = await app.ts.appeal({ user: user('u_author'), enforcementId: enf.id, reason: 'hobby' });
-      await app.ts.outbox.drain();
+      await app.ts.deliver();
       const decided: string[] = [];
       app.ts.on('appeal.decided', (e) => decided.push(e.appeal.status));
       const body = JSON.stringify({ appealDecision: 'ACCEPT', appealId: appeal.id, appealedBy: { id: 'u_author', typeId: 'T_user' }, custom: {}, item: post });
@@ -403,15 +403,19 @@ describe.each(storages)('TrustSafety with %s storage', (_name, makeStorage) => {
     });
   });
 
-  describe('submit', () => {
-    it('maps entity data to a Coop item and keeps per-item order', async () => {
+  describe('syncItem', () => {
+    it('maps the current entity data to a Coop item', async () => {
       const app = await setup();
-      await app.ts.submit({ entity: 'post', id: 'p_1' });
+      await app.ts.enqueueSync({ entity: 'post', id: 'p_1' });
       app.db.posts.get('p_1')!.title = 'Edited';
-      await app.ts.submit({ entity: 'post', id: 'p_1' });
-      await app.ts.outbox.drain();
+      // A ref-only sync loads at send time: the edit before the send is what Coop gets.
+      await app.ts.deliver();
+      await app.ts.syncItem({ entity: 'post', id: 'p_1' });
       const titles = app.coop.calls.map((c) => (c.payload as { items: { data: { title: string } }[] }).items[0]!.data.title);
-      expect(titles).toEqual(['Cheap watches', 'Edited']);
+      expect(titles).toEqual(['Edited', 'Edited']);
+      expect(app.coop.calls[0]!.payload).toEqual({
+        items: [{ id: 'p_1', typeId: 'T_post', data: { title: 'Edited', body: 'buy now', author: { id: 'u_author', typeId: 'T_user' } } }],
+      });
     });
   });
 });

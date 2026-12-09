@@ -1,28 +1,29 @@
 import { randomBytes } from 'node:crypto';
 
-export interface OutboxRow {
-  id: string;
-  /** Database-assigned delivery order. */
-  pos: number;
-  /** `nextSeq()` when written: orders the row against decisions for the R3 guards. */
-  seq: number;
-  kind: 'item' | 'report' | 'appeal';
-  /** Rows with the same key are delivered in `pos` order (an item's edits, for example). */
-  orderKey: string;
-  refId: string | null;
-  payload: unknown;
-  status: 'pending' | 'done' | 'parked';
-  /** Incremented when a row is claimed: a row with attempts > 0 was handed to Coop at least once. */
-  attempts: number;
+/** Delivery state shared by items, reports and appeals (design-storage.md §3.3). */
+export interface DeliveryState {
+  /** Epoch ms: not sent before this. */
   nextAttemptAt: number;
-  /** Epoch ms until which a claim holds the row; 0 when unclaimed. */
-  leaseUntil: number;
-  claimToken: string | null;
+  /** Epoch ms until which one sender holds the row; null when unclaimed. */
+  claimedUntil: number | null;
+  /** Sends since the last success: a claim adds one. */
+  attempts: number;
   lastError: string | null;
-  createdAt: string;
-  deliveredAt: string | null;
-  /** An item version submitted by a library effect (e.g. `suspended` set), not by the app. */
-  byEffect: boolean;
+}
+
+/** One row per item the app has synced or enqueued (primary key `ref`). */
+export interface ItemRow extends DeliveryState {
+  ref: string;
+  /** R3: `versionHash` of the last version sent (recorded before the send). */
+  sentVersion: string | null;
+  /** R3: `nextSeq()` when `sentVersion` last changed. */
+  sentSeq: number | null;
+  /** Bumped by every `enqueueSync`; the row is pending while it is ahead of `doneGen`. */
+  queuedGen: number;
+  doneGen: number;
+  /** Coop rejected the last version (400/413/422); cleared by a later success or enqueue. */
+  rejectedAt: string | null;
+  updatedAt: string;
 }
 
 export interface WebhookEventRow {
@@ -69,7 +70,7 @@ export interface EnforcementRow {
   reversedSeq: number | null;
 }
 
-export interface ReportRow {
+export interface ReportRow extends DeliveryState {
   id: string;
   reporter: string;
   target: string;
@@ -80,9 +81,11 @@ export interface ReportRow {
   resolution: 'actioned' | 'no_violation' | null;
   createdAt: string;
   resolvedAt: string | null;
+  /** The Coop `/report` body, snapshotted when the report was made. */
+  payload: unknown;
 }
 
-export interface AppealRow {
+export interface AppealRow extends DeliveryState {
   id: string;
   enforcementId: string;
   userId: string;
@@ -90,6 +93,9 @@ export interface AppealRow {
   status: 'pending' | 'submitted' | 'accepted' | 'rejected' | 'failed';
   createdAt: string;
   decidedAt: string | null;
+  /** The Coop `/report/appeal` body. */
+  payload: unknown;
+  coopAppealId: string | null;
 }
 
 export interface NotificationRow {
@@ -105,7 +111,7 @@ export interface NotificationRow {
 }
 
 export interface Tables {
-  outbox: OutboxRow;
+  items: ItemRow;
   webhook_events: WebhookEventRow;
   enforcements: EnforcementRow;
   reports: ReportRow;
@@ -114,10 +120,14 @@ export interface Tables {
 }
 
 export type TableName = keyof Tables;
-/** A row as inserted: `outbox.pos` is assigned by the database. */
-export type InsertRow<T extends TableName> = T extends 'outbox' ? Omit<OutboxRow, 'pos'> : Tables[T];
+export type InsertRow<T extends TableName> = Tables[T];
+/** Tables with delivery state, sent by the poller. */
+export type DeliveryTable = 'items' | 'reports' | 'appeals';
 
-export type Cond<V> = V | null | { lt: V } | { lte: V } | { gt: V } | { gte: V } | { in: readonly V[] };
+/** Primary key field of each table: `id`, except `items` (`ref`). */
+export const primaryKey = (table: TableName): string => (table === 'items' ? 'ref' : 'id');
+
+export type Cond<V> = V | null | { lt: V } | { lte: V } | { gt: V } | { gte: V } | { in: readonly V[] } | { notNull: true };
 /** AND of all keys; `null` = IS NULL. */
 export type Where<R> = { [K in keyof R]?: Cond<NonNullable<R[K]>> };
 export interface FindOptions<R> {
@@ -130,19 +140,32 @@ export interface FindOptions<R> {
 export interface StorageOps {
   /** With `onConflict: 'nothing'`, returns false instead of inserting when a unique index already has the row. */
   insert<T extends TableName>(table: T, row: InsertRow<T>, opts?: { onConflict?: 'nothing' }): Promise<boolean>;
+  /** By primary key (`ref` for items). */
   get<T extends TableName>(table: T, id: string): Promise<Tables[T] | undefined>;
   find<T extends TableName>(table: T, where: Where<Tables[T]>, opts?: FindOptions<Tables[T]>): Promise<Tables[T][]>;
   count<T extends TableName>(table: T, where: Where<Tables[T]>): Promise<number>;
-  /** Returns the ids changed (`RETURNING id`). `where` must not be empty. */
+  /** Returns the primary keys changed (`RETURNING id`). `where` must not be empty. */
   update<T extends TableName>(table: T, where: Where<Tables[T]>, patch: Partial<Tables[T]>): Promise<string[]>;
   /** Deletes up to `limit` (default 1000) matching rows; returns how many. */
   delete<T extends TableName>(table: T, where: Where<Tables[T]>, opts?: { limit?: number }): Promise<number>;
-  /** Pending outbox rows that are first by `pos` among pending rows of their order key, due, and not leased. */
-  dueOutboxHeads(now: number, limit: number, key?: string): Promise<OutboxRow[]>;
+  /** Key of the oldest due, unclaimed, pending row (items: `queued_gen > done_gen`; reports, appeals: `status = 'pending'`). */
+  pickDue(table: DeliveryTable, now: number): Promise<string | undefined>;
+  /**
+   * Claims `key` until `until` if it is still pending, due and unclaimed (`attempts + 1`);
+   * the claimed row, or undefined when another sender has it.
+   */
+  claim<T extends DeliveryTable>(table: T, key: string, now: number, until: number): Promise<Tables[T] | undefined>;
+  /** `enqueueSync`: marks the item pending (design-storage.md §3.3); never touches the claim. */
+  enqueueItem(ref: string, now: number): Promise<void>;
+  /**
+   * `syncItem`'s writes, as one upsert: `version` sets `sentVersion` (and `sentSeq` when the hash
+   * changed); `doneGen` raises `doneGen` to at least it; `lastError`/`rejectedAt` are set as given.
+   */
+  recordItem(ref: string, r: { version?: { hash: string; seq: number }; doneGen?: number; lastError?: string | null; rejectedAt?: string | null }): Promise<void>;
 }
 
-export type LockKind = 'item' | 'ref' | 'wh' | 'outbox' | 'migrate';
-export const LOCK_KINDS: readonly LockKind[] = ['item', 'ref', 'wh', 'outbox', 'migrate'];
+export type LockKind = 'ref' | 'wh' | 'migrate';
+export const LOCK_KINDS: readonly LockKind[] = ['ref', 'wh', 'migrate'];
 
 export interface StorageTx extends StorageOps {
   /**
@@ -153,7 +176,7 @@ export interface StorageTx extends StorageOps {
   lock(kind: LockKind, key: string, opts?: { timeoutMs?: number }): Promise<void>;
   /** SAVEPOINT; rolls back to it if `fn` throws, then rethrows. */
   savepoint<R>(fn: () => Promise<R>): Promise<R>;
-  /** The handle app hooks and `schedule()` receive as `tx`: it carries the app's Kysely plugins. */
+  /** The handle app hooks receive as `tx`: it carries the app's Kysely plugins. */
   readonly handle: unknown;
 }
 

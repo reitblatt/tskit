@@ -9,12 +9,13 @@ import {
   userEntityKey,
   validateConfig,
 } from './config.js';
-import { CoopClient } from './coop.js';
+import { classifyCoopResponse, CoopClient, CoopError, CoopRetryableError } from './coop.js';
+import { Delivery, type DeliveryConfig, type DeliveryTestHooks } from './delivery.js';
 import { type EntityData, type MediaUrlFn, refValueId, toCoopItem } from './items.js';
 import { DEFAULT_MESSAGES, listNames, render } from './messages.js';
-import { Outbox, type OutboxOptions } from './outbox.js';
 import { createR3Guard, DUPLICATE, holdsInScope, type LedgerWriter, type R3Guard, reportsBefore } from './r3/guard.js';
 import { eventIdFor, nextSeq } from './r3/seq.js';
+import { versionHash } from './r3/versions.js';
 import { type EntityRef, formatRef, fromCoopId, parseRef, ref as makeRef, toCoopId } from './refs.js';
 import { loadState, stateFilePath, type TrustSafetyState } from './state.js';
 import {
@@ -24,7 +25,6 @@ import {
   type IsolationLevel,
   newId,
   type NotificationRow,
-  type OutboxRow,
   type ReportRow,
   type Storage,
   type StorageTx,
@@ -78,17 +78,23 @@ export interface TxOptions {
 export type Loader = (id: string, opts: HookOptions) => MaybePromise<EntityData | null | undefined>;
 
 /** Barriers for multi-instance tests. */
-export interface TestHooks {
-  afterLoad?: (ref: EntityRef) => unknown;
-  beforeInsert?: (ref: EntityRef) => unknown;
-  afterClaimRead?: (rows: OutboxRow[]) => unknown;
-  beforeRecord?: (row: OutboxRow) => unknown;
+export interface TestHooks extends DeliveryTestHooks {
+  /** `syncItem`: after the version is recorded, before `/items/async`. */
+  beforeItemSend?: (ref: EntityRef) => unknown;
   afterBank?: (event: ModerationEvent) => unknown;
   afterEffects?: (event: ModerationEvent) => unknown;
   beforeLedgerTx?: (event: ModerationEvent) => unknown;
-  /** The outbox clock. */
+  /** The delivery clock (claims, backoff, `next_attempt_at`). */
   now?: () => number;
 }
+
+/** What `syncItem` did. Coop and network failures throw `CoopRetryableError`. */
+export type SyncResult =
+  | { status: 'sent' }
+  /** The loader returned nothing; nothing was sent. */
+  | { status: 'gone' }
+  /** Coop will never accept this payload (400, 413, 422); `item.rejected` is emitted too. */
+  | { status: 'rejected'; error: string };
 
 export interface TrustSafetyOptions<M = undefined> {
   config: TrustSafetyConfig;
@@ -123,7 +129,8 @@ export interface TrustSafetyOptions<M = undefined> {
   media?: (ts: AnyTrustSafety) => M;
   /** Override the REST client (tests). */
   coop?: Pick<CoopClient, 'submitItems' | 'submitReport' | 'submitAppeal'>;
-  outbox?: Pick<OutboxOptions, 'intervalMs' | 'batch' | 'leaseMs' | 'backoffMs' | 'maxAttempts' | 'schedule' | 'sweepMs'>;
+  /** The poller that sends reports, appeals and `enqueueSync` items (design-storage.md §3.3). */
+  delivery?: DeliveryConfig;
   webhooks?: {
     /** Postgres: dispatch transactions at once (each holds a pool connection). Default 4. */
     maxConcurrent?: number;
@@ -133,11 +140,11 @@ export interface TrustSafetyOptions<M = undefined> {
     dispatchMs?: number;
   };
   /**
-   * How long stored webhook deliveries (signed bodies, replayable) and delivered outbox rows are
-   * kept. Pruned hourly while the outbox runs, or with `ts.prune()`. Default 7 days each: longer
-   * than Coop's webhook retries (24 h), so `Coop-Delivery-Id` dedupe still sees the first attempt.
+   * How long stored webhook deliveries (signed bodies, replayable) are kept. Pruned hourly while
+   * the poller runs, or with `ts.prune()`. Default 7 days: longer than Coop's webhook retries
+   * (24 h), so `Coop-Delivery-Id` dedupe still sees the first attempt.
    */
-  retention?: { webhookEventsMs?: number; deliveredOutboxMs?: number };
+  retention?: { webhookEventsMs?: number };
   log?: Pick<Console, 'info' | 'warn' | 'error'>;
   testHooks?: TestHooks;
 }
@@ -206,7 +213,12 @@ export interface TrustSafetyEvents {
    */
   'webhook.refused': { event: ModerationEvent; reason: string; eventId: string; deliveryId: string | null };
   'notification.created': { notification: NotificationRow };
-  'outbox.parked': { row: OutboxRow; error: Error };
+  /** Coop will never accept the item's current data (400, 413, 422): it waits for the next edit. */
+  'item.rejected': { ref: EntityRef; error: Error };
+  /** Coop rejected a report or appeal (400, 413, 422): it is `failed`, and the user may file it again. */
+  'delivery.rejected': { kind: 'report' | 'appeal'; id: string; error: Error };
+  /** Coop answered 401 or 403: check the API key. The send is retried. */
+  'delivery.misconfigured': { kind: 'item' | 'report' | 'appeal'; status: number; error: Error };
 }
 
 export type { WebhookResult } from './webhook.js';
@@ -251,33 +263,18 @@ export class TrustSafety<M = undefined> {
   readonly #effectByActionId: Map<string, string>;
   readonly #listeners = new Map<string, Set<(payload: never) => unknown>>();
   readonly #log: Pick<Console, 'info' | 'warn' | 'error'>;
-  readonly #outbox: Outbox;
+  readonly #delivery: Delivery;
   readonly #r3: R3Guard;
   readonly #test: TestHooks;
   #ready = false;
   #readying: Promise<void> | undefined;
   #pruneTimer: NodeJS.Timeout | undefined;
 
-  /** Outbox views and triggers. */
-  readonly outbox = {
-    pending: (opts: TxOptions = {}) => this.#tx('outbox.pending', opts.tx, (t) => this.#outbox.pending(t)),
-    parked: (opts: TxOptions = {}) => this.#tx('outbox.parked', opts.tx, (t) => this.#outbox.parked(t)),
-    /** Same as `ts.drain()`. */
-    drain: (opts: { maxMs?: number } = {}) => this.drain(opts),
-    /** Queue mode: claims and sends the key's due rows until none is due. Throws when the database is down. */
-    drainKey: (key: string) => {
-      this.#assertReady();
-      return this.#outbox.drainKey(key);
-    },
-    /** Starts a drain now (e.g. after committing an app transaction that submitted). */
-    kick: () => this.#outbox.kick(),
-  };
-
   constructor(opts: TrustSafetyOptions<M>) {
     validateConfig(opts.config);
-    const legacy = opts as { busyTimeoutMs?: unknown; outbox?: { autoStart?: unknown } };
+    const legacy = opts as { busyTimeoutMs?: unknown; outbox?: unknown };
     if (legacy.busyTimeoutMs !== undefined) throw new ConfigError('busyTimeoutMs is gone: pass { tx } to ts calls inside your transactions instead');
-    if (legacy.outbox?.autoStart !== undefined) throw new ConfigError('outbox.autoStart is gone: use outbox.intervalMs: false for no background delivery');
+    if (legacy.outbox !== undefined) throw new ConfigError('outbox is gone: items sync through ts.syncItem() or ts.enqueueSync(); poller options are under delivery');
     if (typeof opts.canReport !== 'function') {
       throw new ConfigError('canReport is required: return whether the reporter can see the item (e.g. `({ data }) => !data.hidden`)');
     }
@@ -310,15 +307,17 @@ export class TrustSafety<M = undefined> {
       this.#coop = new CoopClient({ url: opts.config.coop.url, apiKey: opts.config.coop.apiKey });
     }
     try {
-      this.#outbox = new Outbox({
-        ...opts.outbox,
+      this.#delivery = new Delivery({
+        ...opts.delivery,
         storage: this.storage,
         log: this.#log,
         now: this.#test.now,
         testHooks: this.#test,
-        send: (row) => this.#send(row),
-        onDelivered: (t, row, res) => this.#onDelivered(t, row, res),
-        onParked: (t, row, error) => this.#onParked(t, row, error),
+        send: {
+          items: (row) => this.syncItem(parseRef(row.ref) ?? makeRef('?', row.ref)),
+          reports: (row) => this.#sendReport(row),
+          appeals: (row) => this.#sendAppeal(row),
+        },
       });
     } catch (e) {
       throw new ConfigError((e as Error).message);
@@ -326,7 +325,6 @@ export class TrustSafety<M = undefined> {
     this.#r3 = createR3Guard({
       storage: this.storage,
       config: this.config,
-      maxAttempts: this.#outbox.maxAttempts,
       webhooks: { maxConcurrent: 4, waitMs: 20_000, dispatchMs: 60_000, ...opts.webhooks },
       log: this.#log,
     });
@@ -335,8 +333,9 @@ export class TrustSafety<M = undefined> {
 
   /**
    * Checks once, at startup and outside any app transaction, that the database has the tskit
-   * migrations; then starts the outbox poller and the prune timer. Storage methods throw until it
-   * has succeeded. Only success is remembered: call it again after migrating.
+   * migrations; then starts the delivery poller and the prune timer (unless
+   * `delivery.intervalMs` is false). Storage methods throw until it has succeeded. Only success is
+   * remembered: call it again after migrating.
    */
   ready(): Promise<void> {
     if (this.#ready) return Promise.resolve();
@@ -345,8 +344,8 @@ export class TrustSafety<M = undefined> {
         const missing = await this.storage.missingMigrations();
         if (missing.length) throw new Error(`missing tskit migrations: ${missing.join(', ')}; run \`tskit migrate\` or apply \`tskit migrations sql\``);
         this.#ready = true;
-        this.#outbox.start();
-        if (this.#o.outbox?.intervalMs !== false) {
+        this.#delivery.start();
+        if (this.#o.delivery?.intervalMs !== false) {
           this.#pruneTimer = setInterval(() => this.prune().catch((e) => this.#log.warn('[tskit] prune failed', e)), 3600_000);
           this.#pruneTimer.unref();
         }
@@ -386,7 +385,7 @@ export class TrustSafety<M = undefined> {
   in(tx: unknown) {
     const o = { tx };
     return {
-      submit: (ref: EntityRef, data?: EntityData) => this.submit(ref, data, o),
+      enqueueSync: (ref: EntityRef) => this.enqueueSync(ref, o),
       report: (input: Parameters<TrustSafety['report']>[0]) => this.report(input, o),
       appeal: (input: Parameters<TrustSafety['appeal']>[0]) => this.appeal(input, o),
       recordEnforcement: (input: Parameters<TrustSafety['recordEnforcement']>[0]) => this.recordEnforcement(input, o),
@@ -402,7 +401,6 @@ export class TrustSafety<M = undefined> {
       canView: (viewer: EntityRef, target: EntityRef) => this.canView(viewer, target, o),
       load: (ref: EntityRef) => this.load(ref, o),
       ownerOf: (ref: EntityRef, data?: EntityData | null) => this.ownerOf(ref, data, o),
-      outbox: { pending: () => this.outbox.pending(o), parked: () => this.outbox.parked(o) },
     };
   }
 
@@ -460,35 +458,88 @@ export class TrustSafety<M = undefined> {
 
   // ---------------------------------------------------------------- outbound
 
-  /**
-   * Sends the item's current state to Coop (create, edit, delete). Pass the app's transaction as
-   * `tx` and the outbox row commits or rolls back with the app's write. The loader runs under the
-   * item's lock, so the version sent last is the one committed last. Without `tx`, the row is
-   * committed in a library transaction before this returns.
-   */
-  async submit(ref: EntityRef, data?: EntityData, opts: TxOptions = {}): Promise<OutboxRow> {
+  #entity(ref: EntityRef): void {
     if (!this.config.entities[ref.entity]) throw new TsError('invalid', `unknown entity '${ref.entity}'`);
-    if (!data && !this.#o.load[ref.entity]) throw new Error(`no load.${ref.entity}() configured`);
-    const byEffect = this.#r3.isEffect();
-    const joined = opts.tx !== undefined;
-    const row = await this.#tx(
-      'submit',
-      opts.tx,
-      async (t) => {
-        await t.lock('item', formatRef(ref));
-        const d = data ?? (await this.#load(ref, t.handle));
-        await this.#test.afterLoad?.(ref);
-        if (!d) throw new TsError('not_found', `${formatRef(ref)} did not load: nothing to submit`);
-        const item = toCoopItem(this.config, this.state, ref, d, this.#o.mediaUrl);
-        await this.#test.beforeInsert?.(ref);
-        const r = await this.#outbox.enqueue(t, 'item', `item:${formatRef(ref)}`, { items: [item] }, formatRef(ref), { byEffect });
-        if (joined) await this.#outbox.scheduleIn(t, r);
-        return r;
-      },
-      READ_COMMITTED,
-    );
-    if (!joined) this.#outbox.committed([row]);
-    return row;
+    if (!this.#o.load[ref.entity]) throw new Error(`no load.${ref.entity}() configured`);
+  }
+
+  /**
+   * Loads `ref` now and sends it to Coop's `/items/async` (create, edit, delete). Idempotent: call
+   * it from whatever runs the app's other after-commit work (a job queue, an outbox), after the
+   * write has committed. Takes no transaction: it would hold it across the request.
+   */
+  async syncItem(ref: EntityRef, opts?: { tx?: never }): Promise<SyncResult> {
+    if (opts?.tx !== undefined) throw new TypeError('syncItem takes no tx: call it after your transaction commits, or use enqueueSync(ref, { tx })');
+    this.#assertReady();
+    this.#entity(ref);
+    const key = formatRef(ref);
+    const gen = (await this.storage.get('items', key))?.queuedGen ?? 0;
+    try {
+      const data = await this.#load(ref, undefined);
+      if (!data) {
+        await this.storage.recordItem(key, { doneGen: gen, lastError: null, rejectedAt: null });
+        this.#log.info(`[tskit sync] ${key} did not load: nothing sent`);
+        return { status: 'gone' };
+      }
+      const item = toCoopItem(this.config, this.state, ref, data, this.#o.mediaUrl);
+      // Recorded before the send: Coop's rules can call back before /items/async answers (R3).
+      await this.storage.recordItem(key, { version: { hash: versionHash(this.config.entities[ref.entity]!, item.data), seq: nextSeq() } });
+      await this.#test.beforeItemSend?.(ref);
+      const outcome = await this.#coopSend('item', () => this.#coop.submitItems([item]));
+      if (outcome.rejected) {
+        const error = outcome.rejected;
+        await this.storage.recordItem(key, { doneGen: gen, lastError: error.message.slice(0, 2000), rejectedAt: nowIso() });
+        this.#log.warn(`[tskit sync] ${key} rejected by Coop: ${error.message}`);
+        this.#emit('item.rejected', { ref, error });
+        return { status: 'rejected', error: error.message };
+      }
+      await this.storage.recordItem(key, { doneGen: gen, lastError: null, rejectedAt: null });
+      return { status: 'sent' };
+    } catch (e) {
+      await this.storage
+        .recordItem(key, { lastError: String((e as Error)?.message ?? e).slice(0, 2000) })
+        .catch((e2) => this.#log.warn(`[tskit sync] could not record the failure for ${key}`, e2));
+      throw e;
+    }
+  }
+
+  /**
+   * Sends to Coop and classifies the answer (`classifyCoopResponse`): resolves with the response,
+   * or with `rejected` when Coop will never accept it; throws `CoopRetryableError` otherwise.
+   */
+  async #coopSend(kind: 'item' | 'report' | 'appeal', send: () => Promise<unknown>): Promise<{ response?: unknown; rejected?: Error }> {
+    try {
+      return { response: await send() };
+    } catch (e) {
+      const status = e instanceof CoopError ? e.status || undefined : undefined;
+      const outcome = e instanceof CoopError ? classifyCoopResponse(status, e.body) : 'retryable';
+      if (outcome === 'rejected') return { rejected: e as Error };
+      if (outcome === 'misconfigured') this.#emit('delivery.misconfigured', { kind, status: status!, error: e as Error });
+      throw new CoopRetryableError(String((e as Error)?.message ?? e), { status, misconfigured: outcome === 'misconfigured', cause: e });
+    }
+  }
+
+  /**
+   * Built-in fallback for apps with no job queue: marks `ref` for the poller, which calls
+   * `syncItem`. Pass the app's transaction as `tx` and the mark commits or rolls back with the
+   * app's write. Enqueue last in the transaction, in a stable order (design-storage.md §6).
+   */
+  async enqueueSync(ref: EntityRef, opts: TxOptions = {}): Promise<void> {
+    this.#entity(ref);
+    const now = (this.#test.now ?? Date.now)();
+    if (opts.tx === undefined) {
+      this.#assertReady();
+      await this.storage.enqueueItem(formatRef(ref), now);
+      return;
+    }
+    await this.#tx('enqueueSync', opts.tx, (t) => t.enqueueItem(formatRef(ref), now));
+  }
+
+  /** The fallback's view of `ref`: `pending` reflects only `enqueueSync`; an app's own queue is invisible to tskit. */
+  async syncStatus(ref: EntityRef): Promise<{ pending: boolean; lastError: string | null; rejectedAt: string | null } | undefined> {
+    this.#assertReady();
+    const row = await this.storage.get('items', formatRef(ref));
+    return row && { pending: row.queuedGen > row.doneGen, lastError: row.lastError, rejectedAt: row.rejectedAt };
   }
 
   policyList(): { key: string; label: string; name: string }[] {
@@ -505,8 +556,7 @@ export class TrustSafety<M = undefined> {
     const policy = this.config.policies[input.policy];
     const policyId = this.state.policies[input.policy];
     if (!policy || !policyId) throw new TsError('invalid', 'Pick a reason');
-    const joined = opts.tx !== undefined;
-    const { report, row } = await this.#tx(
+    return this.#tx(
       'report',
       opts.tx,
       async (t) => {
@@ -518,6 +568,7 @@ export class TrustSafety<M = undefined> {
         }
         if ((await this.#ownerOf(target, data, h)) === reporter.id) throw new TsError('self_report', 'You cannot report yourself.');
         const details = (input.details ?? '').trim().slice(0, 1000);
+        const createdAt = nowIso();
         const report: ReportRow = {
           id: newId('rep'),
           reporter: reporter.id,
@@ -527,27 +578,29 @@ export class TrustSafety<M = undefined> {
           status: 'pending',
           coopReportId: null,
           resolution: null,
-          createdAt: nowIso(),
+          createdAt,
           resolvedAt: null,
-        };
-        // Snapshot now: the moderator should see what the reporter saw.
-        const payload = {
-          reporter: { kind: 'user', ...this.coopItemId(reporter) },
-          reportedAt: report.createdAt,
-          reportedForReason: { policyId, reason: details || undefined },
-          reportedItem: toCoopItem(this.config, this.state, target, data, this.#o.mediaUrl),
-          ...(input.context === 'none' ? {} : await this.#reportContext(target, data, h)),
+          // Snapshot now: the moderator should see what the reporter saw.
+          payload: {
+            reporter: { kind: 'user', ...this.coopItemId(reporter) },
+            reportedAt: createdAt,
+            reportedForReason: { policyId, reason: details || undefined },
+            reportedItem: toCoopItem(this.config, this.state, target, data, this.#o.mediaUrl),
+            ...(input.context === 'none' ? {} : await this.#reportContext(target, data, h)),
+          },
+          ...this.#due(),
         };
         // The unique index on open reports is the guarantee, under any interleaving.
         if (!(await t.insert('reports', report, { onConflict: 'nothing' }))) throw new TsError('duplicate', 'You already reported this; it is under review.');
-        const row = await this.#outbox.enqueue(t, 'report', `report:${report.id}`, payload, report.id);
-        if (joined) await this.#outbox.scheduleIn(t, row);
-        return { report, row };
+        return report;
       },
       RC_OR_SERIALIZABLE,
     );
-    if (!joined) this.#outbox.committed([row]);
-    return report;
+  }
+
+  /** Delivery columns of a row due now. */
+  #due() {
+    return { nextAttemptAt: (this.#test.now ?? Date.now)(), claimedUntil: null, attempts: 0, lastError: null };
   }
 
   async #reportContext(target: EntityRef, data: EntityData, tx: unknown) {
@@ -592,8 +645,7 @@ export class TrustSafety<M = undefined> {
   }
 
   async appeal(input: { user: EntityRef; enforcementId: string; reason: string }, opts: TxOptions = {}): Promise<AppealRow> {
-    const joined = opts.tx !== undefined;
-    const { appeal, row } = await this.#tx(
+    return this.#tx(
       'appeal',
       opts.tx,
       async (t) => {
@@ -602,60 +654,70 @@ export class TrustSafety<M = undefined> {
         if (!enforcement.appealable || enforcement.reversedAt) throw new TsError('not_appealable', 'This decision cannot be appealed.');
         const reason = (input.reason ?? '').trim().slice(0, 2000);
         if (!reason) throw new TsError('invalid', 'Please explain your appeal');
+        const id = newId('apl');
+        const createdAt = nowIso();
+        const ref = parseRef(enforcement.ref)!;
         const appeal: AppealRow = {
-          id: newId('apl'),
+          id,
           enforcementId: enforcement.id,
           userId: input.user.id,
           reason,
           status: 'pending',
-          createdAt: nowIso(),
+          createdAt,
           decidedAt: null,
-        };
-        const ref = parseRef(enforcement.ref)!;
-        const payload = {
-          appealId: appeal.id,
-          appealedBy: this.coopItemId(input.user),
-          appealedAt: appeal.createdAt,
-          actionedItem: (await this.toCoopItem(ref, undefined, { tx: t.handle })) ?? this.coopItemId(ref),
-          actionsTaken: [enforcement.coopActionId],
-          appealReason: reason,
-          violatingPolicies: enforcement.policies.map((p) => ({ id: p.id })),
+          payload: {
+            appealId: id,
+            appealedBy: this.coopItemId(input.user),
+            appealedAt: createdAt,
+            actionedItem: (await this.toCoopItem(ref, undefined, { tx: t.handle })) ?? this.coopItemId(ref),
+            actionsTaken: [enforcement.coopActionId],
+            appealReason: reason,
+            violatingPolicies: enforcement.policies.map((p) => ({ id: p.id })),
+          },
+          coopAppealId: null,
+          ...this.#due(),
         };
         if (!(await t.insert('appeals', appeal, { onConflict: 'nothing' }))) throw new TsError('duplicate', 'You already appealed this decision.');
-        const row = await this.#outbox.enqueue(t, 'appeal', `appeal:${appeal.id}`, payload, appeal.id);
-        if (joined) await this.#outbox.scheduleIn(t, row);
-        return { appeal, row };
+        return appeal;
       },
       RC_OR_SERIALIZABLE,
     );
-    if (!joined) this.#outbox.committed([row]);
-    return appeal;
   }
 
-  #send(row: OutboxRow): Promise<unknown> {
-    const p = row.payload as { items?: unknown[] };
-    if (row.kind === 'item') return this.#coop.submitItems(p.items as never);
-    if (row.kind === 'report') return this.#coop.submitReport(row.payload);
-    return this.#coop.submitAppeal(row.payload);
-  }
-
-  async #onDelivered(t: StorageTx, row: OutboxRow, res: unknown): Promise<void> {
-    if (row.kind === 'report' && row.refId) {
-      await t.update('reports', { id: row.refId, status: 'pending' }, { status: 'submitted', coopReportId: (res as { reportId?: string })?.reportId ?? null });
+  /** Poller: sends a pending report and records the outcome; throws to retry. */
+  async #sendReport(row: ReportRow): Promise<void> {
+    const { response, rejected } = await this.#coopSend('report', () => this.#coop.submitReport(row.payload));
+    if (rejected) {
+      await this.storage.update('reports', { id: row.id, status: 'pending' }, { status: 'failed', lastError: rejected.message.slice(0, 2000) });
+      this.#log.warn(`[tskit delivery] report ${row.id} rejected by Coop: ${rejected.message}`);
+      this.#emit('delivery.rejected', { kind: 'report', id: row.id, error: rejected });
+      return;
     }
-    if (row.kind === 'appeal' && row.refId) await t.update('appeals', { id: row.refId, status: 'pending' }, { status: 'submitted' });
+    const coopReportId = (response as { reportId?: unknown } | undefined)?.reportId;
+    await this.storage.update('reports', { id: row.id, status: 'pending' }, { status: 'submitted', coopReportId: coopReportId == null ? null : String(coopReportId), lastError: null });
   }
 
-  async #onParked(t: StorageTx, row: OutboxRow, error: Error): Promise<() => void> {
-    if (row.kind === 'report' && row.refId) await t.update('reports', { id: row.refId }, { status: 'failed' });
-    if (row.kind === 'appeal' && row.refId) await t.update('appeals', { id: row.refId }, { status: 'failed' });
-    return () => this.#emit('outbox.parked', { row, error });
+  async #sendAppeal(row: AppealRow): Promise<void> {
+    const { response, rejected } = await this.#coopSend('appeal', () => this.#coop.submitAppeal(row.payload));
+    if (rejected) {
+      await this.storage.update('appeals', { id: row.id, status: 'pending' }, { status: 'failed', lastError: rejected.message.slice(0, 2000) });
+      this.#log.warn(`[tskit delivery] appeal ${row.id} rejected by Coop: ${rejected.message}`);
+      this.#emit('delivery.rejected', { kind: 'appeal', id: row.id, error: rejected });
+      return;
+    }
+    const coopAppealId = (response as { appealId?: unknown } | undefined)?.appealId;
+    await this.storage.update('appeals', { id: row.id, status: 'pending' }, { status: 'submitted', coopAppealId: coopAppealId == null ? null : String(coopAppealId), lastError: null });
   }
 
-  /** Delivers what is due now (`maxMs` bounds it); for cron jobs in manual mode, and tests. */
-  drain(opts: { maxMs?: number } = {}): Promise<void> {
+  /**
+   * Sends due reports, appeals and `enqueueSync` items until none is due, `limit` sends were
+   * started, or `maxMs` has passed; then stops claiming and awaits in-flight sends (each at most
+   * the 20 s client timeout). For cron when `delivery.intervalMs` is false: set `maxMs` to the
+   * function's timeout minus 25 s. Returns the sends started per kind.
+   */
+  deliver(opts: { limit?: number; maxMs?: number } = {}): Promise<{ items: number; reports: number; appeals: number }> {
     this.#assertReady();
-    return this.#outbox.drain(opts);
+    return this.#delivery.deliver(opts);
   }
 
   // ---------------------------------------------------------------- inbound
@@ -776,7 +838,7 @@ export class TrustSafety<M = undefined> {
     const handler = this.#o.effects?.[effect];
     if (!handler) return;
     await race(
-      Promise.resolve().then(() => this.#r3.runAsEffect(() => handler({ ...ctx, effect, ts: this }))),
+      Promise.resolve().then(() => handler({ ...ctx, effect, ts: this })),
       signal,
     );
   }
@@ -831,12 +893,9 @@ export class TrustSafety<M = undefined> {
     const target = await this.#targetFor(action, event, h);
     if (!target) return `ignored: ${effect} is for users, and neither Coop nor the item names one`;
     const refKey = formatRef(target);
-    // Every ledger row for the target and the item's latest submission: read now, and again under the lock.
+    // Every ledger row for the target and the item's latest version sent: read now, and again under the lock.
     const read = async (t: StorageTx | undefined) =>
-      [
-        await (t ?? this.storage).find('enforcements', { ref: refKey }, { orderBy: 'seq' }),
-        (await this.#r3.sentRows(`item:${formatRef(event.ref)}`, t))[0],
-      ] as const;
+      [await (t ?? this.storage).find('enforcements', { ref: refKey }, { orderBy: 'seq' }), await this.#r3.sentSeq(formatRef(event.ref), t)] as const;
     const verdict = this.#r3.checkAction(event, row, ...(await read(ctx.t)));
     if (verdict) return verdict.refused ? this.#refuse(event, row, verdict.refused, ctx) : verdict.outcome;
 
@@ -1060,7 +1119,7 @@ export class TrustSafety<M = undefined> {
 
   /**
    * Resolves the item's open reports (only those made in a millisecond before sequence number
-   * `before`, when given). Only reports Coop has accepted are resolved: one still in the outbox
+   * `before`, when given). Only reports Coop has accepted are resolved: one still pending delivery
    * will join or open a Coop job of its own and get its own decision.
    */
   async #resolveReports(t: StorageTx, refKey: string, resolution: 'actioned' | 'no_violation', message: string, before: number, after: (() => unknown)[]): Promise<ReportRow[]> {
@@ -1301,22 +1360,15 @@ export class TrustSafety<M = undefined> {
   }
 
   /**
-   * Drops stored webhook deliveries (signed, replayable bodies) and delivered outbox rows older
-   * than `retention`. The ledger, reports, appeals and notifications are kept.
+   * Drops stored webhook deliveries (signed, replayable bodies) older than `retention`. The
+   * ledger, items, reports, appeals and notifications are kept.
    */
-  async prune(now = Date.now()): Promise<{ webhookEvents: number; outbox: number }> {
+  async prune(now = Date.now()): Promise<{ webhookEvents: number }> {
     this.#assertReady();
     const keepEvents = this.#o.retention?.webhookEventsMs ?? 7 * DAY_MS;
-    const keepOutbox = this.#o.retention?.deliveredOutboxMs ?? 7 * DAY_MS;
-    const all = async (fn: () => Promise<number>) => {
-      let total = 0;
-      for (let n = await fn(); n > 0; n = await fn()) total += n;
-      return total;
-    };
-    return {
-      webhookEvents: await all(() => this.storage.delete('webhook_events', { receivedAt: { lt: now - keepEvents } })),
-      outbox: await all(() => this.storage.delete('outbox', { status: 'done', deliveredAt: { lt: new Date(now - keepOutbox).toISOString() } })),
-    };
+    let total = 0;
+    for (let n = 1; n > 0; total += n) n = await this.storage.delete('webhook_events', { receivedAt: { lt: now - keepEvents } });
+    return { webhookEvents: total };
   }
 
   /** Whether `viewer` may see `target`'s moderation state: its owner, or whom `canView` allows. */
@@ -1348,10 +1400,10 @@ export class TrustSafety<M = undefined> {
     }
   }
 
-  /** Stops the poller and prune timer, and releases claimed outbox rows not sent yet. */
+  /** Stops the poller and prune timer: no new claims; awaits in-flight sends and leaves their claims (they expire). */
   async close(): Promise<void> {
     clearInterval(this.#pruneTimer);
-    await this.#outbox.close();
+    await this.#delivery.close();
   }
 }
 

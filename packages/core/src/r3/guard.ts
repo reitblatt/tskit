@@ -1,14 +1,11 @@
 // R3: everything here exists because Coop sends no delivery or decision id and signs no
-// timestamp. It goes once Coop does (design-storage.md §6).
-import { AsyncLocalStorage } from 'node:async_hooks';
-
+// timestamp. It goes once Coop does (design-storage.md §8).
 import type { TrustSafetyConfig } from '../config.js';
 import type { EntityData } from '../items.js';
-import type { EntityRef } from '../refs.js';
-import { type EnforcementRow, LockTimeout, type OutboxRow, type ReportRow, type Storage, type StorageTx, type WebhookEventRow, withTimeout } from '../storage.js';
+import { type EnforcementRow, LockTimeout, type ReportRow, type Storage, type StorageTx, type WebhookEventRow, withTimeout } from '../storage.js';
 import type { CoopIgnorePayload, ModerationEvent, WebhookResult } from '../webhook.js';
 import { reversedSeqOf, seqOf } from './seq.js';
-import { sameItemVersion } from './versions.js';
+import { versionHash } from './versions.js';
 
 /** Outcome prefix for a delivery that repeats one already applied (answered `duplicate: true`). */
 export const DUPLICATE = 'duplicate';
@@ -20,19 +17,17 @@ export interface R3Guard {
   /** Holds the body-hash lock while `run` dispatches. `tx` is the dispatch transaction on Postgres; `signal` fires at its deadline. */
   serialize(hash: string, run: (tx: StorageTx | undefined, write: LedgerWriter, signal: AbortSignal) => Promise<WebhookResult>): Promise<WebhookResult>;
   /** Pure: duplicate body, replay refusal after reversal, "moderator decision stands". Null to proceed. */
-  checkAction(event: ModerationEvent, row: WebhookEventRow, ledger: EnforcementRow[], lastSent: OutboxRow | undefined): { outcome: string; refused?: string } | null;
+  checkAction(event: ModerationEvent, row: WebhookEventRow, ledger: EnforcementRow[], sentSeq: number): { outcome: string; refused?: string } | null;
+  /** Sequence number of the latest version Coop may have (`items.sent_seq`); 0 when none was sent. */
+  sentSeq(refKey: string, tx?: StorageTx): Promise<number>;
+  /** Null when the Ignore is about the latest version sent; else the stale scope (before that version). */
   ignoreScope(event: ModerationEvent, refKey: string, tx?: StorageTx): Promise<{ version: number; next: number } | null>;
   bankedByFailedAttempt(row: WebhookEventRow, refKey: string): Promise<EnforcementRow['banked']>;
-  /** Rows for `key` that Coop may already have, newest first. */
-  sentRows(key: string, tx?: StorageTx): Promise<OutboxRow[]>;
-  runAsEffect<R>(fn: () => R): R;
-  isEffect(): boolean;
 }
 
 export interface R3Options {
   storage: Storage;
   config: TrustSafetyConfig;
-  maxAttempts: number;
   webhooks: { maxConcurrent: number; waitMs: number; dispatchMs: number };
   log: Pick<Console, 'error'>;
 }
@@ -41,7 +36,6 @@ const FAILED: WebhookResult = { status: 500, body: { error: 'processing failed' 
 
 export function createR3Guard(o: R3Options): R3Guard {
   const { storage, webhooks } = o;
-  const inEffect = new AsyncLocalStorage<true>();
   const tails = new Map<string, Promise<void>>();
   let active = 0;
   const waiting: (() => void)[] = [];
@@ -60,19 +54,7 @@ export function createR3Guard(o: R3Options): R3Guard {
       waiting.push(go);
     });
 
-  const sentRows = async (key: string, tx?: StorageTx) =>
-    (await (tx ?? storage).find('outbox', { orderKey: key }, { orderBy: 'pos', desc: true })).filter((r) =>
-      r.status === 'parked' ? r.attempts >= o.maxAttempts : r.status === 'done' || r.attempts > 0,
-    );
-
-  /** Whether `coopData` is the version in `row`. Whether the owner deleted the item doesn't make a new version. */
-  const isVersion = (ref: EntityRef, row: OutboxRow, coopData: unknown) => {
-    const entity = o.config.entities[ref.entity]!;
-    const sent = (row.payload as { items?: { data?: EntityData }[] } | undefined)?.items?.[0]?.data;
-    if (!sent || !coopData || typeof coopData !== 'object') return true;
-    const deleted = entity.roles?.isDeleted;
-    return sameItemVersion(entity, sent, coopData as EntityData, new Set(deleted ? [deleted] : []));
-  };
+  const sentSeq = async (refKey: string, tx?: StorageTx) => (await (tx ?? storage).get('items', refKey))?.sentSeq ?? 0;
 
   return {
     async serialize(hash, run) {
@@ -112,8 +94,7 @@ export function createR3Guard(o: R3Options): R3Guard {
       }
     },
 
-    checkAction(event, row, ledger, lastSent) {
-      const submitted = lastSent?.seq ?? 0;
+    checkAction(event, row, ledger, submitted) {
       // A byte-identical body is the same decision (a retry, or a replay: Coop's signature has no timestamp).
       const same = ledger.filter((e) => e.eventHashes?.includes(row.hash));
       if (same.some((e) => !e.reversedAt)) return { outcome: `${DUPLICATE}: already applied ${event.effect}` };
@@ -131,14 +112,13 @@ export function createR3Guard(o: R3Options): R3Guard {
     },
 
     async ignoreScope(event, refKey, tx) {
-      // Only versions the app submitted after the Ignore's are newer: versions submitted by
-      // effects (a suspension setting `suspended`) aren't news to a moderator.
-      const versions = await sentRows(`item:${refKey}`, tx);
+      // One recorded version per item: an Ignore about anything else is stale, and its scope is
+      // everything before the latest version sent (design-storage.md §8 lists the degradations).
+      const item = await (tx ?? storage).get('items', refKey);
       const coopData = (event.raw as CoopIgnorePayload | undefined)?.data;
-      const about = versions.findIndex((v) => isVersion(event.ref, v, coopData));
-      const newer = (about >= 0 ? versions.slice(0, about) : versions).filter((v) => !v.byEffect);
-      if (!newer.length) return null;
-      return about >= 0 ? { version: versions[about]!.seq, next: newer.at(-1)!.seq } : { version: -Infinity, next: newer[0]!.seq };
+      if (!item?.sentVersion || !coopData || typeof coopData !== 'object') return null;
+      if (versionHash(o.config.entities[event.ref.entity]!, coopData as EntityData) === item.sentVersion) return null;
+      return { version: -Infinity, next: item.sentSeq ?? 0 };
     },
 
     async bankedByFailedAttempt(row, refKey) {
@@ -153,9 +133,7 @@ export function createR3Guard(o: R3Options): R3Guard {
       return failed[0]?.banked ?? null;
     },
 
-    sentRows,
-    runAsEffect: (fn) => inEffect.run(true, fn),
-    isEffect: () => inEffect.getStore() === true,
+    sentSeq,
   };
 }
 

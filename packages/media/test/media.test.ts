@@ -98,7 +98,7 @@ async function setup(gate?: typeof config.media) {
     },
     storage: memoryStorage(),
     coop: { submitItems: async () => ({}), submitReport: async () => ({}), submitAppeal: async () => ({}) },
-    outbox: { intervalMs: false },
+    delivery: { intervalMs: false },
     log: { info() {}, warn() {}, error() {} },
     load: { user: () => ({ name: 'u' }), photo: (id) => ({ image: `http://app.test/m/${id}.png`, owner: 'u1' }) },
     canReport: () => true,
