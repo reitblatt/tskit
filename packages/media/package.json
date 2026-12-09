@@ -1,6 +1,7 @@
 {
   "name": "@tskit/media",
   "version": "0.1.0",
+  "license": "Apache-2.0",
   "private": true,
   "description": "HMA media gate, bank management and signed media URLs for tskit",
   "type": "module",

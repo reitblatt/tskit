@@ -1,5 +1,6 @@
 {
   "name": "forum-example",
+  "license": "Apache-2.0",
   "private": true,
   "type": "module",
   "description": "Example community forum with user reporting and appeals, on @tskit (ROOST Coop)",

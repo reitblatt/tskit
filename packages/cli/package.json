@@ -1,6 +1,7 @@
 {
   "name": "@tskit/cli",
   "version": "0.1.0",
+  "license": "Apache-2.0",
   "private": true,
   "description": "tskit command line: sync, doctor, webhooks replay",
   "type": "module",

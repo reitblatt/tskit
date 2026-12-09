@@ -1,6 +1,7 @@
 {
   "name": "@tskit/core",
   "version": "0.1.0",
+  "license": "Apache-2.0",
   "private": true,
   "description": "Trust & safety core: config, Coop client, outbox, webhooks, ledger, reports, appeals",
   "type": "module",

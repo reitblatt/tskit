@@ -2,6 +2,7 @@
   "name": "photos-example",
   "private": true,
   "version": "0.0.0",
+  "license": "Apache-2.0",
   "type": "module",
   "description": "Photo-sharing example app with an upload gate, review, bans and appeals, on @tskit (ROOST Coop + HMA)",
   "engines": {
