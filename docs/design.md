@@ -238,6 +238,8 @@ Identity works like Clerk's "bring your own auth" mode: the middleware takes `ge
 
 ### 3.6 Storage
 
+> Superseded by [Design revision: storage](design-storage.md): async adapters (Kysely first, `node:sqlite` through Kysely), `ts.submit(ref, data, { tx })` in the app's own transaction, and an outbox and webhook handling that are correct across instances. The synchronous contract below describes the prototype.
+
 The library owns its tables through an adapter interface:
 
 - `tskit_outbox`
