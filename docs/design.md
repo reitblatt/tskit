@@ -34,7 +34,7 @@ Each has an `INTEGRATION_LOG.md` (tagged entries, written while building) and a 
 - The app stores nothing it can't recompute except what Coop forces it to (action ids for appeals).
 - Coop item id = app id, made globally unique (never reuse ids across DB resets: Coop keeps history forever).
 - The user is a Coop item of the org's default User type, submitted on signup; content links to it through a `creatorId` RELATED_ITEM field.
-- Every create/edit/delete is submitted to `/items/async` through an outbox; reports and appeals too.
+- Every create/edit/delete is submitted to `/items/async` through an outbox; reports and appeals too. (The library instead syncs items from the app's own queue or a built-in fallback: design-storage.md §3.)
 - Decisions dispatch on a stable effect name, not a Coop action id. Photos put it in `callbackUrlBody.effect`, which Coop echoes in `custom`. That is better than forum's per-URL routing, because **the signature doesn't cover the URL** (forum §9).
 - Effects are idempotent state transitions. Dedupe is a best effort keyed on a body hash.
 - A missing signature is a hard failure. Coop sends unsigned requests if signing fails.
@@ -56,7 +56,7 @@ A developer with an Express app and a running Coop should be able to:
 
 1. Declare entities, policies, enforcement actions, rules, banks and queues in one config file, and run `tskit sync` to provision Coop (and seed HMA banks) idempotently.
 2. Mount one middleware that receives every Coop callback, verifies it, dedupes it, normalizes it and calls their effect handlers.
-3. Call `ts.submit(ref)`, `ts.report(...)`, `ts.appeal(...)` and `ts.media.check(bytes)` without thinking about payload formats, retries or Coop ids.
+3. Call `ts.syncItem(ref)` (or `ts.enqueueSync(ref, { tx })`), `ts.report(...)`, `ts.appeal(...)` and `ts.media.check(bytes)` without thinking about payload formats, retries or Coop ids.
 4. Drop in report, appeal, notice and status UI that talks to endpoints the middleware mounts, using their existing auth.
 5. Write E2E tests that act as a moderator in one line, and check their local setup with `tskit doctor`.
 
@@ -67,7 +67,7 @@ Non-goals for v1: a review UI (Coop's console is the review UI); our own rules e
 ```
  app (Express)                                 @tskit                                        ROOST
  ─────────────                                 ──────                                        ─────
- routes ── ts.submit/report/appeal ──▶ core: mapping ─▶ outbox (storage adapter) ──REST──▶ Coop /items/async, /report, /report/appeal
+ routes ── ts.syncItem/report/appeal ─▶ core: mapping ─▶ delivery (app queue or poller) ─REST─▶ Coop /items/async, /report, /report/appeal
  upload ── ts.media.check(bytes) ────▶ media: HMA gate (own banks only) ────────────HTTP──▶ HMA /m/lookup
                                                                                            │
  effects ◀── handlers ◀── core: normalize ◀ dedupe ◀ verify ◀── express: /tskit/webhook ◀──┘ Coop action / ignore / appeal callbacks
@@ -84,7 +84,7 @@ All TypeScript, ESM, Node ≥ 24, pnpm workspace under `packages/`.
 
 | Package | Contents | Depends on |
 | --- | --- | --- |
-| `@tskit/core` | config types + `defineConfig`; `createTrustSafety`; entity mapping; Coop REST client; outbox; webhook verify/normalize/dedupe; enforcement ledger; reports/appeals state; event bus; storage adapter interface + `node:sqlite` and memory adapters | none (Node built-ins) |
+| `@tskit/core` | config types + `defineConfig`; `createTrustSafety`; entity mapping; Coop REST client; item sync and delivery of reports and appeals; webhook verify/normalize/dedupe; enforcement ledger; reports/appeals state; event bus; storage adapter interface + `node:sqlite` and memory adapters | none (Node built-ins) |
 | `@tskit/media` | HMA client (lookup scoped to configured banks, add-to-bank, index status); `check()` gate; signed media URL helper | core |
 | `@tskit/express` | `tskitRouter(ts, { getUser })`: webhook endpoint (raw body), JSON API for components, static UI bundle; `requireActive(ts, …)` middleware | core, ui, express (peer) |
 | `@tskit/ui` | framework-free Web Components (`<ts-report-button>`, `<ts-appeal-form>`, `<ts-moderation-notice>`, `<ts-notifications>`, `<ts-my-reports>`, `<ts-upload-status>`) + SSR HTML helpers | none |
@@ -180,7 +180,7 @@ await ts.prune()                                    // drop old stored webhooks 
 Defaults the two apps had to hand-roll:
 
 - **Ids.** `ts.ref` namespaces Coop item ids with an optional `idPrefix` (e.g. `dev-<random>`), so resetting a dev DB never inherits old Coop history.
-- **Outbox.** Delivery is transactional when the storage adapter shares the app's DB. Backoff runs 1s, 5s, 30s, 2m and 10m. Retryable errors are 429, 5xx and network failures; other 4xx responses are parked with the error visible to `tskit doctor`.
+- **Delivery.** Items reach Coop through `ts.syncItem(ref)` from the app's queue, or `ts.enqueueSync(ref, { tx })` and the poller; reports and appeals through the poller. Backoff runs 1s, 5s, 30s, 2m and 10m, then repeats 10m. Payloads Coop will never accept are parked; everything else retries (design-storage.md §3.1), with errors visible to `tskit doctor`.
 - **Report context.** It comes from roles: `threadId` gives the thread, `parentId` gives the parent, and `creatorId` gives the author's recent items, only for CONTENT kinds because Coop drops others.
 - **Strike-triggered actions.** These name the content item, not the user, so the effect's `ref` is resolved from `creator` when the action is configured `on: ['user']`. An action with `target: 'creator'` (e.g. "Suspend uploader" offered on photo jobs) always acts on the content's creator.
 - **Deleted items.** A decision on an item whose `isDeleted` role is set is applied and recorded like any other (it can still count against the author), unless the entity says `whenDeleted: 'ignore'`.
@@ -277,7 +277,7 @@ A Postgres adapter needs an async variant of the interface. Apps keep their own 
 | Library feature | ROOST API used | Notes |
 | --- | --- | --- |
 | `submit` | Coop `POST /api/v1/items/async` | delete = resubmit with `isDeleted` role (no withdraw API) |
-| `report` | Coop `POST /api/v1/report` | no idempotency key; outbox may duplicate on timeout |
+| `report` | Coop `POST /api/v1/report` | no idempotency key; a retry after a timeout may duplicate |
 | `appeal` | Coop `POST /api/v1/report/appeal` | `actionsTaken` and `violatingPolicies` from the ledger |
 | webhooks | Coop action callbacks, `ignoreCallbackUrl`, appeal callback | all three pointed at one URL; dispatch by body |
 | `media.check` | HMA `POST /m/lookup` with `banks=` | direct: Coop has no sync image path (G2) |
@@ -303,7 +303,7 @@ These were found independently by both apps unless marked. Ranked by how much th
 | R4 | Coop | No pluggable image classifier: `CUSTOM` signal is a stub (`CustomSignal.ts`) | none (rely on HMA + rules + review) | HTTP custom signal (URL, auth header, score/label response) |
 | R5 | Coop | No synchronous image path (sync endpoint doesn't hash; async has no completion event) | direct HMA gate | sync hashing, or an "evaluation complete" callback |
 | R6 | Coop | No add-to-bank from a decision | `ban` effect calls HMA | built-in "add to bank" action type |
-| R7 | Coop | No idempotency key on `/report` or `/items/async`; 201 before enqueue, enqueue errors swallowed (forum) | outbox; `doctor` checks queues exist | `Idempotency-Key`; enqueue before 2xx |
+| R7 | Coop | No idempotency key on `/report` or `/items/async`; 201 before enqueue, enqueue errors swallowed (forum) | retrying delivery from the report and appeal rows (design-storage.md §4); `doctor` checks queues exist | `Idempotency-Key`; enqueue before 2xx |
 | R8 | Coop | No withdraw/delete; no deep link or "job for item" in the console; first queue silently becomes default; default User type lacks display role | resubmit with `isDeleted`; test kit locks by item; `sync` creates queues in order and sets user roles | `DELETE /items/:id` closes jobs; job-by-item URL; explicit default flag |
 | R9 | HMA | No auth; lookups unscoped unless `banks=` given (Coop passes it for CLIP lookups, but its PDQ matcher, `hmaService/index.ts:1245`, queries all banks and filters afterwards) | always pass `banks=` | auth + tenant scoping (or only reach HMA through Coop) |
 | R10 | HMA | Bank additions take up to ~3 min to match; no forced rebuild; Docker HMA can't fetch `localhost` media | `waitForBankIndex`; `doctor` media check; `mediaBaseUrl` | index refresh endpoint / incremental index |
@@ -383,7 +383,7 @@ Result: done. T&S code went from ~1,090 lines (`setup-coop.js` + `coopGraphql.js
 | An Ignore whose item data isn't the latest submitted version only dismisses what came before that version | a delayed or replayed Ignore otherwise lifted holds a rule placed on the edited item and recorded a dismiss that blocked rules on it (3.4) |
 | Ignore lifts gate holds, not gate blocks | a block is a known-bad match that no report job reviewed; dismissing a report about the item shouldn't publish it. An accepted appeal still lifts both |
 | Undo, `then` and `media.gate.release` names must have an effect handler (checked by `createTrustSafety`) | they only exist to be run; a typo made "appeal accepted; reversed" restore nothing |
-| Stored webhook deliveries and delivered outbox rows are pruned after 7 days (`retention`) | unbounded growth, and every stored body is a replayable signed request; 7 days outlasts Coop's 24 h of retries for delivery-id dedupe |
+| Stored webhook deliveries are pruned after 7 days (`retention`) | unbounded growth, and every stored body is a replayable signed request; 7 days outlasts Coop's 24 h of retries for delivery-id dedupe |
 | `createMediaSigner` requires a secret of 32+ characters; photos refuses to start without `SESSION_SECRET` and `MEDIA_URL_SECRET` | a missing env var meant a known default secret, letting anyone forge sessions or mint media URLs |
 | Rules in the config cover `containsAny` and `matchesBank` only; other Coop signals (classifiers with keys, more operators) are configured in Coop's rule builder | `tskit sync` adopts by name and leaves rules it doesn't declare alone, so both coexist; the condition JSON for classifier signals depends on which integrations the org has keys for, which the two apps didn't use (G1/R4). Adding a `when.signal` form is a follow-up |
 | Web Components are tested through both apps' E2E suites in a real browser, not unit tests | a DOM unit test needs a new dependency (jsdom or happy-dom); the markup they render is unit-tested (`markup.ts`) |

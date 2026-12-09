@@ -41,7 +41,7 @@ export type LockKind = 'ref' | 'wh' | 'migrate';          // 'item' and 'outbox'
 
 Kept as specified in r5: `Storage`, `StorageTx` (`lock`, `savepoint`, `handle`), `SqlExecutor`, `sqlStorage`, `kyselyStorage` and its dialect detection, `nodeSqlite`, `memoryStorage`, the transaction model (r5 §2.5) minus `submit`, the single-connection rules (5 s bound on connection waits and on hooks inside a transaction), the Postgres pool note (`webhooks.maxConcurrent + 2` connections beyond the app's peak), readiness.
 
-Joined isolation: `enqueueSync` accepts any level (it is one upsert; under REPEATABLE READ or SERIALIZABLE a concurrent enqueue of the same ref can raise 40001, which the app retries like its own write). `report`, `appeal` and `recordEnforcement` accept READ COMMITTED or SERIALIZABLE, as in r5. Read-only methods accept any level.
+Joined isolation: `enqueueSync` accepts any level (it is one upsert; under REPEATABLE READ or SERIALIZABLE any concurrent write to the item's row, whether another enqueue, a poller claim or finish, or `syncItem`'s writes, can raise 40001, which the app retries like its own write). `report`, `appeal` and `recordEnforcement` accept READ COMMITTED or SERIALIZABLE, as in r5. Read-only methods accept any level.
 
 ## 3. Item sync
 
@@ -53,8 +53,14 @@ interface TrustSafety {
   syncItem(ref: EntityRef): Promise<SyncResult>;
   /** Built-in fallback: marks `ref` for the poller, in the app's transaction when `tx` is given. */
   enqueueSync(ref: EntityRef, opts?: { tx?: unknown }): Promise<void>;
-  /** Sends due items, reports and appeals until none is due or `limit` is reached; for cron when `delivery.intervalMs` is false. */
-  deliver(opts?: { limit?: number }): Promise<{ items: number; reports: number; appeals: number }>;
+  /**
+   * Sends due reports, appeals and items until none is due, `limit` sends were started, or `maxMs` has passed;
+   * then stops claiming and awaits in-flight sends (each ≤ the 20 s client timeout). For cron when
+   * `delivery.intervalMs` is false: set `maxMs` to the function's timeout minus 25 s.
+   */
+  deliver(opts?: { limit?: number; maxMs?: number }): Promise<{ items: number; reports: number; appeals: number }>;
+  /** Stops the poller: no new claims, awaits in-flight sends, leaves claims in place (they expire). */
+  close(): Promise<void>;
   /** `pending` reflects only the fallback (`enqueueSync`); an app's own queue is invisible to tskit. */
   syncStatus(ref: EntityRef): Promise<{ pending: boolean; lastError: string | null; rejectedAt: string | null } | undefined>;
 }
@@ -81,7 +87,7 @@ The poller's timers start when `ready()` first succeeds. Apps with several proce
 | Answer | Outcome |
 | --- | --- |
 | 2xx | sent |
-| 400 whose body is Coop's item-type-not-found error ("We could not find an Item Type…"; Coop reads item types from an eventually consistent cache, so it follows `tskit sync`) | retryable |
+| 400 where **any** entry of the body's `errors[]` has a `title` starting "We could not find an Item Type" (Coop reads item types from an eventually consistent cache, so it follows `tskit sync`; `/report` and `/report/appeal` look up the reported, thread and additional items too, and can return it beside another error) | retryable |
 | any other 400, 413, 422 | rejected: parked (items), `failed` (reports, appeals) |
 | 401, 403 | retryable, `misconfigured: true`, emits `delivery.misconfigured` |
 | anything else, network errors | retryable |
@@ -93,9 +99,9 @@ The body match is narrow and lives only there; upstream-issues R07 asks Coop for
 1. `G = items.queued_gen` for the ref (0 if no row). Autocommit read.
 2. `data = await load[entity](id, {})`. Nothing loaded: finish as in step 6 without sending, log, return `gone`.
 3. `item = toCoopItem(…)`; `h = versionHash(entity, item.data)` over the Coop-shaped data (§8).
-4. Upsert `items`: `sent_version = h`; `sent_seq = nextSeq()` only if `sent_version` changed. Written before the send, because Coop's rules can call back before `/items/async` answers.
+4. Upsert `items`: `sent_version = h`; `sent_seq = nextSeq()` only if `sent_version` changed; `updated_at = now`. Written before the send, because Coop's rules can call back before `/items/async` answers.
 5. `POST /items/async`.
-6. Record, for any caller:
+6. Record, for any caller, as an upsert (a throw before step 4 may find no row), setting `updated_at`:
    - sent: `done_gen = max(done_gen, G)`, `last_error = NULL`, `rejected_at = NULL`;
    - rejected: `done_gen = max(done_gen, G)`, `last_error`, `rejected_at`; return `rejected`;
    - any throw from steps 2–5 (loader, mapping, Coop, network): `last_error` with the status code, then rethrow.
@@ -110,7 +116,7 @@ Hard deletes: a loader that returns nothing can't tell Coop the item is gone (Co
 
 Items, reports and appeals carry the same columns: `next_attempt_at` bigint NOT NULL, `claimed_until` bigint?, `attempts` int, `last_error`?. A row is pending when its table's predicate holds: `queued_gen > done_gen` for items, `status = 'pending'` for reports and appeals. Every insert sets `next_attempt_at = :now`.
 
-The poller (and `deliver()`) claims one row whenever a send slot is free (up to `concurrency`), and sends it at once, so a claim covers one send:
+The poller (and `deliver()`) claims one row whenever a send slot is free (up to `concurrency`), and sends it at once, so a claim covers one send. It picks from reports, then appeals, then items, so a backlog of items (a backfill, an outage) never delays a user's report. If the claim returns nothing (another instance took the row), it picks again, up to 3 times, before waiting for the next tick:
 
 ```sql
 -- pick: the oldest due row with <pending> AND next_attempt_at <= :now AND (claimed_until IS NULL OR claimed_until <= :now)
@@ -132,14 +138,15 @@ A finisher whose claim expired and was taken over changes nothing. An idle tick 
 `enqueueSync` (in `{ tx }` when given):
 
 ```sql
-INSERT INTO items (ref, queued_gen, next_attempt_at) VALUES (:ref, 1, :now)
-ON CONFLICT (ref) DO UPDATE SET queued_gen = items.queued_gen + 1, rejected_at = NULL,
-  next_attempt_at = CASE WHEN items.queued_gen > items.done_gen THEN items.next_attempt_at ELSE :now END
+INSERT INTO items (ref, queued_gen, next_attempt_at, updated_at) VALUES (:ref, 1, :now, :nowIso)
+ON CONFLICT (ref) DO UPDATE SET queued_gen = items.queued_gen + 1, rejected_at = NULL, updated_at = :nowIso,
+  next_attempt_at = CASE WHEN items.queued_gen > items.done_gen THEN items.next_attempt_at ELSE :now END,
+  attempts        = CASE WHEN items.queued_gen > items.done_gen THEN items.attempts ELSE 0 END
 ```
 
 It never touches `claimed_until`, so an edit during a send doesn't release the claim: the in-flight sync finishes with `done_gen = G < queued_gen`, its finish clears the claim, and the next tick syncs the item again. An item already pending keeps its backoff. A direct `syncItem` (an app job, a backfill) running beside a poller claim isn't excluded by it; that mix is allowed and can send concurrently (§3.4).
 
-A crash mid-send leaves the claim to expire; the row is sent again: at least once, harmless for items. Instance clock skew only shifts when a claim or backoff ends.
+A crash mid-send leaves the claim to expire; the row is sent again: at least once, harmless for items. `close()` (on SIGTERM) stops claiming and awaits in-flight sends rather than clearing their claims, so a clean shutdown doesn't duplicate a report. Instance clock skew only shifts when a claim or backoff ends.
 
 ### 3.4 Guarantees
 
@@ -188,7 +195,7 @@ Apps on their own queue for items still run the poller (in a worker) for reports
 
 ```ts
 notify?: NotifyHook | false;   // default inboxNotify()
-type NotifyHook = (n: Notice, ctx: { tx: unknown; afterCommit(fn: () => unknown): void }) => Promise<void>;
+type NotifyHook = (n: Notice, ctx: { tx: unknown; joined: boolean; afterCommit(fn: () => unknown): void }) => Promise<void>;
 interface Notice { user: EntityRef; kind: string; message: string; link: string | null; ref: string | null; cause: 'decision' | 'released' | 'report_resolved' | 'appeal_decided' | 'gate' | 'app' }
 export function inboxNotify(): NotifyHook;   // writes tskit_notifications through ctx.tx; serves /me/notifications
 ts.notify(user: EntityRef, n: Omit<Notice, 'user' | 'cause'>, opts?: { tx?: unknown }): Promise<void>;
@@ -198,7 +205,7 @@ ts.notify(user: EntityRef, n: Omit<Notice, 'user' | 'cause'>, opts?: { tx?: unkn
 - `notify` runs inside the ledger write's transaction (the dispatch transaction on Postgres, a library transaction on SQLite), in a savepoint, under the 5 s single-connection bound. A write or enqueue through `ctx.tx` commits exactly when the decision does.
 - If the hook throws, the savepoint rolls back, `notify.failed` is emitted and logged, and the ledger write still commits: without R1's durable delivery Coop won't redeliver, so a failed notice must not lose the decision.
 - `ctx.afterCommit(fn)` queues `fn` to run after the library's commit, for channels that can't join the transaction (a Redis queue, an email API): at most once, lost if the process dies first. Callbacks are queued per savepoint and per transaction attempt, and dropped when either rolls back, so a throwing hook's callbacks and those of a retried attempt never run.
-- In a joined call (`ts.notify(…, { tx })`, `recordEnforcement(…, { tx })`, a gate notice in the caller's transaction) the library can't see the app's commit, so `ctx.afterCommit` throws: "afterCommit is unavailable inside your transaction: use ctx.tx, or deliver after your own commit".
+- In a joined call (`ts.notify(…, { tx })`, `recordEnforcement(…, { tx })`, a gate notice in the caller's transaction) the library can't see the app's commit, so `ctx.joined` is true and `ctx.afterCommit` throws; a hook checks `ctx.joined` and falls back to `ctx.tx`. The error: "afterCommit is unavailable inside your transaction: use ctx.tx, or deliver after your own commit".
 - A hook that does I/O directly runs before commit and holds the `ref:` lock meanwhile; if the dispatch then fails, a redelivery (only with R1's prototype, or a `tskit webhooks replay`) calls it again. The docs say to enqueue through `ctx.tx` or use `afterCommit`.
 - `ts.notify()` and gate notices run in the caller's `tx` when given, else in a library transaction.
 - `inboxNotify()` (the default) keeps today's table, `ts.inbox()`, the `/me/notifications` routes, `<ts-notifications>` and `me().unread`. With `notify: false` or a custom hook, those routes answer 404 and the element renders nothing.
@@ -233,7 +240,7 @@ All `qualify(name)`, primary key `id` (text) unless noted. Column types as r5 §
 
 | Table | Columns (beyond `id`) | Indexes |
 | --- | --- | --- |
-| `items` (pk `ref`) | `sent_version`?, `sent_seq` bigint?, `queued_gen` bigint 0, `done_gen` bigint 0, `rejected_at` iso?, `updated_at` iso, + delivery columns | (`next_attempt_at`) `WHERE queued_gen > done_gen` |
+| `items` (pk `ref`) | `sent_version`?, `sent_seq` bigint?, `queued_gen` bigint 0, `done_gen` bigint 0, `rejected_at` iso?, `updated_at` iso (set by every write), + delivery columns | (`next_attempt_at`) `WHERE queued_gen > done_gen` |
 | `webhook_events` | as r5 | as r5 |
 | `enforcements` | as r5 | as r5 |
 | `reports` | r5's, plus `payload` json, + delivery columns | r5's, plus (`next_attempt_at`) `WHERE status = 'pending'` |
@@ -275,7 +282,7 @@ Degradations, documented in design.md R3 and not worked around:
 - **Effect-made versions count as newer**, unless the changed fields are `unversioned`. The effect mark (AsyncLocalStorage) can't reach a sync that runs later in a job. An Ignore about the version before such a change is treated as stale: reports and holds from before that version are resolved, nothing after, no dismiss is recorded, and `webhook.refused` is emitted.
 - **Stale scope is "before the latest version"**, not "before the version after the Ignore's". With two or more versions sent after the one the moderator saw, holds placed on the intermediate versions are lifted too. Gate holds stay on a stale Ignore, as r5 did when the Ignore's version was no longer stored.
 - **A version Coop rejected (400/413/422) counts as sent**, since it is recorded before the send.
-- **No row** (an item synced before `items` existed): the Ignore is treated as current.
+- **No row, or `sent_version` NULL** (an item synced before `items` existed; a row `enqueueSync` or a backfill created that hasn't been sent; a `gone` or failed first sync): the Ignore is treated as current, and the ordering guard reads the item as never submitted (`sent_seq` 0), as r5 did for an item with no sent rows.
 - **A version is dated by its send, not its write.** r5 assigned `seq` in the app's transaction; now `sent_seq` and `sent_version` change only when a sync runs. Between an edit and its sync (a queue backlog, hours of retries during an outage) an Ignore about the old version matches `sent_version` and is a full dismiss: it also resolves reports and lifts holds placed against the edited content, which Coop hasn't seen yet.
 
 design.md's R3 row lists these five and drops the two exceptions revision 6 removes (parked-after-retries rows, the effect mark leaking into timers). Removed from `r3/`: `sentRows`, `isVersion`'s history walk, `by_effect` and the effect mark (`runAsEffect`/`isEffect`). Added: `versionHash` and `unversioned` (~10 lines). R3 code goes from ~195 to ~175 lines. R3-only columns to drop later: `items.sent_version`, `items.sent_seq`, `enforcements.event_hashes`, `seq`, `reversed_seq`; `webhook_events.hash`.
@@ -327,8 +334,9 @@ Saved ⇒ reaches Coop: yes, for about 16 hours of retries; then the dead-letter
 ```ts
 // app/jobs/sync_to_coop.ts
 import { Job, exponentialBackoff } from '@adonisjs/queue';
+import type { JobOptions } from '@adonisjs/queue/types';
 export default class SyncToCoop extends Job<{ entity: string; id: string }> {
-  static options = { name: 'SyncToCoop', maxRetries: 100, retry: { backoff: exponentialBackoff({ baseDelay: '1s', maxDelay: '10m' }) } };
+  static options: JobOptions = { maxRetries: 100, retry: { backoff: exponentialBackoff({ baseDelay: '1s', maxDelay: '10m' }) } };
   async execute() { await ts.syncItem(ts.ref(this.payload.entity, this.payload.id)); }
 }
 
@@ -406,13 +414,13 @@ Saved ⇒ reaches Coop: yes. Concurrent syncs of one item: none. Serverless: `de
 
 ## 13. Tests that change
 
-- `classifyCoopResponse`, one case per row of §3.1's table: a 400 with the item-type-not-found body is retryable and leaves the item pending; another 400 rejects; 401 throws `CoopRetryableError { misconfigured: true }`, leaves the item pending and emits `delivery.misconfigured`.
+- `classifyCoopResponse`, one case per row of §3.1's table: a 400 with the item-type-not-found body is retryable and leaves the item pending, also when a report's body carries it beside another error; another 400 rejects; 401 throws `CoopRetryableError { misconfigured: true }`, leaves the item pending and emits `delivery.misconfigured`.
 - `syncItem`: sends the current data; `gone` on a missing item; `rejected` with `item.rejected`; a 2xx after a rejection clears `rejected_at`; `sent_seq` unchanged on a resend of the same version; a throw records `last_error` when called directly (no poller) and leaves `claimed_until` and `attempts` alone.
 - Version hash: an entity with a `ref:` field and a `mediaUrl`-mapped media field; the Ignore body for the sent version matches, an edited one doesn't; an `unversioned` field change matches.
-- Claims (one test per table): `enqueueSync` in a rolled-back transaction leaves nothing pending; an enqueue during a send causes no second in-flight sync, and the item is sent again after the first finishes; two instances polling one due row send it once (Postgres, barrier between read and claim); an expired claim is sent again; a late finisher whose claim was taken over doesn't clear the new claim; a direct `syncItem` during a poller claim doesn't clear it; a loader throw records `last_error` and backs off; backoff repeats its last step; with a slow Coop and more due rows than `concurrency`, each report is sent once (claims per free slot).
+- Claims (one test per table): `enqueueSync` in a rolled-back transaction leaves nothing pending; an enqueue during a send causes no second in-flight sync, and the item is sent again after the first finishes; two instances polling one due row send it once (Postgres, barrier between read and claim); an expired claim is sent again; a late finisher whose claim was taken over doesn't clear the new claim; a direct `syncItem` during a poller claim doesn't clear it; a loader throw records `last_error` and backs off; backoff repeats its last step; with a slow Coop and more due rows than `concurrency`, each report is sent once (claims per free slot); with 1,000 due items and one report, the report is sent within one tick; a lost claim picks again; `deliver({ maxMs })` stops claiming at `maxMs` and awaits in-flight sends; `close()` awaits in-flight sends and leaves claims; `enqueueSync` on a done row resets `attempts`; every upsert sets `updated_at` (NOT NULL).
 - Reports and appeals: sent by the next poll whether library-owned or joined; a crash after insert leaves them due, and they are sent; 400 → `failed` and a new report allowed.
-- R3: the five degradations in §8, each pinned by a test.
-- `notify`: a write through `ctx.tx` rolls back with a failed dispatch; a throwing hook leaves the ledger committed and emits `notify.failed`; `afterCommit` runs after commit only, never for a throwing hook or a rolled-back attempt, and throws in a joined call; `notify: false` makes `/me/notifications` 404; `ts.notify(…, { tx })` joins `tx`.
+- R3: the five degradations in §8, each pinned by a test; degradation 4 covers a backfilled row never sent and a row left by a `gone` sync.
+- `notify`: a write through `ctx.tx` rolls back with a failed dispatch; a throwing hook leaves the ledger committed and emits `notify.failed`; `afterCommit` runs after commit only, never for a throwing hook or a rolled-back attempt, and throws in a joined call, where `ctx.joined` is true; `notify: false` makes `/me/notifications` 404; `ts.notify(…, { tx })` joins `tx`.
 - E2E: forum on Postgres with pg-boss (12/12, with the two-process scenario) and photos on SQLite (11/11), with and without the R1 Coop prototype.
 
 Dependencies: unchanged from r5 §9 (kysely, pg, @types/pg), plus pg-boss (MIT) in `examples/forum` only, pending owner approval. No library package depends on a queue.
