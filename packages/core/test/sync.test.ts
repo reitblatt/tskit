@@ -264,6 +264,18 @@ describe.each(storageFactories)('item sync and delivery on %s', (_name, make) =>
       expect(await app.ts.storage.count('reports', { status: 'submitted' })).toBe(5);
     });
 
+    it('a queued ref whose entity is no longer configured is finished as rejected', async () => {
+      const app = await setup();
+      await app.ts.storage.enqueueItem('gone:x1', app.clock.t);
+      const rejected: string[] = [];
+      app.ts.on('item.rejected', (e) => void rejected.push(e.error.message));
+      expect(await app.ts.deliver()).toMatchObject({ items: 1 });
+      expect(await app.ts.storage.get('items', 'gone:x1')).toMatchObject({ doneGen: 1, rejectedAt: expect.any(String), claimedUntil: null, attempts: 0 });
+      expect(rejected).toEqual(["'gone:x1' is not an item of a configured entity"]);
+      expect(app.coop.calls).toHaveLength(0);
+      expect(await app.ts.deliver()).toEqual({ items: 0, reports: 0, appeals: 0 });
+    });
+
     it('with 1,000 due items and one report, the report is claimed first', async () => {
       const app = await setup();
       for (let i = 0; i < 1000; i++) await app.ts.enqueueSync({ entity: 'post', id: `p${i}` });

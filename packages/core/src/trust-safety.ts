@@ -26,6 +26,7 @@ import {
   ConnectionTimeoutError,
   type EnforcementRow,
   type IsolationLevel,
+  type ItemRow,
   newId,
   type NotificationRow,
   type ReportRow,
@@ -333,7 +334,7 @@ export class TrustSafety<M = undefined> {
         now: this.#test.now,
         testHooks: this.#test,
         send: {
-          items: (row) => this.syncItem(parseRef(row.ref) ?? makeRef('?', row.ref)),
+          items: (row) => this.#syncQueued(row),
           reports: (row) => this.#sendReport(row),
           appeals: (row) => this.#sendAppeal(row),
         },
@@ -523,6 +524,20 @@ export class TrustSafety<M = undefined> {
   }
 
   /**
+   * The poller's send of an `enqueueSync` row. A ref whose entity is no longer configured can never
+   * be sent: it is finished as rejected (`item.rejected`, and `tskit doctor` lists it).
+   */
+  async #syncQueued(row: ItemRow): Promise<SyncResult> {
+    const ref = parseRef(row.ref);
+    if (ref && this.config.entities[ref.entity]) return this.syncItem(ref);
+    const error = new Error(`'${row.ref}' is not an item of a configured entity`);
+    await this.storage.recordItem(row.ref, { doneGen: row.queuedGen, lastError: error.message, rejectedAt: nowIso() });
+    this.#log.warn(`[tskit sync] ${error.message}: not sent`);
+    this.#emit('item.rejected', { ref: ref ?? makeRef('?', row.ref), error });
+    return { status: 'rejected', error: error.message };
+  }
+
+  /**
    * Sends to Coop and classifies the answer (`classifyCoopResponse`): resolves with the response,
    * or with `rejected` when Coop will never accept it; throws `CoopRetryableError` otherwise.
    */
@@ -548,7 +563,12 @@ export class TrustSafety<M = undefined> {
     const now = (this.#test.now ?? Date.now)();
     if (opts.tx === undefined) {
       this.#assertReady();
-      await this.storage.enqueueItem(formatRef(ref), now);
+      try {
+        await this.storage.enqueueItem(formatRef(ref), now);
+      } catch (e) {
+        if (e instanceof ConnectionTimeoutError) throw new ConnectionTimeoutError('a transaction holds the only database connection: pass { tx } to ts.enqueueSync()');
+        throw e;
+      }
       return;
     }
     await this.#tx('enqueueSync', opts.tx, (t) => t.enqueueItem(formatRef(ref), now));
