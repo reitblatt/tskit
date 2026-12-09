@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { backoffDelay, classifyCoopResponse, CoopRetryableError, type DeliveryTable, type TrustSafetyOptions } from '@tskit/core';
 
 import { storageFactories } from '../../kysely/test/storages.js';
-import { type App, coopError, makeApp } from './harness.js';
+import { type App, Clock, coopError, makeApp } from './harness.js';
 
 const post = { entity: 'post', id: 'p_1' };
 const user = (id: string) => ({ entity: 'user', id });
@@ -211,6 +211,7 @@ describe.each(storageFactories)('item sync and delivery on %s', (_name, make) =>
 
     it('a loader throw records last_error and backs off; the backoff repeats its last step', async () => {
       let broken = true;
+      const clock = new Clock();
       const app = await setup({
         delivery: { intervalMs: false, backoffMs: [1_000, 5_000] },
         load: {
@@ -222,18 +223,16 @@ describe.each(storageFactories)('item sync and delivery on %s', (_name, make) =>
           comment: () => null,
           photo: () => null,
         },
-        testHooks: {},
+        testHooks: { now: clock.now },
       });
-      // testHooks were replaced: drive the clock through real time instead.
       await app.ts.enqueueSync(post);
       const steps: number[] = [];
       for (let i = 0; i < 3; i++) {
-        const before = Date.now();
         await app.ts.storage.update('items', { ref: 'post:p_1' }, { nextAttemptAt: 0 });
         expect(await app.ts.deliver()).toMatchObject({ items: 1 });
         const row = (await app.item())!;
         expect(row).toMatchObject({ lastError: 'db hiccup', claimedUntil: null, attempts: i + 1 });
-        steps.push(Math.round((row.nextAttemptAt - before) / 1000) * 1000);
+        steps.push(row.nextAttemptAt - clock.t);
       }
       expect(steps).toEqual([1_000, 5_000, 5_000]);
       broken = false;
@@ -306,13 +305,15 @@ describe.each(storageFactories)('item sync and delivery on %s', (_name, make) =>
 
     it('a lost claim picks again', async () => {
       let steal = true;
+      const clock = new Clock();
       const app: App = await setup({
         testHooks: {
+          now: clock.now,
           afterPick: async (table: DeliveryTable, key: string) => {
             if (!steal) return;
             steal = false;
             // Another instance claims the row between this pick and its claim.
-            await app.ts.storage.claim(table, key, Date.now(), Date.now() + 60_000);
+            await app.ts.storage.claim(table, key, clock.t, clock.t + 60_000);
           },
         },
       });
@@ -325,17 +326,21 @@ describe.each(storageFactories)('item sync and delivery on %s', (_name, make) =>
     it('deliver({ maxMs }) stops claiming at maxMs and awaits in-flight sends', async () => {
       const app = await setup({ delivery: { intervalMs: false, concurrency: 1 } });
       const submitItems = app.coop.submitItems;
+      let finished = 0;
       app.coop.submitItems = async (items) => {
-        await tick(60);
-        return submitItems(items);
+        // The send takes 60 ms on the delivery clock.
+        app.clock.advance(60);
+        await tick(1);
+        const r = await submitItems(items);
+        finished++;
+        return r;
       };
       for (const id of ['p_1', 'p_2', 'p_3']) {
         app.db.posts.set(id, { title: id, body: 'b', author: 'u_author' });
         await app.ts.enqueueSync({ entity: 'post', id });
       }
-      const started = Date.now();
       expect(await app.ts.deliver({ maxMs: 30 })).toMatchObject({ items: 1 });
-      expect(Date.now() - started).toBeGreaterThanOrEqual(55);
+      expect(finished).toBe(1);
       expect(app.coop.calls).toHaveLength(1);
       expect(await app.ts.storage.count('items', { claimedUntil: { notNull: true } })).toBe(0);
       expect(await app.ts.deliver({ limit: 1 })).toMatchObject({ items: 1 });
@@ -366,7 +371,7 @@ describe.each(storageFactories)('item sync and delivery on %s', (_name, make) =>
     });
 
     it('the poller sends within a tick once ready, at most `concurrency` at a time', async () => {
-      const app = await setup({ delivery: { intervalMs: 10, concurrency: 2 }, testHooks: {} });
+      const app = await setup({ delivery: { intervalMs: 10, concurrency: 2 } });
       let inFlight = 0;
       let most = 0;
       const submitItems = app.coop.submitItems;
@@ -380,7 +385,8 @@ describe.each(storageFactories)('item sync and delivery on %s', (_name, make) =>
         app.db.posts.set(id, { title: id, body: 'b', author: 'u_author' });
         await app.ts.enqueueSync({ entity: 'post', id });
       }
-      for (let i = 0; i < 100 && app.coop.calls.length < 4; i++) await tick(10);
+      // Real timers drive the poller: wait for the sends, however slow the machine.
+      await vi.waitFor(() => expect(app.coop.calls).toHaveLength(4), { timeout: 30_000, interval: 10 });
       await app.ts.close();
       expect(app.coop.calls).toHaveLength(4);
       expect(most).toBeLessThanOrEqual(2);
