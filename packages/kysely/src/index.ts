@@ -1,7 +1,7 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 
 import { type SqlExecutor, sqlStorage, type Storage } from '@tskit/core';
-import { CompiledQuery, type Kysely, PostgresAdapter, SqliteAdapter, type SqliteDatabase } from 'kysely';
+import { CompiledQuery, type Kysely, type KyselyPlugin, PostgresAdapter, SqliteAdapter, type SqliteDatabase } from 'kysely';
 
 export interface KyselyStorageOptions {
   /** Default `tskit_`. */
@@ -57,17 +57,22 @@ export function kyselyStorage<DB>(db: Kysely<DB>, opts: KyselyStorageOptions = {
       if (dialect === 'postgres') return db.transaction().setIsolationLevel('read committed').execute((trx) => fn(trx));
       // TransactionBuilder.execute takes no signal; connection().execute does, for the wait on Kysely's mutex.
       return db.connection().execute(
-        async (c) => {
-          await c.executeQuery(raw('BEGIN IMMEDIATE'));
+        async (conn) => {
+          await conn.executeQuery(raw('BEGIN IMMEDIATE'));
+          // Hooks get `c`. Once the transaction has ended, a hook that outlived it (one that timed
+          // out) must not write through it: the connection is then another caller's.
+          const state = { ended: false };
+          const c = conn.withPlugin(endedGuard(state)) as typeof conn;
           handles.add(c);
           try {
             const result = await fn(c);
-            await c.executeQuery(raw('COMMIT'));
+            await conn.executeQuery(raw('COMMIT'));
             return result;
           } catch (e) {
-            await c.executeQuery(raw('ROLLBACK')).catch(() => {});
+            await conn.executeQuery(raw('ROLLBACK')).catch(() => {});
             throw e;
           } finally {
+            state.ended = true;
             handles.delete(c);
           }
         },
@@ -91,6 +96,20 @@ export function kyselyStorage<DB>(db: Kysely<DB>, opts: KyselyStorageOptions = {
     isRetryable: (e) => ['40001', '40P01'].includes(String((e as { code?: unknown } | null)?.code)),
   };
   return sqlStorage(executor, { tablePrefix: opts.tablePrefix, schema: opts.schema, lockNamespace: opts.lockNamespace, waitMs: opts.waitMs });
+}
+
+/**
+ * Refuses queries through a SQLite transaction handle after its transaction ended. Kysely runs
+ * plugins when it compiles a query (builders, `sql` templates); a precompiled `executeQuery` skips them.
+ */
+function endedGuard(state: { ended: boolean }): KyselyPlugin {
+  return {
+    transformQuery(args) {
+      if (state.ended) throw new Error("tskit's transaction has ended: this handle (a hook's { tx } or ctx.tx) can't be used after the hook's call returns or times out");
+      return args.node;
+    },
+    transformResult: async (args) => args.result,
+  };
 }
 
 /** `new SqliteDialect({ database: nodeSqlite(new DatabaseSync(path)) })`: `node:sqlite` for Kysely, without a native build. */

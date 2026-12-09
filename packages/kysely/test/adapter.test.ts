@@ -302,6 +302,24 @@ describe.each(factories)('storage on %s', (name, make) => {
     });
   });
 
+  it.runIf(name === 'sqlite')("refuses a library transaction's handle once that transaction has ended", async () => {
+    const { storage, db } = await make();
+    await sql`CREATE TABLE app_log (msg text)`.execute(db!);
+    let late!: AnyDb;
+    await storage.transaction(async (t) => {
+      late = t.handle as AnyDb;
+      await sql`INSERT INTO app_log (msg) VALUES ('inside')`.execute(late);
+    });
+    // A hook that outlived its transaction (it timed out) would otherwise write in whatever holds the connection next.
+    await expect(sql`INSERT INTO app_log (msg) VALUES ('late')`.execute(late)).rejects.toThrow("tskit's transaction has ended");
+    await expect(late.selectFrom('app_log').selectAll().execute()).rejects.toThrow("tskit's transaction has ended");
+    await db!.transaction().execute(async (tx) => {
+      await expect(sql`INSERT INTO app_log (msg) VALUES ('late')`.execute(late)).rejects.toThrow("tskit's transaction has ended");
+      await sql`INSERT INTO app_log (msg) VALUES ('app')`.execute(tx);
+    });
+    expect((await sql<{ msg: string }>`SELECT msg FROM app_log`.execute(db!)).rows.map((r) => r.msg)).toEqual(['inside', 'app']);
+  });
+
   describe.runIf(isPg)('locks', () => {
     it('excludes, times out without leaving a setting behind, and keeps kinds apart', async () => {
       const { storage } = await make();
