@@ -53,7 +53,7 @@ export function makeTrustSafety({ db, appUrl, boss, worker = true }) {
     q(tx).selectFrom(from).select('id').where(column, '=', value).where('deleted_at', 'is', null).orderBy('created_at', 'desc').limit(limit).execute();
 
   /** Sets the user's suspension and sends the new version to Coop, in one transaction. */
-  const setSuspended = (ts, ref, suspended) =>
+  const setSuspended = (ref, suspended) =>
     db.transaction().execute(async (tx) => {
       await tx
         .updateTable('users')
@@ -109,8 +109,8 @@ export function makeTrustSafety({ db, appUrl, boss, worker = true }) {
           .where('id', '=', ref.id)
           .execute(),
       restore: ({ ref }) => db.updateTable(table[ref.entity]).set({ removed_at: null }).where('id', '=', ref.id).execute(),
-      suspend: ({ ref, ts }) => setSuspended(ts, ref, true),
-      unsuspend: ({ ref, ts }) => setSuspended(ts, ref, false),
+      suspend: ({ ref }) => setSuspended(ref, true),
+      unsuspend: ({ ref }) => setSuspended(ref, false),
       // warn: the library's notification is the whole effect.
     },
   });
