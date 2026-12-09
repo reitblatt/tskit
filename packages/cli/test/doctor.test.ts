@@ -32,14 +32,14 @@ describe('doctor: did Coop reach the webhook URL', () => {
   const event = (id: string, hash: string, receivedAt: number, deliveryId: string | null = null) => ({ id, hash, receivedAt, deliveryId }) as WebhookEventRow;
   const lookup = (rows: WebhookEventRow[]) => (hash: string) => rows.filter((r) => r.hash === hash);
 
-  it("prefers a delivery with Coop's delivery id over a newer replay", () => {
+  it("prefers a delivery with Coop's delivery id over a newer replay", async () => {
     // The newest row is a replay of a pruned delivery: its body's first stored arrival.
     const rows = [event('replay', 'h1', 300), event('coop', 'h2', 200, 'd-1')];
-    expect(lastFromCoop(rows, lookup(rows))?.id).toBe('coop');
+    expect((await lastFromCoop(rows, lookup(rows)))?.id).toBe('coop');
   });
 
-  it('without delivery ids, skips replays of stored bodies', () => {
+  it('without delivery ids, skips replays of stored bodies', async () => {
     const rows = [event('replay', 'h1', 300), event('other', 'h2', 200), event('original', 'h1', 100)];
-    expect(lastFromCoop(rows, lookup(rows))?.id).toBe('other');
+    expect((await lastFromCoop(rows, lookup(rows)))?.id).toBe('other');
   });
 });
