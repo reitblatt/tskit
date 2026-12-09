@@ -38,7 +38,9 @@ export async function openStorage(db: string, opts: { from: string; prefix?: str
   }
   // Anything else with a scheme is a mistyped URL, not a file name: never create a SQLite file from it.
   if (/^[a-z][a-z0-9+.-]*:/i.test(db) && !/^[a-z]:[\\/]/i.test(db)) {
-    throw new Error(`--db ${db.replace(/\/\/[^@/]*@/, '//…@')}: not a postgres:// URL or a SQLite file path`);
+    // Only the scheme: the rest of a URL can hold credentials in more shapes than a mask can catch.
+    const scheme = db.slice(0, db.indexOf(':'));
+    throw new Error(`--db ${scheme}:…: not a postgres:// URL or a SQLite file path (for a file whose name has a colon, write ./${scheme}:…)`);
   }
   const file = resolve(db);
   if (!opts.create && !existsSync(file)) throw new Error(`no SQLite database at ${file}`);
