@@ -1,6 +1,6 @@
 // Webhook delivery semantics (dedupe, replay, ordering) and the transactional contract of
 // library writes on a shared connection.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { ConfigError, Delivery, type EffectHandler, memoryStorage, TsError } from '@tskit/core';
 
@@ -517,10 +517,15 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       const body = actionBody({ effect: 'warn', item: post, moderator: true });
       const first = deliver(app.ts, body);
       const second = deliver(app.ts, body);
-      await sleep(5);
-      // One copy at a time: the second waits for the first.
-      expect(runs).toBe(1);
-      release();
+      try {
+        await vi.waitFor(() => expect(runs).toBe(1), { timeout: 5_000, interval: 5 });
+        await sleep(50);
+        // One copy at a time: the second waits for the first.
+        expect(runs).toBe(1);
+      } finally {
+        // Never leave the first copy holding its dispatch transaction and the body's lock.
+        release();
+      }
       expect((await Promise.all([first, second])).map((r) => r.status)).toEqual([500, 500]);
       expect(runs).toBe(2);
     });
