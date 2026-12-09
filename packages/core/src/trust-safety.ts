@@ -9,6 +9,8 @@ import {
   userEntityKey,
   validateConfig,
 } from './config.js';
+import { TsError } from './errors.js';
+import { handleHttp, type HttpRequest, type HttpResponse } from './http.js';
 import { classifyCoopResponse, CoopClient, CoopError, CoopRetryableError } from './coop.js';
 import { Delivery, type DeliveryConfig, type DeliveryTestHooks } from './delivery.js';
 import { type EntityData, type MediaUrlFn, refValueId, toCoopItem } from './items.js';
@@ -41,16 +43,7 @@ import {
   type WebhookResult,
 } from './webhook.js';
 
-export class TsError extends Error {
-  override name = 'TsError';
-  constructor(
-    readonly code: 'invalid' | 'not_found' | 'forbidden' | 'self_report' | 'duplicate' | 'not_appealable' | 'suspended',
-    message: string,
-    readonly status = code === 'not_found' ? 404 : code === 'duplicate' ? 409 : code === 'forbidden' || code === 'suspended' ? 403 : 400,
-  ) {
-    super(message);
-  }
-}
+export { TsError } from './errors.js';
 
 export interface EffectContext {
   ref: EntityRef;
@@ -273,6 +266,13 @@ export class TrustSafety<M = undefined> {
   readonly #log: Pick<Console, 'info' | 'warn' | 'error'>;
   readonly #delivery: Delivery;
   readonly #notifyHook: NotifyHook | false;
+
+  /**
+   * The JSON API the UI components call, framework-free: a framework adapter maps its request to
+   * `{ method, path, query, body, user }` (path below the API mount, e.g. `/me`) and sends back
+   * `{ status, body }` as JSON.
+   */
+  readonly http = { handle: (req: HttpRequest): Promise<HttpResponse> => handleHttp(this, req) };
   readonly #r3: R3Guard;
   readonly #test: TestHooks;
   #ready = false;

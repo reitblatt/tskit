@@ -1,5 +1,4 @@
-import type { AnyTrustSafety, EntityRef } from '@tskit/core';
-import { TsError } from '@tskit/core';
+import type { AnyTrustSafety } from '@tskit/core';
 import { uiDir } from '@tskit/ui';
 import express, { type NextFunction, type Request, type RequestHandler, type Response, type Router } from 'express';
 
@@ -17,19 +16,10 @@ const wrap =
   (req, res, next) =>
     fn(req, res).catch(next);
 
-function sendError(res: Response, e: unknown): void {
-  if (e instanceof TsError) {
-    res.status(e.status).json({ error: e.message, code: e.code });
-    return;
-  }
-  console.error('[tskit api]', e);
-  res.status(500).json({ error: 'Something went wrong' });
-}
-
 /**
  * `app.use(tskitRouter(ts, { getUser }))`, before any body parser:
  *   POST {base}/webhook        every Coop callback (raw body, signature verified)
- *   {base}/api/*               JSON API for the UI components
+ *   {base}/api/*               JSON API for the UI components (`ts.http`)
  *   GET  {base}/ui/elements.js the Web Components bundle
  */
 export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
@@ -51,92 +41,15 @@ export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
 
   router.use(`${base}/ui`, express.static(uiDir, { index: false, fallthrough: false }));
 
-  const api = express.Router();
-  api.use(express.json({ limit: '64kb' }));
-  const userOf = async (req: Request): Promise<EntityRef | null> => {
-    const u = await opts.getUser(req);
-    return u ? ts.ref(ts.userEntity, u.id) : null;
-  };
-  const authed =
-    (fn: (user: EntityRef, req: Request, res: Response) => Promise<unknown> | unknown): RequestHandler =>
-    (req, res) => {
-      (async () => {
-        const user = await userOf(req);
-        if (!user) {
-          res.status(401).json({ error: 'Sign in first' });
-          return;
-        }
-        await fn(user, req, res);
-      })().catch((e) => sendError(res, e));
-    };
-
-  api.get('/config', (_req, res) => {
-    res.json({ policies: ts.policyList().map(({ key, label }) => ({ key, label })) });
+  router.use(`${base}/api`, express.json({ limit: '64kb' }), (req, res) => {
+    (async () => {
+      const result = await ts.http.handle({ method: req.method, path: req.path, query: req.query, body: req.body, user: await opts.getUser(req) });
+      res.status(result.status).json(result.body);
+    })().catch((e) => {
+      console.error('[tskit api]', e);
+      res.status(500).json({ error: 'Something went wrong' });
+    });
   });
-
-  api.get(
-    '/me',
-    authed(async (user, _req, res) => res.json(await ts.me(user))),
-  );
-
-  api.get(
-    '/me/reports',
-    authed(async (user, _req, res) => res.json({ reports: await ts.reportsBy(user) })),
-  );
-  api.get(
-    '/me/notifications',
-    authed(async (user, req, res) => res.json({ notifications: await ts.inbox(user).list(Number(req.query.limit) || undefined), unread: await ts.inbox(user).unreadCount() })),
-  );
-  api.post(
-    '/me/notifications/read',
-    authed(async (user, _req, res) => {
-      await ts.inbox(user).markAllRead();
-      res.json({ ok: true });
-    }),
-  );
-  api.get(
-    '/me/enforcements',
-    authed(async (user, _req, res) => res.json({ enforcements: await ts.enforcementsFor(user) })),
-  );
-
-  api.post(
-    '/reports',
-    authed(async (user, req, res) => {
-      const target = typeof req.body?.target === 'string' ? ts.parseRef(req.body.target) : null;
-      if (!target) throw new TsError('invalid', 'Unknown report target');
-      const report = await ts.report({ reporter: user, target, policy: String(req.body.policy ?? ''), details: String(req.body.details ?? '') });
-      res.status(201).json({ report: (await ts.reportsBy(user)).find((r) => r.id === report.id) });
-    }),
-  );
-
-  api.post(
-    '/appeals',
-    authed(async (user, req, res) => {
-      const appeal = await ts.appeal({ user, enforcementId: String(req.body?.enforcement ?? ''), reason: String(req.body?.reason ?? '') });
-      res.status(201).json({ appeal: { id: appeal.id, status: appeal.status } });
-    }),
-  );
-
-  api.get(
-    '/status/:ref',
-    authed(async (user, req, res) => {
-      const ref = ts.parseRef(String(req.params.ref));
-      // Only the owner learns why; others the app's `canView` allows see just the state. Anything
-      // else answers like a missing item, so the endpoint doesn't reveal hidden items.
-      const access = ref ? await ts.canView(user, ref) : false;
-      if (!ref || !access) {
-        res.status(404).json({ error: 'Unknown item' });
-        return;
-      }
-      const status = await ts.status(ref);
-      res.json(access === 'owner' ? { ...status, owner: true } : { ref: status.ref, state: status.state, owner: false });
-    }),
-  );
-
-  api.use((_req, res) => {
-    res.status(404).json({ error: 'Not found' });
-  });
-  router.use(`${base}/api`, api);
   return router;
 }
 

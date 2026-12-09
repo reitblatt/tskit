@@ -168,10 +168,23 @@ class MyReports extends TsElement {
   }
 }
 
-/** `<ts-notifications mark-read>`: the user's inbox; `mark-read` marks it read once shown. */
+/**
+ * `<ts-notifications mark-read>`: the user's inbox; `mark-read` marks it read once shown. Renders
+ * nothing when the app delivers notices its own way (`notify` isn't the inbox: the route is 404).
+ */
 class Notifications extends TsElement {
   async refresh(): Promise<void> {
-    const { notifications } = await api<{ notifications: NotificationItem[] }>(this, '/me/notifications');
+    let notifications: NotificationItem[];
+    try {
+      ({ notifications } = await api<{ notifications: NotificationItem[] }>(this, '/me/notifications'));
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        this.replaceChildren();
+        this.hidden = true;
+        return;
+      }
+      throw e;
+    }
     this.show(notificationList(notifications, { emptyText: this.getAttribute('empty-text') ?? undefined }));
     if (this.hasAttribute('mark-read') && notifications.some((n) => !n.readAt)) {
       await api(this, '/me/notifications/read', { method: 'POST', body: {} });
