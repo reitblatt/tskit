@@ -33,7 +33,8 @@ Commands:
                            reachability from HMA, and (with --db) item syncs, reports and appeals
   webhooks list            Recent webhook deliveries stored by the app (needs --db)
   webhooks replay <id>     Re-send a stored, signed delivery to the app ('latest' for the newest)
-  migrate                  Apply the tskit migrations to the app's database (needs --db)
+  migrate                  Apply the tskit migrations to the app's database (needs --db; creates
+                           a missing SQLite file)
   migrations sql           The migrations' SQL for the app's own migration tool: one file per
                            migration with --out <dir>, else printed (--dialect postgres|sqlite,
                            [--prefix], [--schema], [--since <id>], [--out <dir>])
@@ -323,7 +324,8 @@ type DbOptions = { db?: string; prefix?: string; schema?: string };
 async function requireDb(from: string, opts: DbOptions, migrated = true) {
   const db = opts.db ?? process.env.TSKIT_DB;
   if (!db) throw new Error('--db <app database> (or TSKIT_DB) is required');
-  const opened = await openStorage(db, { ...opts, from });
+  // `tskit migrate` (the only caller not requiring migrations) creates a missing SQLite file.
+  const opened = await openStorage(db, { ...opts, from, create: !migrated });
   if (migrated) {
     const missing = await opened.storage.missingMigrations().catch(async (e) => {
       await opened.close();

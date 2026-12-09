@@ -1,7 +1,7 @@
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { createRequire } from 'node:module';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import type { Storage } from '@tskit/core';
@@ -24,8 +24,11 @@ async function importPg(from: string): Promise<{ Pool: new (o: { connectionStrin
   }
 }
 
-/** Opens the app's database: `postgres://…` / `postgresql://…`, or a SQLite file that must exist. */
-export async function openStorage(db: string, opts: { from: string; prefix?: string; schema?: string }): Promise<{ storage: Storage; close: () => Promise<void> }> {
+/**
+ * Opens the app's database: `postgres://…` / `postgresql://…`, or a SQLite file, which must exist
+ * unless `create` is set (`tskit migrate`, for quick starts).
+ */
+export async function openStorage(db: string, opts: { from: string; prefix?: string; schema?: string; create?: boolean }): Promise<{ storage: Storage; close: () => Promise<void> }> {
   const storageOpts = { tablePrefix: opts.prefix, schema: opts.schema };
   let kysely: Kysely<unknown>;
   if (/^postgres(ql)?:\/\//.test(db)) {
@@ -34,7 +37,8 @@ export async function openStorage(db: string, opts: { from: string; prefix?: str
     return { storage: kyselyStorage(kysely, { ...storageOpts, dialect: 'postgres' }), close: () => kysely.destroy() };
   }
   const file = resolve(db);
-  if (!existsSync(file)) throw new Error(`no SQLite database at ${file}`);
+  if (!opts.create && !existsSync(file)) throw new Error(`no SQLite database at ${file}`);
+  if (opts.create) mkdirSync(dirname(file), { recursive: true });
   // A second process on the app's file: wait for its write locks instead of failing at once.
   kysely = new Kysely({ dialect: new SqliteDialect({ database: nodeSqlite(new DatabaseSync(file, { timeout: 5000 })) }) });
   return { storage: kyselyStorage(kysely, { ...storageOpts, dialect: 'sqlite' }), close: () => kysely.destroy() };
