@@ -82,15 +82,20 @@ describe.each(storages)('webhook delivery with %s storage', (_name, makeStorage)
       await submitted(app, postRef);
       await deliver(app.ts, ignoreBody(post));
       let release!: () => void;
+      let sending!: () => void;
+      const sent = new Promise<void>((r) => (sending = r));
       const submitItems = app.coop.submitItems.bind(app.coop);
       // Coop answers /items/async after queueing; its rules can call back before the answer arrives.
       app.coop.submitItems = async (input) => {
-        await new Promise<void>((r) => (release = r));
+        const answer = new Promise<void>((r) => (release = r));
+        sending();
+        await answer;
         return submitItems(input);
       };
       app.db.posts.get('p_1')!.body = 'free-crypto-giveaway';
       const synced = app.ts.syncItem(postRef);
-      await sleep(5);
+      // The rule hit arrives once the new version is on its way (recorded before the send).
+      await sent;
       expect((await deliver(app.ts, actionBody({ effect: 'remove', item: post, rule: 'Scam phrase' }))).body.outcome).toBe('applied remove');
       release();
       await synced;
