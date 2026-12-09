@@ -36,6 +36,10 @@ export async function openStorage(db: string, opts: { from: string; prefix?: str
     kysely = new Kysely({ dialect: new PostgresDialect({ pool: new pg.Pool({ connectionString: db, max: 4 }) as never }) });
     return { storage: kyselyStorage(kysely, { ...storageOpts, dialect: 'postgres' }), close: () => kysely.destroy() };
   }
+  // Anything else with a scheme is a mistyped URL, not a file name: never create a SQLite file from it.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(db) && !/^[a-z]:[\\/]/i.test(db)) {
+    throw new Error(`--db ${db.replace(/\/\/[^@/]*@/, '//…@')}: not a postgres:// URL or a SQLite file path`);
+  }
   const file = resolve(db);
   if (!opts.create && !existsSync(file)) throw new Error(`no SQLite database at ${file}`);
   if (opts.create) mkdirSync(dirname(file), { recursive: true });
