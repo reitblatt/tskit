@@ -33,16 +33,18 @@ export default defineConfig({
       command: 'node --env-file-if-exists=.env scripts/reset-db.js && node --env-file-if-exists=.env src/server.js',
       url: 'http://localhost:4100/',
       reuseExistingServer: false,
-      env: { PORT: '4100', DATABASE_URL: E2E_DATABASE_URL, ENABLE_DEBUG_ROUTES: '1' },
+      // Runs the pg-boss sync worker and tskit's poller for both instances.
+      env: { PORT: '4100', DATABASE_URL: E2E_DATABASE_URL, ENABLE_DEBUG_ROUTES: '1', FORUM_WORKER: '1' },
       stdout: 'pipe',
       timeout: 30_000,
     },
     {
-      // A second instance on the same database (the two-process test); it starts once the first has reset it.
+      // A second, web-only instance on the same database (the two-process test); it starts once the
+      // first has reset it. Its sync jobs, reports and appeals are sent by the first one's worker.
       command: 'node scripts/wait-for.js http://localhost:4100/ && node --env-file-if-exists=.env src/server.js',
       url: 'http://localhost:4101/',
       reuseExistingServer: false,
-      env: { PORT: '4101', DATABASE_URL: E2E_DATABASE_URL, ENABLE_DEBUG_ROUTES: '1' },
+      env: { PORT: '4101', DATABASE_URL: E2E_DATABASE_URL, ENABLE_DEBUG_ROUTES: '1', FORUM_WORKER: '0' },
       stdout: 'pipe',
       timeout: 60_000,
     },

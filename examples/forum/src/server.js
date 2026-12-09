@@ -6,20 +6,23 @@ import { requireActive, tskitRouter } from '@tskit/express';
 import express from 'express';
 
 import { createTables, DEFAULT_DATABASE_URL, ensureDatabase, newId, now, openDb } from './db.js';
-import { makeTrustSafety, syncToCoop } from './trust-safety.js';
+import { makeTrustSafety, startQueue, syncToCoop, workSyncQueue } from './trust-safety.js';
 import * as V from './views.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.PORT ?? 4100);
 const APP_URL = (process.env.APP_URL ?? `http://localhost:${PORT}`).replace(/\/$/, '');
 const DATABASE_URL = process.env.DATABASE_URL ?? DEFAULT_DATABASE_URL;
+// FORUM_WORKER=0: a web-only process; another process runs the sync worker and tskit's poller.
+const WORKER = process.env.FORUM_WORKER !== '0';
 
 await ensureDatabase(DATABASE_URL);
 const db = openDb(DATABASE_URL);
 await createTables(db);
+const boss = await startQueue(DATABASE_URL);
 let ts;
 try {
-  ts = makeTrustSafety({ db, appUrl: APP_URL });
+  ts = makeTrustSafety({ db, appUrl: APP_URL, boss, worker: WORKER });
 } catch (e) {
   console.error(`${e.message}\nRun \`pnpm sync\` first and set COOP_API_KEY (see .env.example).`);
   process.exit(1);
@@ -27,6 +30,7 @@ try {
 // The tskit tables: an app with its own migration tool applies `tskit migrations sql` instead.
 await ts.storage.migrate();
 await ts.ready();
+if (WORKER) await workSyncQueue(boss, ts);
 const userRef = (id) => ts.ref('user', id);
 
 // Sessions: opaque random id in a cookie, row in Postgres.
@@ -89,7 +93,7 @@ app.post('/signup', async (req, res) => {
   const user = { id: newId('u'), username, password_hash: hashPassword(password), bio, created_at: now() };
   await db.transaction().execute(async (tx) => {
     await tx.insertInto('users').values(user).execute();
-    await syncToCoop(ts, tx, userRef(user.id));
+    await syncToCoop(boss, tx, userRef(user.id));
   });
   await startSession(res, user.id);
   res.redirect('/');
@@ -127,7 +131,7 @@ app.post('/posts', activeUser, async (req, res) => {
   const post = { id: newId('p'), author_id: req.user.id, title: title.trim(), body: body.trim(), created_at: now() };
   await db.transaction().execute(async (tx) => {
     await tx.insertInto('posts').values(post).execute();
-    await syncToCoop(ts, tx, ts.ref('post', post.id));
+    await syncToCoop(boss, tx, ts.ref('post', post.id));
   });
   res.redirect(`/posts/${post.id}`);
 });
@@ -157,7 +161,7 @@ app.post('/posts/:id/edit', activeUser, async (req, res) => {
   if (!editable(post, req.user)) return notFound(res);
   await db.transaction().execute(async (tx) => {
     await tx.updateTable('posts').set({ title: req.body.title.trim(), body: req.body.body.trim(), edited_at: now() }).where('id', '=', post.id).execute();
-    await syncToCoop(ts, tx, ts.ref('post', post.id));
+    await syncToCoop(boss, tx, ts.ref('post', post.id));
   });
   res.redirect(`/posts/${post.id}`);
 });
@@ -166,7 +170,7 @@ app.post('/posts/:id/delete', requireUser, async (req, res) => {
   if (!post || post.author_id !== req.user.id) return notFound(res);
   await db.transaction().execute(async (tx) => {
     await tx.updateTable('posts').set({ deleted_at: now() }).where('id', '=', post.id).where('deleted_at', 'is', null).execute();
-    await syncToCoop(ts, tx, ts.ref('post', post.id));
+    await syncToCoop(boss, tx, ts.ref('post', post.id));
   });
   back(res, '/', 'Post deleted');
 });
@@ -178,7 +182,7 @@ app.post('/posts/:id/comments', activeUser, async (req, res) => {
   const c = { id: newId('c'), post_id: post.id, author_id: req.user.id, body: req.body.body.trim(), created_at: now() };
   await db.transaction().execute(async (tx) => {
     await tx.insertInto('comments').values(c).execute();
-    await syncToCoop(ts, tx, ts.ref('comment', c.id));
+    await syncToCoop(boss, tx, ts.ref('comment', c.id));
   });
   res.redirect(`/posts/${post.id}#${c.id}`);
 });
@@ -187,7 +191,7 @@ app.post('/comments/:id/delete', requireUser, async (req, res) => {
   if (!c || c.author_id !== req.user.id) return notFound(res);
   await db.transaction().execute(async (tx) => {
     await tx.updateTable('comments').set({ deleted_at: now() }).where('id', '=', c.id).where('deleted_at', 'is', null).execute();
-    await syncToCoop(ts, tx, ts.ref('comment', c.id));
+    await syncToCoop(boss, tx, ts.ref('comment', c.id));
   });
   back(res, `/posts/${c.post_id}`, 'Comment deleted');
 });
@@ -220,6 +224,9 @@ const server = app.listen(PORT, () => console.log(`Forum listening on ${APP_URL}
 for (const signal of ['SIGTERM', 'SIGINT']) {
   process.once(signal, () => {
     server.close();
-    ts.close().finally(() => process.exit(0));
+    boss
+      .stop()
+      .then(() => ts.close())
+      .finally(() => process.exit(0));
   });
 }

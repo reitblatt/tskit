@@ -6,20 +6,42 @@ import { fileURLToPath } from 'node:url';
 
 import { createTrustSafety } from '@tskit/core';
 import { kyselyStorage } from '@tskit/kysely';
+import { fromKysely, PgBoss } from 'pg-boss';
 
 import config from '../tskit.config.js';
 import { now } from './db.js';
 
+export const SYNC_QUEUE = 'tskit-sync';
+
+/**
+ * pg-boss on the forum's database, with the queue that sends items to Coop (docs/design-storage.md
+ * §10 A): one waiting and one active job per item (`stately`), retried with backoff for about 16
+ * hours, then moved to the dead-letter queue.
+ */
+export async function startQueue(databaseUrl) {
+  const boss = new PgBoss({ connectionString: databaseUrl, max: 4 });
+  boss.on('error', (e) => console.error('[pg-boss]', e));
+  await boss.start();
+  await boss.createQueue(`${SYNC_QUEUE}-dlq`);
+  await boss.createQueue(SYNC_QUEUE, { policy: 'stately', retryLimit: 100, retryBackoff: true, retryDelayMax: 600, deadLetter: `${SYNC_QUEUE}-dlq` });
+  return boss;
+}
+
 /**
  * The forum's one call site for "send this item to Coop once the write commits": every write path
- * calls it inside its transaction. It uses tskit's built-in fallback (a row the poller drains). An
- * app with a job queue swaps this body for its own job, e.g. pg-boss in the same transaction:
- * `boss.send('tskit-sync', ref, { singletonKey: \`${ref.entity}:${ref.id}\`, db: fromKysely(tx) })`
- * with a worker calling `ts.syncItem(ref)` (docs/design-storage.md §10 A).
+ * calls it inside its transaction, and the job commits or rolls back with the write.
  */
-export const syncToCoop = (ts, tx, ref) => ts.enqueueSync(ref, { tx });
+export const syncToCoop = (boss, tx, ref) =>
+  boss.send(SYNC_QUEUE, { entity: ref.entity, id: ref.id }, { singletonKey: `${ref.entity}:${ref.id}`, db: fromKysely(tx) });
 
-export function makeTrustSafety({ db, appUrl }) {
+/** The worker: loads the item's current version and sends it. A throw retries the job. */
+export const workSyncQueue = (boss, ts) =>
+  boss.work(SYNC_QUEUE, async ([job]) => {
+    await ts.syncItem(ts.ref(job.data.entity, job.data.id));
+  });
+
+/** `worker`: this process runs the sync worker and tskit's poller (reports, appeals); web-only processes don't. */
+export function makeTrustSafety({ db, appUrl, boss, worker = true }) {
   // Hooks get the transaction the library runs in as { tx }: query through it when it is set.
   const q = (tx) => tx ?? db;
   const byId = (tx, table, id) => q(tx).selectFrom(table).selectAll().where('id', '=', id).executeTakeFirst();
@@ -36,13 +58,14 @@ export function makeTrustSafety({ db, appUrl }) {
         .set({ suspended_at: suspended ? (eb) => eb.fn.coalesce('suspended_at', eb.val(now())) : null })
         .where('id', '=', ref.id)
         .execute();
-      await syncToCoop(ts, tx, ref);
+      await syncToCoop(boss, tx, ref);
     });
 
   return createTrustSafety({
     config,
     configDir: join(dirname(fileURLToPath(import.meta.url)), '..'),
     storage: kyselyStorage(db),
+    delivery: { intervalMs: worker ? 1000 : false },
     load: {
       user: async (id, { tx }) => {
         const u = await byId(tx, 'users', id);

@@ -14,9 +14,11 @@ packages in this repo:
   authors get in-app notifications (`<ts-notifications>`, `<ts-my-reports>`);
 - **appeals** of removals/suspensions (`<ts-appeal-form>` on `/account`) go to
   Coop's appeals queue and the decision comes back (restore or uphold);
-- every new/edited/deleted post, comment and user is sent to Coop
-  (`syncToCoop` in `src/trust-safety.js`, one call site for every write path), and a Coop **proactive rule** auto-removes posts/comments
-  containing a scam phrase.
+- every new/edited/deleted post, comment and user is sent to Coop: each write
+  path queues a [pg-boss](https://github.com/timgit/pg-boss) job in its own
+  transaction (`syncToCoop` in `src/trust-safety.js`, the one call site), and
+  the worker calls `ts.syncItem`; a Coop **proactive rule** auto-removes
+  posts/comments containing a scam phrase.
 
 The Coop setup (item types, policies, actions, rule, queues, callbacks) is
 declared in `tskit.config.js` and applied by `tskit sync`.
@@ -32,7 +34,13 @@ keeps its data in its own database, `tskit_forum`, on the Postgres that Coop's
 compose file starts (`DATABASE_URL`, default
 `postgres://postgres:postgres123@localhost:5432/tskit_forum`); Coop's databases
 are not touched. Startup creates the database and the forum's tables if
-needed, applies the tskit migrations, and waits for `ts.ready()`.
+needed, applies the tskit migrations (`ts.storage.migrate()`; an app with its
+own migration tool applies `tskit migrations sql` instead), starts pg-boss
+(its `pgboss` schema) and waits for `ts.ready()`.
+
+Each process runs the sync worker and tskit's poller (reports, appeals) unless
+`FORUM_WORKER=0`: run several web processes that way beside one worker
+process.
 
 ```bash
 # From the repo root: installs the workspace and builds the @tskit packages.
@@ -49,7 +57,7 @@ cp .env.example .env   # fill in COOP_API_KEY and COOP_ADMIN_PASSWORD
 pnpm sync              # shows the plan
 pnpm sync --yes        # applies it
 pnpm exec tskit doctor --db postgres://postgres:postgres123@localhost:5432/tskit_forum
-                       # checks Coop, the key, the webhook endpoint, pending syncs
+                       # checks Coop, the key, the webhook endpoint, failing syncs and reports
 
 # 3. Run the forum on http://localhost:4100 (Coop's webhooks call this port).
 pnpm start
@@ -72,7 +80,8 @@ Needs `pnpm sync --yes` to have run once, and ports 4100 and 4101 free. The
 run resets the database `tskit_forum_e2e` (`scripts/reset-db.js` refuses names
 that don't start with `tskit_`). A second forum process on :4101 shares that
 database: one test posts, reports and appeals through it while Coop's webhooks
-go to :4100, so the two instances share pending syncs, reports and the ledger.
+go to :4100, which runs the sync worker and tskit's poller for both (:4101 has
+`FORUM_WORKER=0`).
 
 **Use a Coop org dedicated to this example.** The suite changes shared state:
 the global setup calls `Moderator.resetQueues()`, which deletes every job in
@@ -84,9 +93,9 @@ appeals and decisions to the org's history in Coop.
 | Path | What |
 | --- | --- |
 | `tskit.config.js` | Entities, policies, actions, rule, queues: the Coop setup |
-| `src/trust-safety.js` | Loaders, report context and effect handlers for `@tskit/core` |
+| `src/trust-safety.js` | Loaders, report context and effect handlers for `@tskit/core`; the pg-boss sync queue, `syncToCoop` and its worker |
 | `src/server.js` | Express app: auth, posts/comments; mounts `tskitRouter` |
-| `src/db.js` | Postgres connection and app tables (`tskit migrate` adds the `tskit_*` tables) |
+| `src/db.js` | Postgres connection and app tables (startup adds the `tskit_*` tables with `ts.storage.migrate()`) |
 | `scripts/reset-db.js` | Drops and recreates a `tskit_*` database (E2E) |
 | `src/views.js` | HTML templates using `@tskit/ui` |
 | `tests/` | Playwright E2E |

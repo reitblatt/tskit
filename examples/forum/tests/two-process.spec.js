@@ -1,6 +1,7 @@
-// Two forum processes on one Postgres database: users act through :4101 while Coop's
-// webhooks go to :4100. Pending syncs, reports, the ledger and notifications are shared through the
-// database, so either instance sends what the other enqueued and shows what it applied.
+// Two forum processes on one Postgres database: users act through :4101 (web only) while Coop's
+// webhooks go to :4100, which also runs the pg-boss sync worker and tskit's poller. Sync jobs,
+// reports, the ledger and notifications are shared through the database, so :4100 sends what
+// :4101 queued and :4101 shows what :4100 applied.
 import { expect, test } from '@playwright/test';
 
 import { createPost, expectNotification, expectReportStatus, newForumUser, submitReport, uniq } from './helpers/forum.js';

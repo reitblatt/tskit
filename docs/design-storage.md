@@ -411,7 +411,7 @@ Saved ⇒ reaches Coop: yes. Concurrent syncs of one item: none. Serverless: `de
 | CLI (`migrate`, `migrations sql`, `--db`) | reuse; `doctor --db` reads `items.last_error`/`rejected_at` and failed or backing-off reports and appeals instead of parked outbox rows; its media-URL check needs `--media-url` (no item data is stored) |
 | Adapter suite, `tx.test.ts` | reuse minus outbox and queue-hook cases |
 | `multi-instance.test.ts` | keep copies-of-one-body, different-bodies, reports/appeals; drop claim, lease and order cases; add §13's |
-| Examples (forum on Postgres, photos on SQLite) | reuse. Forum: `ts.in(tx).submit(ref)` → a pg-boss `send` in the transaction (stack A; pg-boss is an example-only dependency, **pending owner approval**). Photos: → `ts.enqueueSync(ref, { tx })` (stack C). Effects that resubmit use the same path; both keep the default inbox |
+| Examples (forum on Postgres, photos on SQLite) | reuse. Forum: `ts.in(tx).submit(ref)` → a pg-boss `send` in the transaction (stack A; pg-boss is an example-only dependency, approved). Photos: → `ts.enqueueSync(ref, { tx })` (stack C). Effects that resubmit use the same path; both keep the default inbox |
 
 ## 13. Tests that change
 
@@ -424,10 +424,10 @@ Saved ⇒ reaches Coop: yes. Concurrent syncs of one item: none. Serverless: `de
 - `notify`: a write through `ctx.tx` rolls back with a failed dispatch; a throwing hook leaves the ledger committed and emits `notify.failed`; `afterCommit` runs after commit only, never for a throwing hook or a rolled-back attempt, and throws in a joined call, where `ctx.joined` is true; `notify: false` makes `/me/notifications` 404; `ts.notify(…, { tx })` joins `tx`.
 - E2E: forum on Postgres with pg-boss (12/12, with the two-process scenario) and photos on SQLite (11/11), with and without the R1 Coop prototype.
 
-Dependencies: unchanged from r5 §9 (kysely, pg, @types/pg), plus pg-boss (MIT) in `examples/forum` only, pending owner approval. No library package depends on a queue.
+Dependencies: unchanged from r5 §9 (kysely, pg, @types/pg), plus pg-boss 12.41.0 (MIT; its new transitive packages are MIT, `type-fest` MIT or CC0-1.0, `temporal-spec` and `@opentelemetry/api` Apache-2.0) in `examples/forum` only. No library package depends on a queue.
 
 ## 14. Open questions
 
-1. **pg-boss in the forum example** (stack A end to end) needs the owner's approval as an example-only dependency. Until then the forum stays on the fallback.
+None. Resolved since: **pg-boss in the forum example** was approved as an example-only dependency; the forum runs stack A end to end, its first process running the sync worker and tskit's poller (`FORUM_WORKER=0` makes a web-only process, as the E2E's second instance is).
 
 Settled in review round 1 of this revision: only `@tskit/kysely` ships now (Knex, then Drizzle); effect-made versions degrade, narrowed by `unversioned`; `notify` defaults to `inboxNotify()`; the re-check after send stays declined unless Coop documents per-item processing order for `/items/async`.
