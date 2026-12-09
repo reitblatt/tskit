@@ -59,8 +59,11 @@ export function memoryStorage(opts: { waitMs?: number } = {}): Storage {
     reports: (r) => r.status === 'pending',
     appeals: (r) => r.status === 'pending',
   };
-  const claimable = (t: DeliveryTable, r: Row, now: number) =>
-    isDue[t](r) && (r.nextAttemptAt as number) <= now && (r.claimedUntil == null || (r.claimedUntil as number) <= now);
+  // One send per report target at a time (see sql-storage.ts).
+  const siblingClaimed = (t: DeliveryTable, r: Row, now: number, reports: Map<string, Row>) =>
+    t === 'reports' && [...reports.values()].some((o) => o !== r && o.target === r.target && o.claimedUntil != null && (o.claimedUntil as number) > now);
+  const claimable = (t: DeliveryTable, r: Row, now: number, reports: Map<string, Row>) =>
+    isDue[t](r) && (r.nextAttemptAt as number) <= now && (r.claimedUntil == null || (r.claimedUntil as number) <= now) && !siblingClaimed(t, r, now, reports);
   let data = fresh();
   const clone = <T>(v: T): T => structuredClone(v);
   const handles = new WeakSet<object>();
@@ -149,13 +152,13 @@ export function memoryStorage(opts: { waitMs?: number } = {}): Storage {
         return n;
       },
       async pickDue(t, now) {
-        const due = [...table(t).values()].filter((r) => claimable(t, r, now));
+        const due = [...table(t).values()].filter((r) => claimable(t, r, now, table('reports')));
         due.sort((a, b) => (a.nextAttemptAt as number) - (b.nextAttemptAt as number));
         return due[0] ? (due[0][primaryKey(t)] as string) : undefined;
       },
       async claim(t, key, now, until) {
         const r = table(t).get(key);
-        if (!r || !claimable(t, r, now)) return undefined;
+        if (!r || !claimable(t, r, now, table('reports'))) return undefined;
         r.claimedUntil = until;
         r.attempts = (r.attempts as number) + 1;
         return clone(r) as never;

@@ -58,6 +58,8 @@ export class Delivery {
   /** Waiters for a free slot: woken when a claim or a send ends. */
   #waiters: (() => void)[] = [];
   #filling: Promise<void> | null = null;
+  /** Sends finished so far: a report held back by a sibling's claim is due again once one finishes. */
+  #finished = 0;
   #timer: NodeJS.Timeout | undefined;
   #closing = false;
 
@@ -152,6 +154,7 @@ export class Delivery {
       .then(() => this.#send(c))
       .finally(() => {
         this.#inflight.delete(p);
+        this.#finished++;
         this.#wake();
         then?.();
       });
@@ -197,12 +200,18 @@ export class Delivery {
         if (!(await this.#freeSlot(deadline - now()))) break;
         continue;
       }
+      const finishedBefore = this.#finished;
       const c = await this.#claimNext();
       if (!c) {
-        // A send in flight can leave its row due again (an edit during the send).
-        if (!mine.size) break;
-        await Promise.race(mine);
-        continue;
+        // A send in flight can leave its row due again (an edit during the send), or hold back
+        // another report on its target.
+        if (mine.size) {
+          await Promise.race(mine);
+          continue;
+        }
+        // A send that finished during the pick may have let a held-back report go.
+        if (this.#finished !== finishedBefore) continue;
+        break;
       }
       started++;
       counts[c.table]++;
