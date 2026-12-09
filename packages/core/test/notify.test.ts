@@ -1,4 +1,6 @@
 // The `notify` hook (design-storage.md §5).
+import { randomBytes } from 'node:crypto';
+
 import { describe, expect, it } from 'vitest';
 
 import { inboxNotify, type Notice, type NotifyHook, type Storage, type StorageTx } from '@tskit/core';
@@ -25,17 +27,21 @@ function failingAfterNotice(storage: Storage, fail: { on: boolean }): Storage {
   return { ...storage, transaction: (fn, o) => storage.transaction((t) => fn(o?.join ? t : wrap(t)), o) };
 }
 
+let outbox = '';
+
 describe.each(storageFactories.filter(([name]) => name !== 'memory'))('notify hook on %s', (_name, make) => {
   async function setup(hook: NotifyHook | false, wrapStorage: (s: Storage) => Storage = (s) => s, waitMs?: number) {
     const { storage, db } = await make({ waitMs });
-    await sql`CREATE TABLE app_outbox (msg text)`.execute(db!);
+    // A table per test: on Postgres the tests share one database.
+    outbox = `app_outbox_${randomBytes(4).toString('hex')}`;
+    await sql`CREATE TABLE ${sql.table(outbox)} (msg text)`.execute(db!);
     const app = await makeApp({ storage: wrapStorage(storage), overrides: { notify: hook } });
-    const rows = async () => (await sql<{ msg: string }>`SELECT msg FROM app_outbox`.execute(db!)).rows.map((r) => r.msg);
+    const rows = async () => (await sql<{ msg: string }>`SELECT msg FROM ${sql.table(outbox)}`.execute(db!)).rows.map((r) => r.msg);
     return { ...app, db: db!, rows, storage };
   }
   /** A hook that enqueues the notice in the app's own table, through ctx.tx. */
   const enqueue: NotifyHook = async (n, ctx) => {
-    await sql`INSERT INTO app_outbox (msg) VALUES (${`${n.cause}:${n.user.id}:${n.kind}`})`.execute(ctx.tx as AnyDb);
+    await sql`INSERT INTO ${sql.table(outbox)} (msg) VALUES (${`${n.cause}:${n.user.id}:${n.kind}`})`.execute(ctx.tx as AnyDb);
   };
 
   it("a write through ctx.tx commits with the decision, and rolls back with a failed dispatch", async () => {
