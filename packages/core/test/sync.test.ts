@@ -312,6 +312,26 @@ describe.each(storageFactories)('item sync and delivery on %s', (_name, make) =>
       await app.ts.close();
     });
 
+    it('deliver({ maxMs }) longer than a timer can hold still waits for a slot', async () => {
+      const sending = barrier();
+      const app = await setup({ delivery: { intervalMs: 5, concurrency: 1 } });
+      app.coop.submitItems = async () => {
+        await sending.wait();
+        return {};
+      };
+      for (const id of ['p_1', 'p_2']) {
+        app.db.posts.set(id, { title: id, body: 'b', author: 'u_author' });
+        await app.ts.enqueueSync({ entity: 'post', id });
+      }
+      await sending.arrived;
+      const delivering = app.ts.deliver({ maxMs: 30 * 24 * 3600_000 });
+      await tick(50);
+      sending.open();
+      await delivering;
+      await app.ts.close();
+      expect(await app.ts.syncStatus({ entity: 'post', id: 'p_2' })).toMatchObject({ pending: false });
+    });
+
     it('a queued ref whose entity is no longer configured is finished as rejected', async () => {
       const app = await setup();
       await app.ts.storage.enqueueItem('gone:x1', app.clock.t);

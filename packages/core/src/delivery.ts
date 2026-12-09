@@ -40,6 +40,8 @@ type Claimed = { table: DeliveryTable; key: string; row: Tables[DeliveryTable]; 
 
 /** Reports first, then appeals, then items: a backlog of items never delays a user's report. */
 const ORDER: readonly DeliveryTable[] = ['reports', 'appeals', 'items'];
+/** setTimeout's longest delay; a longer one fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 /** Lost claims (another instance took the row) before waiting for the next tick. */
 const PICKS = 3;
 
@@ -189,7 +191,9 @@ export class Delivery {
     let started = 0;
     while (!this.#closing && started < limit && now() < deadline) {
       if (this.#busy() >= this.#o.concurrency) {
-        // The poller may keep winning freed slots: wait no longer than maxMs.
+        // The poller may keep winning freed slots: wait no longer than maxMs. The deadline is on
+        // the delivery clock and the wait on a real timer; in production both are Date.now(), and
+        // a test's fake clock only shifts how long the real wait is.
         if (!(await this.#freeSlot(deadline - now()))) break;
         continue;
       }
@@ -210,7 +214,10 @@ export class Delivery {
     return counts;
   }
 
-  /** Resolves true when a slot may have freed, false after `ms`. */
+  /**
+   * Resolves true when a slot may have freed, false after `ms`. Waits beyond what a timer can hold
+   * (about 24.8 days) are unbounded: a send frees its slot long before.
+   */
   #freeSlot(ms: number): Promise<boolean> {
     return new Promise((resolve) => {
       let timer: NodeJS.Timeout | undefined;
@@ -219,7 +226,7 @@ export class Delivery {
         resolve(true);
       };
       this.#waiters.push(wake);
-      if (Number.isFinite(ms)) {
+      if (ms <= MAX_TIMER_MS) {
         timer = setTimeout(() => {
           this.#waiters = this.#waiters.filter((w) => w !== wake);
           resolve(false);
