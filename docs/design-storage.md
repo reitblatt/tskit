@@ -328,7 +328,7 @@ await db.transaction().execute(async (tx) => {
 });
 ```
 
-Saved ⇒ reaches Coop: yes, for about 16 hours of retries; then the dead-letter queue. Concurrent syncs of one item: none. On a `stately` queue only one job per key can be in `retry`; a second job that fails meanwhile goes straight to `failed`, which is harmless because the retrying job loads the current version. tskit's poller runs in the worker for reports and appeals.
+Saved ⇒ reaches Coop: yes, for about 16 hours of retries; then the dead-letter queue. Concurrent syncs of one item: none. On a `stately` queue only one job per key can be in `retry`; a second job that fails meanwhile goes straight to `failed`, and to the dead-letter queue, which is harmless because the retrying job loads the current version; dead-letter entries are therefore partly noise, and `doctor` (`items.last_error`) is the place to look for items that keep failing. tskit's poller runs in the worker for reports and appeals.
 
 **B. AdonisJS + Lucid + @adonisjs/queue on Redis.**
 

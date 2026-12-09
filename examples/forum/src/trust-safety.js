@@ -16,7 +16,9 @@ export const SYNC_QUEUE = 'tskit-sync';
 /**
  * pg-boss on the forum's database, with the queue that sends items to Coop (docs/design-storage.md
  * §10 A): one waiting and one active job per item (`stately`), retried with backoff for about 16
- * hours, then moved to the dead-letter queue.
+ * hours, then moved to the dead-letter queue. A job that fails while another job for the same item
+ * holds the retry slot goes to the dead-letter queue at once: such entries are noise, as the retrying
+ * job sends the item's current version. `tskit doctor` shows items whose syncs keep failing.
  */
 export async function startQueue(databaseUrl) {
   const boss = new PgBoss({ connectionString: databaseUrl, max: 4 });
