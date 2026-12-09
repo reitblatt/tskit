@@ -21,6 +21,15 @@ const pgDatabaseName = `tskit_test_${randomBytes(4).toString('hex')}`;
 afterAll(async () => {
   await Promise.all(open.splice(0).map((db) => db.destroy()));
   if (adminDb && pgDatabase) {
+    // Pools have closed their connections, but a backend can still be exiting: FORCE would kill it
+    // and its client, already ending, reports the FATAL 57P01 as an uncaught error. Wait for them.
+    for (let i = 0; i < 100; i++) {
+      const { rows } = await adminDb.executeQuery<{ n: string }>(
+        CompiledQuery.raw('SELECT count(*) AS n FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()', [pgDatabaseName]),
+      );
+      if (Number(rows[0]?.n) === 0) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
     await adminDb.executeQuery(CompiledQuery.raw(`DROP DATABASE IF EXISTS ${pgDatabaseName} WITH (FORCE)`));
     await adminDb.destroy();
   }
