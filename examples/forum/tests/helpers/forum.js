@@ -4,9 +4,9 @@ import { expect } from '@playwright/test';
 let counter = 0;
 export const uniq = (prefix) => `${prefix}${Date.now().toString(36)}${(counter++).toString(36)}${Math.random().toString(36).slice(2, 5)}`;
 
-/** A logged-in forum user in its own browser context. */
-export async function newForumUser(browser, prefix, { bio = 'Just here to chat' } = {}) {
-  const context = await browser.newContext();
+/** A logged-in forum user in its own browser context; `baseURL` picks the forum instance. */
+export async function newForumUser(browser, prefix, { bio = 'Just here to chat', baseURL } = {}) {
+  const context = await browser.newContext(baseURL ? { baseURL } : {});
   const page = await context.newPage();
   const username = uniq(prefix);
   await page.goto('/signup');

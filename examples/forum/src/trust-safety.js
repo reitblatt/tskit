@@ -4,37 +4,47 @@
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createTrustSafety, sqliteStorage } from '@tskit/core';
+import { createTrustSafety } from '@tskit/core';
+import { kyselyStorage } from '@tskit/kysely';
 
 import config from '../tskit.config.js';
 import { now } from './db.js';
 
 export function makeTrustSafety({ db, appUrl }) {
-  const get = {
-    user: db.prepare('SELECT * FROM users WHERE id = ?'),
-    post: db.prepare('SELECT * FROM posts WHERE id = ?'),
-    comment: db.prepare('SELECT * FROM comments WHERE id = ?'),
-  };
+  // Hooks get the transaction the library runs in as { tx }: query through it when it is set.
+  const q = (tx) => tx ?? db;
+  const byId = (tx, table, id) => q(tx).selectFrom(table).selectAll().where('id', '=', id).executeTakeFirst();
   const table = { post: 'posts', comment: 'comments' };
   const refs = (entity, rows) => rows.map((r) => ({ entity, id: r.id }));
+  const recent = (tx, from, column, value, limit) =>
+    q(tx).selectFrom(from).select('id').where(column, '=', value).where('deleted_at', 'is', null).orderBy('created_at', 'desc').limit(limit).execute();
+
+  /** Sets the user's suspension and sends the new version to Coop, in one transaction. */
+  const setSuspended = (ts, ref, suspended) =>
+    db.transaction().execute(async (tx) => {
+      await tx
+        .updateTable('users')
+        .set({ suspended_at: suspended ? (eb) => eb.fn.coalesce('suspended_at', eb.val(now())) : null })
+        .where('id', '=', ref.id)
+        .execute();
+      await ts.in(tx).submit(ref);
+    });
 
   return createTrustSafety({
     config,
     configDir: join(dirname(fileURLToPath(import.meta.url)), '..'),
-    storage: sqliteStorage(db),
+    storage: kyselyStorage(db),
     load: {
-      user: (id) => {
-        const u = get.user.get(id);
+      user: async (id, { tx }) => {
+        const u = await byId(tx, 'users', id);
         return u && { username: u.username, bio: u.bio, joinedAt: u.created_at, suspended: Boolean(u.suspended_at) };
       },
-      post: (id) => {
-        const p = get.post.get(id);
-        return (
-          p && { title: p.title, body: p.body, author: p.author_id, createdAt: p.created_at, url: `${appUrl}/posts/${p.id}`, deleted: Boolean(p.deleted_at) }
-        );
+      post: async (id, { tx }) => {
+        const p = await byId(tx, 'posts', id);
+        return p && { title: p.title, body: p.body, author: p.author_id, createdAt: p.created_at, url: `${appUrl}/posts/${p.id}`, deleted: Boolean(p.deleted_at) };
       },
-      comment: (id) => {
-        const c = get.comment.get(id);
+      comment: async (id, { tx }) => {
+        const c = await byId(tx, 'comments', id);
         return (
           c && {
             body: c.body,
@@ -48,27 +58,25 @@ export function makeTrustSafety({ db, appUrl }) {
       },
     },
     relations: {
-      thread: (post) =>
-        refs('comment', db.prepare('SELECT id FROM comments WHERE post_id = ? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 20').all(post.id).reverse()),
-      byCreator: (user) => [
-        ...refs('post', db.prepare('SELECT id FROM posts WHERE author_id = ? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 5').all(user.id)),
-        ...refs('comment', db.prepare('SELECT id FROM comments WHERE author_id = ? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 5').all(user.id)),
+      thread: async (post, _entity, { tx }) => refs('comment', (await recent(tx, 'comments', 'post_id', post.id, 20)).reverse()),
+      byCreator: async (user, { tx }) => [
+        ...refs('post', await recent(tx, 'posts', 'author_id', user.id, 5)),
+        ...refs('comment', await recent(tx, 'comments', 'author_id', user.id, 5)),
       ],
     },
     describe: { user: (u) => `@${u.username}` },
     // Only what readers can see is reportable.
-    canReport: ({ target, data }) => !data.deleted && (target.entity === 'user' || !get[target.entity].get(target.id)?.removed_at),
+    canReport: async ({ target, data }, { tx }) => !data.deleted && (target.entity === 'user' || !(await byId(tx, table[target.entity], target.id))?.removed_at),
     effects: {
-      remove: ({ ref }) => db.prepare(`UPDATE ${table[ref.entity]} SET removed_at = COALESCE(removed_at, ?) WHERE id = ?`).run(now(), ref.id),
-      restore: ({ ref }) => db.prepare(`UPDATE ${table[ref.entity]} SET removed_at = NULL WHERE id = ?`).run(ref.id),
-      suspend: ({ ref, ts }) => {
-        db.prepare('UPDATE users SET suspended_at = COALESCE(suspended_at, ?) WHERE id = ?').run(now(), ref.id);
-        return ts.submit(ref);
-      },
-      unsuspend: ({ ref, ts }) => {
-        db.prepare('UPDATE users SET suspended_at = NULL WHERE id = ?').run(ref.id);
-        return ts.submit(ref);
-      },
+      remove: ({ ref }) =>
+        db
+          .updateTable(table[ref.entity])
+          .set({ removed_at: (eb) => eb.fn.coalesce('removed_at', eb.val(now())) })
+          .where('id', '=', ref.id)
+          .execute(),
+      restore: ({ ref }) => db.updateTable(table[ref.entity]).set({ removed_at: null }).where('id', '=', ref.id).execute(),
+      suspend: ({ ref, ts }) => setSuspended(ts, ref, true),
+      unsuspend: ({ ref, ts }) => setSuspended(ts, ref, false),
       // warn: the library's notification is the whole effect.
     },
   });

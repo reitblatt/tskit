@@ -6,6 +6,8 @@ import { browserEnv } from '@tskit/testing';
 
 if (existsSync(resolve(import.meta.dirname, '.env'))) process.loadEnvFile(resolve(import.meta.dirname, '.env'));
 
+const E2E_DATABASE_URL = process.env.E2E_DATABASE_URL ?? 'postgres://postgres:postgres123@localhost:5432/tskit_forum_e2e';
+
 export default defineConfig({
   testDir: './tests',
   // Tests share one Coop org and its review queues, and the moderator holds
@@ -24,14 +26,25 @@ export default defineConfig({
     // Chromium libs/fonts unpacked by `tskit-install-browser` on hosts without system packages.
     launchOptions: { env: { ...process.env, ...browserEnv(resolve(import.meta.dirname, '.playwright-libs')) } },
   },
-  webServer: {
-    // Coop's webhooks are configured to call http://localhost:4100/tskit/webhook,
-    // so the app under test must run there. Fresh DB per run.
-    command: 'rm -f .data/e2e.sqlite* && node --env-file-if-exists=.env src/server.js',
-    url: 'http://localhost:4100/',
-    reuseExistingServer: false,
-    env: { PORT: '4100', DB_PATH: '.data/e2e.sqlite', ENABLE_DEBUG_ROUTES: '1' },
-    stdout: 'pipe',
-    timeout: 20_000,
-  },
+  webServer: [
+    {
+      // Coop's webhooks are configured to call http://localhost:4100/tskit/webhook,
+      // so the app under test must run there. Fresh database per run.
+      command: 'node --env-file-if-exists=.env scripts/reset-db.js && node --env-file-if-exists=.env src/server.js',
+      url: 'http://localhost:4100/',
+      reuseExistingServer: false,
+      env: { PORT: '4100', DATABASE_URL: E2E_DATABASE_URL, ENABLE_DEBUG_ROUTES: '1' },
+      stdout: 'pipe',
+      timeout: 30_000,
+    },
+    {
+      // A second instance on the same database (the two-process test); it starts once the first has reset it.
+      command: 'node scripts/wait-for.js http://localhost:4100/ && node --env-file-if-exists=.env src/server.js',
+      url: 'http://localhost:4101/',
+      reuseExistingServer: false,
+      env: { PORT: '4101', DATABASE_URL: E2E_DATABASE_URL, ENABLE_DEBUG_ROUTES: '1' },
+      stdout: 'pipe',
+      timeout: 60_000,
+    },
+  ],
 });
