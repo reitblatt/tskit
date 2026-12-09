@@ -90,7 +90,8 @@ export class Clock {
 }
 
 /** A tiny app: users, posts, comments, photos in maps; effects record what they did. Ready unless `ready: false`. */
-export async function makeApp(opts: { storage?: Storage; overrides?: Partial<TrustSafetyOptions<unknown>>; ready?: boolean } = {}) {
+/** `bankIdBase`: HMA content ids start above it; instances sharing one bank need bases of their own. */
+export async function makeApp(opts: { storage?: Storage; overrides?: Partial<TrustSafetyOptions<unknown>>; ready?: boolean; bankIdBase?: number } = {}) {
   const db = {
     users: new Map<string, { username: string; suspended?: boolean }>(),
     posts: new Map<string, { title: string; body: string; author: string; removed?: boolean; deleted?: boolean }>(),
@@ -146,7 +147,7 @@ export async function makeApp(opts: { storage?: Storage; overrides?: Partial<Tru
     media: () => ({
       addToBank: async (bank: string, ref: { id: string }) => {
         banked.push(`${bank}:${ref.id}`);
-        return { id: 40 + banked.length };
+        return { id: (opts.bankIdBase ?? 40) + banked.length };
       },
       removeFromBank: async (bank: string, contentId: number | string) => {
         unbanked.push(`${bank}:${contentId}`);

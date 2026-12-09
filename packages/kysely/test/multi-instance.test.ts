@@ -6,7 +6,7 @@ import { bodyHash, type DeliveryTable, type EffectHandler, fnv1a32, LOCK_KINDS, 
 import { kyselyStorage } from '@tskit/kysely';
 import { describe, expect, it } from 'vitest';
 
-import { actionBody, type App, deliver, makeApp, signBody } from '../../core/test/harness.js';
+import { actionBody, type App, Clock, deliver, makeApp, signBody } from '../../core/test/harness.js';
 import { freshSchema, PG_URL, pgDb, pgUrl } from './storages.js';
 
 const post = { id: 'p_1', typeId: 'T_post' };
@@ -15,6 +15,8 @@ const photo = { id: 'ph_1', typeId: 'T_photo' };
 const user = (id: string) => ({ entity: 'user', id });
 const author = { id: 'u_author', typeId: 'T_user' };
 const photoIgnore = JSON.stringify({ ...photo, data: { caption: 'sunset', owner: author, image: { url: 'http://app.test/media/ph_1.png', hashes: {}, matchedBanks: [] } } });
+// Another Ignore of the same version (a second moderator's): copies of one body are serialized, so the race needs two bodies.
+const photoIgnore2 = JSON.stringify({ ...photo, data: { caption: 'sunset', owner: author, image: { url: 'http://app.test/media/ph_1.png', hashes: {}, matchedBanks: [] } }, policies: [] });
 const appealBody = (appealId: string, item: { id: string; typeId: string }) =>
   JSON.stringify({ appealId, appealDecision: 'ACCEPT', item, appealedBy: { id: 'u_author', typeId: 'T_user' } });
 
@@ -45,7 +47,8 @@ async function pair(a: Partial<TrustSafetyOptions<unknown>> = {}, b: Partial<Tru
   const storageA = kyselyStorage(dbA, { schema });
   await storageA.migrate();
   const A = await makeApp({ storage: storageA, overrides: a });
-  const B = await makeApp({ storage: kyselyStorage(dbB, { schema }), overrides: b });
+  // One HMA bank behind both instances: content each adds gets an id of its own.
+  const B = await makeApp({ storage: kyselyStorage(dbB, { schema }), overrides: b, bankIdBase: 1000 });
   return { A, B, storage: storageA };
 }
 
@@ -66,9 +69,11 @@ describe.runIf(PG_URL)('multiple instances on Postgres', () => {
     it.each(['items', 'reports', 'appeals'] as const)('two instances polling one due %s row send it once (barrier between pick and claim)', async (table) => {
       const picked = barrier();
       let first = true;
+      // One delivery clock for both: a row A makes due at its "now" must be due for B too.
+      const clock = new Clock();
       const { A, B } = await pair(
-        { testHooks: { afterPick: (t) => (t === table && first ? ((first = false), picked.wait()) : undefined) } },
-        {},
+        { testHooks: { now: clock.now, afterPick: (t) => (t === table && first ? ((first = false), picked.wait()) : undefined) } },
+        { testHooks: { now: clock.now } },
       );
       await due(A, table);
       const a = A.ts.deliver();
@@ -298,8 +303,14 @@ describe.runIf(PG_URL)('multiple instances on Postgres', () => {
     async function race(a: string, b: string, setupApps?: (A: App, B: App) => Promise<void>) {
       const atA = barrier();
       const atB = barrier();
-      const { A, B, storage } = await pair({ testHooks: { beforeLedgerTx: () => atA.wait() } }, { testHooks: { beforeLedgerTx: () => atB.wait() } });
+      // Only the raced deliveries wait at the barriers, not those of setupApps.
+      let armed = false;
+      const { A, B, storage } = await pair(
+        { testHooks: { beforeLedgerTx: () => (armed ? atA.wait() : undefined) } },
+        { testHooks: { beforeLedgerTx: () => (armed ? atB.wait() : undefined) } },
+      );
       await setupApps?.(A, B);
+      armed = true;
       const ra = deliver(A.ts, a);
       const rb = deliver(B.ts, b);
       await Promise.all([atA.arrived, atB.arrived]);
@@ -323,7 +334,7 @@ describe.runIf(PG_URL)('multiple instances on Postgres', () => {
     });
 
     it('two Ignores of a held photo: the hold is reversed once', async () => {
-      const { storage } = await race(photoIgnore, photoIgnore, async (A) => {
+      const { storage } = await race(photoIgnore, photoIgnore2, async (A) => {
         await deliver(A.ts, actionBody({ effect: 'hold', item: photo, rule: 'R1' }));
       });
       const holds = await storage.find('enforcements', { ref: 'photo:ph_1', effect: 'hold' });
