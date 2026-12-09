@@ -223,7 +223,10 @@ export interface TrustSafetyEvents {
    * before the app's.
    */
   'notify.failed': { notice: Notice; error: unknown };
-  /** Coop will never accept the item's current data (400, 413, 422): it waits for the next edit. */
+  /**
+   * The item can't be sent: Coop will never accept its current data (400, 413, 422), so it waits
+   * for the next edit; or a queued ref's entity is no longer configured.
+   */
   'item.rejected': { ref: EntityRef; error: Error };
   /** Coop rejected a report or appeal (400, 413, 422): it is `failed`, and the user may file it again. */
   'delivery.rejected': { kind: 'report' | 'appeal'; id: string; error: Error };

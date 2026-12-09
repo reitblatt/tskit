@@ -28,7 +28,9 @@ export interface NotifyContext {
 
 /**
  * Delivers a notice. Runs inside the ledger transaction, in a savepoint: if it throws, its writes
- * roll back, `notify.failed` is emitted, and the decision still commits.
+ * roll back, `notify.failed` is emitted, and the decision still commits. In a joined call the
+ * decision commits only if the app's transaction does, and `notify.failed` is emitted when the
+ * call returns, whatever the app then does.
  */
 export type NotifyHook = (n: Notice, ctx: NotifyContext) => Promise<void>;
 
