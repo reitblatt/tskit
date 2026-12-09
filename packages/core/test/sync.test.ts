@@ -284,6 +284,24 @@ describe.each(storageFactories)('item sync and delivery on %s', (_name, make) =>
       expect(most).toBe(2);
     });
 
+    it('deliver({ maxMs }) stops waiting for a slot the poller holds', async () => {
+      const sending = barrier();
+      const app = await setup({ delivery: { intervalMs: 5, concurrency: 1 } });
+      app.coop.submitItems = async () => {
+        await sending.wait();
+        return {};
+      };
+      for (const id of ['p_1', 'p_2']) {
+        app.db.posts.set(id, { title: id, body: 'b', author: 'u_author' });
+        await app.ts.enqueueSync({ entity: 'post', id });
+      }
+      await sending.arrived;
+      // The poller's send holds the only slot until the barrier opens.
+      expect(await app.ts.deliver({ maxMs: 30 })).toEqual({ items: 0, reports: 0, appeals: 0 });
+      sending.open();
+      await app.ts.close();
+    });
+
     it('a queued ref whose entity is no longer configured is finished as rejected', async () => {
       const app = await setup();
       await app.ts.storage.enqueueItem('gone:x1', app.clock.t);

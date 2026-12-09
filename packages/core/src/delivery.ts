@@ -189,7 +189,8 @@ export class Delivery {
     let started = 0;
     while (!this.#closing && started < limit && now() < deadline) {
       if (this.#busy() >= this.#o.concurrency) {
-        await new Promise<void>((r) => this.#waiters.push(r));
+        // The poller may keep winning freed slots: wait no longer than maxMs.
+        if (!(await this.#freeSlot(deadline - now()))) break;
         continue;
       }
       const c = await this.#claimNext();
@@ -207,6 +208,24 @@ export class Delivery {
     }
     await Promise.all(mine);
     return counts;
+  }
+
+  /** Resolves true when a slot may have freed, false after `ms`. */
+  #freeSlot(ms: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      let timer: NodeJS.Timeout | undefined;
+      const wake = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      this.#waiters.push(wake);
+      if (Number.isFinite(ms)) {
+        timer = setTimeout(() => {
+          this.#waiters = this.#waiters.filter((w) => w !== wake);
+          resolve(false);
+        }, Math.max(0, ms));
+      }
+    });
   }
 
   /** No new claims; awaits in-flight sends and leaves their claims to expire. */
