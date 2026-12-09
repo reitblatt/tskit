@@ -43,7 +43,7 @@ function coopBoolean(v: unknown): unknown {
   return v;
 }
 
-const MEDIA = new Set(['image', 'video', 'audio']);
+export const MEDIA = new Set(['image', 'video', 'audio']);
 const BLANK_IS_MISSING = new Set(['datetime', 'url', 'email', 'ip', 'image', 'video', 'audio']);
 
 /**
@@ -51,7 +51,7 @@ const BLANK_IS_MISSING = new Set(['datetime', 'url', 'email', 'ip', 'image', 'vi
  * so what the outbox sent can be compared with item data Coop sends back. Undefined: Coop treats
  * it as missing. Media stays a URL string here; Coop stores `{ url }`.
  */
-function coopValue(f: ParsedField, v: unknown): unknown {
+export function coopValue(f: ParsedField, v: unknown): unknown {
   if (v === undefined || v === null) return undefined;
   if (BLANK_IS_MISSING.has(f.type) && typeof v === 'string' && v.trim() === '') return undefined;
   switch (f.type) {
@@ -114,39 +114,4 @@ export function toCoopItem(
     }
   }
   return { id: toCoopId(config.idPrefix, ref.id), typeId, data: out };
-}
-
-/** A field value as compared between versions; media by URL without its query (URLs get re-signed). */
-function comparable(f: ParsedField, v: unknown): string | undefined {
-  if (MEDIA.has(f.type)) {
-    const url = v && typeof v === 'object' ? (v as { url?: unknown }).url : v;
-    if (typeof url !== 'string' || !url.trim()) return undefined;
-    try {
-      const u = new URL(url);
-      return JSON.stringify(u.origin + u.pathname);
-    } catch {
-      return JSON.stringify(url);
-    }
-  }
-  if (f.type === 'ref') {
-    if (!v || typeof v !== 'object') return undefined;
-    const r = v as { id?: unknown; typeId?: unknown };
-    return JSON.stringify([String(r.id), String(r.typeId)]);
-  }
-  const value = coopValue(f, v);
-  if (value === undefined) return undefined;
-  // Rows sent before values were normalized: compare datetimes as instants.
-  if (f.type === 'datetime' && typeof value === 'string') return JSON.stringify(coopDateTime(value) ?? value);
-  return JSON.stringify(value);
-}
-
-/**
- * Whether item data Coop sent back (an Ignore body's `data`) is the version the app sent (an
- * outbox `items` payload's data). Every schema field is compared, missing on either side
- * included, except `ignore` (fields that don't make a new version for a moderator).
- */
-export function sameItemVersion(entity: EntityConfig, sent: EntityData, coopData: EntityData, ignore: ReadonlySet<string> = new Set()): boolean {
-  return entityFields(entity)
-    .filter((f) => !ignore.has(f.name))
-    .every((f) => comparable(f, sent[f.name]) === comparable(f, coopData[f.name]));
 }

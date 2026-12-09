@@ -7,9 +7,10 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "tsc -b packages/core packages/media packages/express packages/ui packages/cli packages/testing",
+    "build": "tsc -b packages/core packages/kysely packages/media packages/express packages/ui packages/cli packages/testing",
     "test": "pnpm run build && vitest run",
-    "lint": "tsc -b packages/core packages/media packages/express packages/ui packages/cli packages/testing --pretty",
+    "test:pg": "node -e \"if (!process.env.TSKIT_TEST_PG_URL) { console.error('set TSKIT_TEST_PG_URL=postgres://user:pass@host:5432/postgres (a role that may CREATE DATABASE)'); process.exit(1) }\" && pnpm run build && vitest run",
+    "lint": "tsc -b packages/core packages/kysely packages/media packages/express packages/ui packages/cli packages/testing --pretty && tsc -p tsconfig.test.json",
     "typecheck": "pnpm run lint",
     "clean": "rm -rf packages/*/dist"
   },

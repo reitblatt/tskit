@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { createPublicKey, type KeyObject } from 'node:crypto';
 
 import {
@@ -11,31 +10,34 @@ import {
   validateConfig,
 } from './config.js';
 import { CoopClient } from './coop.js';
-import { type EntityData, type MediaUrlFn, refValueId, sameItemVersion, toCoopItem } from './items.js';
+import { type EntityData, type MediaUrlFn, refValueId, toCoopItem } from './items.js';
 import { DEFAULT_MESSAGES, listNames, render } from './messages.js';
 import { Outbox, type OutboxOptions } from './outbox.js';
+import { createR3Guard, DUPLICATE, holdsInScope, type LedgerWriter, type R3Guard, reportsBefore } from './r3/guard.js';
+import { eventIdFor, nextSeq } from './r3/seq.js';
 import { type EntityRef, formatRef, fromCoopId, parseRef, ref as makeRef, toCoopId } from './refs.js';
 import { loadState, stateFilePath, type TrustSafetyState } from './state.js';
 import {
   type AppealRow,
+  ConnectionTimeoutError,
   type EnforcementRow,
+  type IsolationLevel,
   newId,
-  nextSeq,
   type NotificationRow,
   type OutboxRow,
   type ReportRow,
   type Storage,
+  type StorageTx,
   type WebhookEventRow,
-  whenIdleThen,
+  withTimeout,
 } from './storage.js';
 import {
   bodyHash,
   classifyPayload,
-  type CoopIgnorePayload,
-  eventIdFor,
   type ModerationEvent,
   normalizePayload,
   verifySignature,
+  type WebhookResult,
 } from './webhook.js';
 
 export class TsError extends Error {
@@ -60,11 +62,33 @@ export interface EffectContext {
   ts: AnyTrustSafety;
 }
 
-/** App-owned state change. Must be idempotent: Coop may deliver a decision twice. */
+/** App-owned state change. Must be idempotent: Coop may deliver a decision twice. Runs outside library transactions. */
 export type EffectHandler = (ctx: EffectContext) => unknown;
 
 type MaybePromise<T> = T | Promise<T>;
-export type Loader = (id: string) => MaybePromise<EntityData | null | undefined>;
+/** `tx` is the transaction the library is running in (the app's, or its own): query through it when set. */
+export interface HookOptions {
+  tx?: unknown;
+}
+/** Options of every method that reads or writes storage or calls an app hook. */
+export interface TxOptions {
+  /** The app's transaction: the call runs inside it and commits with it. */
+  tx?: unknown;
+}
+export type Loader = (id: string, opts: HookOptions) => MaybePromise<EntityData | null | undefined>;
+
+/** Barriers for multi-instance tests. */
+export interface TestHooks {
+  afterLoad?: (ref: EntityRef) => unknown;
+  beforeInsert?: (ref: EntityRef) => unknown;
+  afterClaimRead?: (rows: OutboxRow[]) => unknown;
+  beforeRecord?: (row: OutboxRow) => unknown;
+  afterBank?: (event: ModerationEvent) => unknown;
+  afterEffects?: (event: ModerationEvent) => unknown;
+  beforeLedgerTx?: (event: ModerationEvent) => unknown;
+  /** The outbox clock. */
+  now?: () => number;
+}
 
 export interface TrustSafetyOptions<M = undefined> {
   config: TrustSafetyConfig;
@@ -78,40 +102,44 @@ export interface TrustSafetyOptions<M = undefined> {
   load: Record<string, Loader>;
   relations?: {
     /** Items in a thread, oldest first (comments on a post). Sent as report context. */
-    thread?: (threadRef: EntityRef, entity: string) => MaybePromise<EntityRef[]>;
+    thread?: (threadRef: EntityRef, entity: string, opts: HookOptions) => MaybePromise<EntityRef[]>;
     /** A user's recent content. Sent as context when the user is reported. */
-    byCreator?: (userRef: EntityRef) => MaybePromise<EntityRef[]>;
+    byCreator?: (userRef: EntityRef, opts: HookOptions) => MaybePromise<EntityRef[]>;
   };
   /** Display name of an entity in user-facing messages, e.g. `user: (u) => '@' + u.username`. */
-  describe?: Record<string, (data: EntityData) => string | undefined>;
+  describe?: Record<string, (data: EntityData, opts: HookOptions) => string | undefined>;
   /**
    * Whether a user may report an item: only what they can see. Required, so hidden items can't
    * be probed through the report API (a refused report answers like a missing item).
    */
-  canReport: (input: { reporter: EntityRef; target: EntityRef; data: EntityData }) => MaybePromise<boolean>;
+  canReport: (input: { reporter: EntityRef; target: EntityRef; data: EntityData }, opts: HookOptions) => MaybePromise<boolean>;
   /**
    * Whether a signed-in user other than the owner may learn an item's moderation state
    * (`GET /tskit/api/status/:ref`). Default: only the owner.
    */
-  canView?: (input: { viewer: EntityRef; target: EntityRef; data: EntityData }) => MaybePromise<boolean>;
+  canView?: (input: { viewer: EntityRef; target: EntityRef; data: EntityData }, opts: HookOptions) => MaybePromise<boolean>;
   /** URL Coop, HMA and moderators fetch a media field from. */
   mediaUrl?: MediaUrlFn;
   media?: (ts: AnyTrustSafety) => M;
   /** Override the REST client (tests). */
   coop?: Pick<CoopClient, 'submitItems' | 'submitReport' | 'submitAppeal'>;
-  outbox?: Pick<OutboxOptions, 'backoffMs' | 'maxAttempts'> & { intervalMs?: number; autoStart?: boolean };
+  outbox?: Pick<OutboxOptions, 'intervalMs' | 'batch' | 'leaseMs' | 'backoffMs' | 'maxAttempts' | 'schedule' | 'sweepMs'>;
+  webhooks?: {
+    /** Postgres: dispatch transactions at once (each holds a pool connection). Default 4. */
+    maxConcurrent?: number;
+    /** How long a copy of a body waits for an earlier copy (and, on Postgres, for a slot). Default 20 000. */
+    waitMs?: number;
+    /** Postgres: deadline for banking and effects in the dispatch transaction. Default 60 000. */
+    dispatchMs?: number;
+  };
   /**
    * How long stored webhook deliveries (signed bodies, replayable) and delivered outbox rows are
    * kept. Pruned hourly while the outbox runs, or with `ts.prune()`. Default 7 days each: longer
    * than Coop's webhook retries (24 h), so `Coop-Delivery-Id` dedupe still sees the first attempt.
    */
   retention?: { webhookEventsMs?: number; deliveredOutboxMs?: number };
-  /**
-   * How long a library write waits for an app transaction open on the shared storage connection
-   * before failing with `StorageBusyError` (a webhook then answers 500 and Coop retries). Default 5000.
-   */
-  busyTimeoutMs?: number;
   log?: Pick<Console, 'info' | 'warn' | 'error'>;
+  testHooks?: TestHooks;
 }
 
 const DAY_MS = 24 * 3600 * 1000;
@@ -134,7 +162,7 @@ export interface EnforcementView {
   state: string | null;
   policies: string[];
   reason: string | null;
-  by: EnforcementRow['by'];
+  by: EnforcementRow['decidedBy'];
   createdAt: string;
   reversedAt: string | null;
   appeal: { id: string; status: AppealRow['status'] } | null;
@@ -181,17 +209,30 @@ export interface TrustSafetyEvents {
   'outbox.parked': { row: OutboxRow; error: Error };
 }
 
-export interface WebhookResult {
-  status: number;
-  body: { ok?: boolean; duplicate?: boolean; outcome?: string; eventId?: string; error?: string };
+export type { WebhookResult } from './webhook.js';
+
+/** One webhook dispatch: the Postgres dispatch transaction (if any), its ledger writer and deadline, and work for after commit. */
+interface Dispatch {
+  t: StorageTx | undefined;
+  write: LedgerWriter;
+  signal: AbortSignal;
+  after: (() => unknown)[];
+  committed: Promise<void>;
 }
 
 const nowIso = () => new Date().toISOString();
-/** Outcome prefix for a delivery that repeats one already applied (answered `duplicate: true`). */
-const DUPLICATE = 'duplicate';
-// Rows written before `seq` existed fall back to their timestamps (`nextSeq()` is ms × 1000).
-const seqOf = (e: EnforcementRow) => e.seq ?? Date.parse(e.createdAt) * 1000;
-const reversedSeqOf = (e: EnforcementRow) => (e.reversedAt ? (e.reversedSeq ?? Date.parse(e.reversedAt) * 1000) : Infinity);
+const READ_COMMITTED: readonly IsolationLevel[] = ['read committed'];
+const RC_OR_SERIALIZABLE: readonly IsolationLevel[] = ['read committed', 'serializable'];
+
+/** Rejects with the signal's reason once it fires. */
+function race<R>(p: Promise<R>, signal: AbortSignal): Promise<R> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<R>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    p.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- plugins and effects accept any media type
 export type AnyTrustSafety = TrustSafety<any>;
@@ -200,7 +241,6 @@ export class TrustSafety<M = undefined> {
   readonly config: TrustSafetyConfig;
   readonly state: TrustSafetyState;
   readonly storage: Storage;
-  readonly outbox: Outbox;
   readonly media: M;
   readonly userEntity: string;
   readonly messages: Messages;
@@ -210,17 +250,34 @@ export class TrustSafety<M = undefined> {
   readonly #entityByTypeId: Map<string, string>;
   readonly #effectByActionId: Map<string, string>;
   readonly #listeners = new Map<string, Set<(payload: never) => unknown>>();
-  readonly #inFlight = new Map<string, { deliveryId: string | null; run: Promise<WebhookResult> }>();
-  /** Set while an effect handler runs: item versions it submits are the library's, not the app's. */
-  readonly #inEffect = new AsyncLocalStorage<true>();
   readonly #log: Pick<Console, 'info' | 'warn' | 'error'>;
+  readonly #outbox: Outbox;
+  readonly #r3: R3Guard;
+  readonly #test: TestHooks;
+  #ready = false;
+  #readying: Promise<void> | undefined;
   #pruneTimer: NodeJS.Timeout | undefined;
+
+  /** Outbox views and triggers. */
+  readonly outbox = {
+    pending: (opts: TxOptions = {}) => this.#tx('outbox.pending', opts.tx, (t) => this.#outbox.pending(t)),
+    parked: (opts: TxOptions = {}) => this.#tx('outbox.parked', opts.tx, (t) => this.#outbox.parked(t)),
+    /** Same as `ts.drain()`. */
+    drain: (opts: { maxMs?: number } = {}) => this.drain(opts),
+    /** Queue mode: claims and sends the key's due rows until none is due. Throws when the database is down. */
+    drainKey: (key: string) => {
+      this.#assertReady();
+      return this.#outbox.drainKey(key);
+    },
+    /** Starts a drain now (e.g. after committing an app transaction that submitted). */
+    kick: () => this.#outbox.kick(),
+  };
 
   constructor(opts: TrustSafetyOptions<M>) {
     validateConfig(opts.config);
-    if (opts.busyTimeoutMs !== undefined && !(Number.isFinite(opts.busyTimeoutMs) && opts.busyTimeoutMs > 0)) {
-      throw new ConfigError(`busyTimeoutMs must be a positive number of milliseconds (got ${String(opts.busyTimeoutMs)})`);
-    }
+    const legacy = opts as { busyTimeoutMs?: unknown; outbox?: { autoStart?: unknown } };
+    if (legacy.busyTimeoutMs !== undefined) throw new ConfigError('busyTimeoutMs is gone: pass { tx } to ts calls inside your transactions instead');
+    if (legacy.outbox?.autoStart !== undefined) throw new ConfigError('outbox.autoStart is gone: use outbox.intervalMs: false for no background delivery');
     if (typeof opts.canReport !== 'function') {
       throw new ConfigError('canReport is required: return whether the reporter can see the item (e.g. `({ data }) => !data.hidden`)');
     }
@@ -237,6 +294,7 @@ export class TrustSafety<M = undefined> {
       throw new ConfigError(`no effect handler for: ${missing.map(([where, effect]) => `${where} '${effect}'`).join(', ')}`);
     }
     this.#o = opts;
+    this.#test = opts.testHooks ?? {};
     this.config = opts.config;
     this.state = opts.state ?? loadState(stateFilePath(opts.config, opts.configDir));
     this.storage = opts.storage;
@@ -251,27 +309,101 @@ export class TrustSafety<M = undefined> {
       if (!opts.config.coop.apiKey) throw new Error('coop.apiKey is required (COOP_API_KEY)');
       this.#coop = new CoopClient({ url: opts.config.coop.url, apiKey: opts.config.coop.apiKey });
     }
-    this.outbox = new Outbox({
+    try {
+      this.#outbox = new Outbox({
+        ...opts.outbox,
+        storage: this.storage,
+        log: this.#log,
+        now: this.#test.now,
+        testHooks: this.#test,
+        send: (row) => this.#send(row),
+        onDelivered: (t, row, res) => this.#onDelivered(t, row, res),
+        onParked: (t, row, error) => this.#onParked(t, row, error),
+      });
+    } catch (e) {
+      throw new ConfigError((e as Error).message);
+    }
+    this.#r3 = createR3Guard({
       storage: this.storage,
-      backoffMs: opts.outbox?.backoffMs,
-      maxAttempts: opts.outbox?.maxAttempts,
-      busyTimeoutMs: opts.busyTimeoutMs,
+      config: this.config,
+      maxAttempts: this.#outbox.maxAttempts,
+      webhooks: { maxConcurrent: 4, waitMs: 20_000, dispatchMs: 60_000, ...opts.webhooks },
       log: this.#log,
-      send: (row) => this.#send(row),
-      onDelivered: (row, res) => this.#onDelivered(row, res),
-      onParked: (row, error) => this.#onParked(row, error),
     });
     this.media = (opts.media?.(this) ?? undefined) as M;
-    if (opts.outbox?.autoStart !== false) {
-      this.outbox.start(opts.outbox?.intervalMs);
-      this.#pruneTimer = setInterval(() => this.prune().catch((e) => this.#log.warn('[tskit] prune failed', e)), 3600_000);
-      this.#pruneTimer.unref();
+  }
+
+  /**
+   * Checks once, at startup and outside any app transaction, that the database has the tskit
+   * migrations; then starts the outbox poller and the prune timer. Storage methods throw until it
+   * has succeeded. Only success is remembered: call it again after migrating.
+   */
+  ready(): Promise<void> {
+    if (this.#ready) return Promise.resolve();
+    this.#readying ??= (async () => {
+      try {
+        const missing = await this.storage.missingMigrations();
+        if (missing.length) throw new Error(`missing tskit migrations: ${missing.join(', ')}; run \`tskit migrate\` or apply \`tskit migrations sql\``);
+        this.#ready = true;
+        this.#outbox.start();
+        if (this.#o.outbox?.intervalMs !== false) {
+          this.#pruneTimer = setInterval(() => this.prune().catch((e) => this.#log.warn('[tskit] prune failed', e)), 3600_000);
+          this.#pruneTimer.unref();
+        }
+      } finally {
+        this.#readying = undefined;
+      }
+    })();
+    return this.#readying;
+  }
+
+  #assertReady(): void {
+    if (!this.#ready) throw new Error('call await ts.ready() first');
+  }
+
+  /** Runs `fn` in the app's transaction `tx`, or in a library transaction of its own. */
+  async #tx<R>(method: string, tx: unknown, fn: (t: StorageTx) => Promise<R>, isolation?: readonly IsolationLevel[]): Promise<R> {
+    this.#assertReady();
+    try {
+      return await this.storage.transaction(fn, { join: tx, isolation });
+    } catch (e) {
+      if (e instanceof ConnectionTimeoutError && tx === undefined) {
+        throw new ConnectionTimeoutError(`a transaction holds the only database connection: pass { tx } to ts.${method}()`);
+      }
+      throw e;
     }
   }
 
-  /** A library write in its own transaction, never inside one the app holds open across an await. */
-  #write<R>(fn: () => R): Promise<R> {
-    return whenIdleThen(this.storage, () => this.storage.transaction(fn), this.#o.busyTimeoutMs);
+  /** An app hook. Inside a transaction on a single connection, it must finish within `waitMs`. */
+  #hook<R>(name: string, tx: unknown, call: (opts: HookOptions) => MaybePromise<R>): Promise<R> {
+    const p = Promise.resolve().then(() => call({ tx }));
+    if (tx === undefined || this.storage.multipleConnections) return p;
+    const s = this.storage.waitMs / 1000;
+    return withTimeout(p, this.storage.waitMs, () => new Error(`hook ${name} did not finish in ${s} s (does it query db instead of tx?)`));
+  }
+
+  /** The app's transaction handle for `ts.<method>(…, { tx })`: binds `tx` to every method. */
+  in(tx: unknown) {
+    const o = { tx };
+    return {
+      submit: (ref: EntityRef, data?: EntityData) => this.submit(ref, data, o),
+      report: (input: Parameters<TrustSafety['report']>[0]) => this.report(input, o),
+      appeal: (input: Parameters<TrustSafety['appeal']>[0]) => this.appeal(input, o),
+      recordEnforcement: (input: Parameters<TrustSafety['recordEnforcement']>[0]) => this.recordEnforcement(input, o),
+      notify: (user: EntityRef, n: Parameters<TrustSafety['notify']>[1]) => this.notify(user, n, o),
+      status: (ref: EntityRef) => this.status(ref, o),
+      me: (user: EntityRef) => this.me(user, o),
+      isActive: (user: EntityRef) => this.isActive(user, o),
+      enforcementsFor: (user: EntityRef) => this.enforcementsFor(user, o),
+      enforcement: (id: string) => this.enforcement(id, o),
+      reportsBy: (user: EntityRef) => this.reportsBy(user, o),
+      inbox: (user: EntityRef) => this.inbox(user, o),
+      webhookEvents: (limit?: number) => this.webhookEvents(limit, o),
+      canView: (viewer: EntityRef, target: EntityRef) => this.canView(viewer, target, o),
+      load: (ref: EntityRef) => this.load(ref, o),
+      ownerOf: (ref: EntityRef, data?: EntityData | null) => this.ownerOf(ref, data, o),
+      outbox: { pending: () => this.outbox.pending(o), parked: () => this.outbox.parked(o) },
+    };
   }
 
   // ---------------------------------------------------------------- refs and data
@@ -297,111 +429,128 @@ export class TrustSafety<M = undefined> {
     return { id: toCoopId(this.config.idPrefix, ref.id), typeId: this.state.itemTypes[ref.entity]! };
   }
 
-  async load(ref: EntityRef): Promise<EntityData | null> {
-    const loader = this.#o.load[ref.entity];
-    if (!loader) throw new Error(`no load.${ref.entity}() configured`);
-    return (await loader(ref.id)) ?? null;
+  /** The app's data for `ref`, through its `load` hook. */
+  load(ref: EntityRef, opts: TxOptions = {}): Promise<EntityData | null> {
+    return this.#load(ref, opts.tx);
   }
 
-  async toCoopItem(ref: EntityRef, data?: EntityData | null) {
-    const d = data ?? (await this.load(ref));
+  async #load(ref: EntityRef, tx: unknown): Promise<EntityData | null> {
+    const loader = this.#o.load[ref.entity];
+    if (!loader) throw new Error(`no load.${ref.entity}() configured`);
+    return (await this.#hook(`load.${ref.entity}`, tx, (o) => loader(ref.id, o))) ?? null;
+  }
+
+  async toCoopItem(ref: EntityRef, data?: EntityData | null, opts: TxOptions = {}) {
+    const d = data ?? (await this.#load(ref, opts.tx));
     return d ? toCoopItem(this.config, this.state, ref, d, this.#o.mediaUrl) : null;
   }
 
   /** App id of the user an item belongs to (the user themself for user entities). */
-  async ownerOf(ref: EntityRef, data?: EntityData | null): Promise<string | null> {
+  ownerOf(ref: EntityRef, data?: EntityData | null, opts: TxOptions = {}): Promise<string | null> {
+    return this.#ownerOf(ref, data, opts.tx);
+  }
+
+  async #ownerOf(ref: EntityRef, data: EntityData | null | undefined, tx: unknown): Promise<string | null> {
     const entity = this.config.entities[ref.entity]!;
     if (entity.kind === 'user') return ref.id;
     const field = entity.roles?.creatorId;
-    const d = data === undefined ? await this.load(ref) : data;
+    const d = data === undefined ? await this.#load(ref, tx) : data;
     return field && d ? refValueId(d[field]) : null;
   }
 
   // ---------------------------------------------------------------- outbound
 
   /**
-   * Send the item's current state to Coop (create, edit, delete). Synchronous: the outbox row is
-   * written on the storage connection before this returns, so called inside the app's transaction
-   * it commits or rolls back with the app's own write, and every failure (unknown entity, missing
-   * field, storage error) throws here and rolls that transaction back. Delivery starts only once
-   * no transaction is open on the connection. Needs `data` or a synchronous `load` for the entity.
+   * Sends the item's current state to Coop (create, edit, delete). Pass the app's transaction as
+   * `tx` and the outbox row commits or rolls back with the app's write. The loader runs under the
+   * item's lock, so the version sent last is the one committed last. Without `tx`, the row is
+   * committed in a library transaction before this returns.
    */
-  submit(ref: EntityRef, data?: EntityData): void {
+  async submit(ref: EntityRef, data?: EntityData, opts: TxOptions = {}): Promise<OutboxRow> {
     if (!this.config.entities[ref.entity]) throw new TsError('invalid', `unknown entity '${ref.entity}'`);
-    let d: EntityData | null | undefined = data;
-    if (!d) {
-      const loader = this.#o.load[ref.entity];
-      if (!loader) throw new Error(`no load.${ref.entity}() configured`);
-      const loaded = loader(ref.id);
-      if (loaded && typeof (loaded as Promise<unknown>).then === 'function') {
-        throw new TypeError(`load.${ref.entity}() is async: pass the item's data, ts.submit(ref, data), so the write stays in your transaction`);
-      }
-      d = loaded as EntityData | null | undefined;
-    }
-    if (!d) throw new TsError('not_found', `${formatRef(ref)} did not load: nothing to submit`);
-    const item = toCoopItem(this.config, this.state, ref, d, this.#o.mediaUrl);
-    this.outbox.enqueue('item', `item:${formatRef(ref)}`, { items: [item] }, formatRef(ref), { byEffect: this.#inEffect.getStore() === true });
-    this.outbox.kick();
+    if (!data && !this.#o.load[ref.entity]) throw new Error(`no load.${ref.entity}() configured`);
+    const byEffect = this.#r3.isEffect();
+    const joined = opts.tx !== undefined;
+    const row = await this.#tx(
+      'submit',
+      opts.tx,
+      async (t) => {
+        await t.lock('item', formatRef(ref));
+        const d = data ?? (await this.#load(ref, t.handle));
+        await this.#test.afterLoad?.(ref);
+        if (!d) throw new TsError('not_found', `${formatRef(ref)} did not load: nothing to submit`);
+        const item = toCoopItem(this.config, this.state, ref, d, this.#o.mediaUrl);
+        await this.#test.beforeInsert?.(ref);
+        const r = await this.#outbox.enqueue(t, 'item', `item:${formatRef(ref)}`, { items: [item] }, formatRef(ref), { byEffect });
+        if (joined) await this.#outbox.scheduleIn(t, r);
+        return r;
+      },
+      READ_COMMITTED,
+    );
+    if (!joined) this.#outbox.committed([row]);
+    return row;
   }
 
   policyList(): { key: string; label: string; name: string }[] {
     return Object.entries(this.config.policies).map(([key, p]) => ({ key, name: p.name, label: p.userText ?? p.name }));
   }
 
-  async report(input: { reporter: EntityRef; target: EntityRef; policy: string; details?: string; context?: 'auto' | 'none' }): Promise<ReportRow> {
+  async report(
+    input: { reporter: EntityRef; target: EntityRef; policy: string; details?: string; context?: 'auto' | 'none' },
+    opts: TxOptions = {},
+  ): Promise<ReportRow> {
     const { reporter, target } = input;
     if (reporter.entity !== this.userEntity) throw new TsError('invalid', 'reporter must be a user');
     if (!this.config.entities[target.entity]) throw new TsError('invalid', `unknown entity '${target.entity}'`);
     const policy = this.config.policies[input.policy];
     const policyId = this.state.policies[input.policy];
     if (!policy || !policyId) throw new TsError('invalid', 'Pick a reason');
-    if (!this.isActive(reporter)) throw new TsError('suspended', 'Your account is suspended.');
-    const data = await this.load(target);
-    if (!data || (this.#o.canReport && !(await this.#o.canReport({ reporter, target, data })))) {
-      throw new TsError('not_found', 'Nothing to report.');
-    }
-    if ((await this.ownerOf(target, data)) === reporter.id) throw new TsError('self_report', 'You cannot report yourself.');
-    const targetKey = formatRef(target);
-    const assertNotOpen = () => {
-      const open = this.storage
-        .find('tskit_reports', { reporter: reporter.id, target: targetKey })
-        .find((r) => r.status === 'pending' || r.status === 'submitted');
-      if (open) throw new TsError('duplicate', 'You already reported this; it is under review.');
-    };
-    assertNotOpen();
-
-    const details = (input.details ?? '').trim().slice(0, 1000);
-    const report: ReportRow = {
-      id: newId('rep'),
-      reporter: reporter.id,
-      target: targetKey,
-      policy: input.policy,
-      details,
-      status: 'pending',
-      coopReportId: null,
-      resolution: null,
-      createdAt: nowIso(),
-      resolvedAt: null,
-    };
-    // Snapshot now: the moderator should see what the reporter saw.
-    const payload = {
-      reporter: { kind: 'user', ...this.coopItemId(reporter) },
-      reportedAt: report.createdAt,
-      reportedForReason: { policyId, reason: details || undefined },
-      reportedItem: await this.toCoopItem(target, data),
-      ...(input.context === 'none' ? {} : await this.#reportContext(target, data)),
-    };
-    // Checked again in the same transaction as the insert: a concurrent report passed the first check too.
-    await this.#write(() => {
-      assertNotOpen();
-      this.storage.insert('tskit_reports', report);
-      this.outbox.enqueue('report', `report:${report.id}`, payload, report.id);
-    });
-    this.outbox.kick();
+    const joined = opts.tx !== undefined;
+    const { report, row } = await this.#tx(
+      'report',
+      opts.tx,
+      async (t) => {
+        const h = t.handle;
+        if ((await this.#status(t, reporter)).state === 'suspended') throw new TsError('suspended', 'Your account is suspended.');
+        const data = await this.#load(target, h);
+        if (!data || !(await this.#hook('canReport', h, (o) => this.#o.canReport({ reporter, target, data }, o)))) {
+          throw new TsError('not_found', 'Nothing to report.');
+        }
+        if ((await this.#ownerOf(target, data, h)) === reporter.id) throw new TsError('self_report', 'You cannot report yourself.');
+        const details = (input.details ?? '').trim().slice(0, 1000);
+        const report: ReportRow = {
+          id: newId('rep'),
+          reporter: reporter.id,
+          target: formatRef(target),
+          policy: input.policy,
+          details,
+          status: 'pending',
+          coopReportId: null,
+          resolution: null,
+          createdAt: nowIso(),
+          resolvedAt: null,
+        };
+        // Snapshot now: the moderator should see what the reporter saw.
+        const payload = {
+          reporter: { kind: 'user', ...this.coopItemId(reporter) },
+          reportedAt: report.createdAt,
+          reportedForReason: { policyId, reason: details || undefined },
+          reportedItem: toCoopItem(this.config, this.state, target, data, this.#o.mediaUrl),
+          ...(input.context === 'none' ? {} : await this.#reportContext(target, data, h)),
+        };
+        // The unique index on open reports is the guarantee, under any interleaving.
+        if (!(await t.insert('reports', report, { onConflict: 'nothing' }))) throw new TsError('duplicate', 'You already reported this; it is under review.');
+        const row = await this.#outbox.enqueue(t, 'report', `report:${report.id}`, payload, report.id);
+        if (joined) await this.#outbox.scheduleIn(t, row);
+        return { report, row };
+      },
+      RC_OR_SERIALIZABLE,
+    );
+    if (!joined) this.#outbox.committed([row]);
     return report;
   }
 
-  async #reportContext(target: EntityRef, data: EntityData) {
+  async #reportContext(target: EntityRef, data: EntityData, tx: unknown) {
     const entity = this.config.entities[target.entity]!;
     const fields = Object.fromEntries(Object.entries(entity.fields).map(([k, v]) => [k, String(typeof v === 'string' ? v : v.type)]));
     const refOf = (field: string | undefined): EntityRef | null => {
@@ -409,22 +558,29 @@ export class TrustSafety<M = undefined> {
       const to = fields[field]!.replace(/!$/, '').replace(/^ref:/, '');
       return makeRef(to, refValueId(data[field])!);
     };
-    const items = async (refs: EntityRef[]) =>
-      (await Promise.all(refs.map((r) => this.toCoopItem(r)))).filter((i): i is NonNullable<typeof i> => Boolean(i));
+    const items = async (refs: EntityRef[]) => {
+      const out = [];
+      for (const r of refs) {
+        const item = await this.toCoopItem(r, undefined, { tx });
+        if (item) out.push(item);
+      }
+      return out;
+    };
     const isContent = (r: EntityRef) => this.config.entities[r.entity]?.kind === 'content';
+    const { thread, byCreator } = this.#o.relations ?? {};
 
     if (entity.kind === 'user') {
       // Coop drops non-CONTENT additionalItems from review jobs (R8), so only content goes here.
-      const recent = ((await this.#o.relations?.byCreator?.(target)) ?? []).filter(isContent);
+      const recent = (byCreator ? await this.#hook('relations.byCreator', tx, (o) => byCreator(target, o)) : []).filter(isContent);
       return recent.length ? { additionalItems: await items(recent) } : {};
     }
     const context: Record<string, unknown> = {};
     const additional: EntityRef[] = [];
     const threadRef = refOf(entity.roles?.threadId);
     if (threadRef) {
-      const thread = (await this.#o.relations?.thread?.(threadRef, target.entity)) ?? [];
-      if (thread.length) {
-        context.reportedItemThread = await items(thread);
+      const inThread = thread ? await this.#hook('relations.thread', tx, (o) => thread(threadRef, target.entity, o)) : [];
+      if (inThread.length) {
+        context.reportedItemThread = await items(inThread);
         context.reportedItemsInThread = [this.coopItemId(target)];
       }
       if (isContent(threadRef)) additional.push(threadRef);
@@ -435,43 +591,44 @@ export class TrustSafety<M = undefined> {
     return context;
   }
 
-  async appeal(input: { user: EntityRef; enforcementId: string; reason: string }): Promise<AppealRow> {
-    const enforcement = this.storage.get('tskit_enforcements', input.enforcementId);
-    if (!enforcement || enforcement.subject !== input.user.id) throw new TsError('not_found', 'Nothing to appeal.');
-    if (!enforcement.appealable || enforcement.reversedAt) throw new TsError('not_appealable', 'This decision cannot be appealed.');
-    const assertNotAppealed = () => {
-      if (this.storage.find('tskit_appeals', { enforcementId: enforcement.id }).length) {
-        throw new TsError('duplicate', 'You already appealed this decision.');
-      }
-    };
-    assertNotAppealed();
-    const reason = (input.reason ?? '').trim().slice(0, 2000);
-    if (!reason) throw new TsError('invalid', 'Please explain your appeal');
-    const appeal: AppealRow = {
-      id: newId('apl'),
-      enforcementId: enforcement.id,
-      user: input.user.id,
-      reason,
-      status: 'pending',
-      createdAt: nowIso(),
-      decidedAt: null,
-    };
-    const ref = parseRef(enforcement.ref)!;
-    const payload = {
-      appealId: appeal.id,
-      appealedBy: this.coopItemId(input.user),
-      appealedAt: appeal.createdAt,
-      actionedItem: (await this.toCoopItem(ref)) ?? this.coopItemId(ref),
-      actionsTaken: [enforcement.coopActionId],
-      appealReason: reason,
-      violatingPolicies: enforcement.policies.map((p) => ({ id: p.id })),
-    };
-    await this.#write(() => {
-      assertNotAppealed();
-      this.storage.insert('tskit_appeals', appeal);
-      this.outbox.enqueue('appeal', `appeal:${appeal.id}`, payload, appeal.id);
-    });
-    this.outbox.kick();
+  async appeal(input: { user: EntityRef; enforcementId: string; reason: string }, opts: TxOptions = {}): Promise<AppealRow> {
+    const joined = opts.tx !== undefined;
+    const { appeal, row } = await this.#tx(
+      'appeal',
+      opts.tx,
+      async (t) => {
+        const enforcement = await t.get('enforcements', input.enforcementId);
+        if (!enforcement || enforcement.subject !== input.user.id) throw new TsError('not_found', 'Nothing to appeal.');
+        if (!enforcement.appealable || enforcement.reversedAt) throw new TsError('not_appealable', 'This decision cannot be appealed.');
+        const reason = (input.reason ?? '').trim().slice(0, 2000);
+        if (!reason) throw new TsError('invalid', 'Please explain your appeal');
+        const appeal: AppealRow = {
+          id: newId('apl'),
+          enforcementId: enforcement.id,
+          userId: input.user.id,
+          reason,
+          status: 'pending',
+          createdAt: nowIso(),
+          decidedAt: null,
+        };
+        const ref = parseRef(enforcement.ref)!;
+        const payload = {
+          appealId: appeal.id,
+          appealedBy: this.coopItemId(input.user),
+          appealedAt: appeal.createdAt,
+          actionedItem: (await this.toCoopItem(ref, undefined, { tx: t.handle })) ?? this.coopItemId(ref),
+          actionsTaken: [enforcement.coopActionId],
+          appealReason: reason,
+          violatingPolicies: enforcement.policies.map((p) => ({ id: p.id })),
+        };
+        if (!(await t.insert('appeals', appeal, { onConflict: 'nothing' }))) throw new TsError('duplicate', 'You already appealed this decision.');
+        const row = await this.#outbox.enqueue(t, 'appeal', `appeal:${appeal.id}`, payload, appeal.id);
+        if (joined) await this.#outbox.scheduleIn(t, row);
+        return { appeal, row };
+      },
+      RC_OR_SERIALIZABLE,
+    );
+    if (!joined) this.#outbox.committed([row]);
     return appeal;
   }
 
@@ -482,67 +639,72 @@ export class TrustSafety<M = undefined> {
     return this.#coop.submitAppeal(row.payload);
   }
 
-  #onDelivered(row: OutboxRow, res: unknown): void {
+  async #onDelivered(t: StorageTx, row: OutboxRow, res: unknown): Promise<void> {
     if (row.kind === 'report' && row.refId) {
-      const r = this.storage.get('tskit_reports', row.refId);
-      if (r?.status === 'pending') {
-        this.storage.update('tskit_reports', r.id, { status: 'submitted', coopReportId: (res as { reportId?: string })?.reportId ?? null });
-      }
+      await t.update('reports', { id: row.refId, status: 'pending' }, { status: 'submitted', coopReportId: (res as { reportId?: string })?.reportId ?? null });
     }
-    if (row.kind === 'appeal' && row.refId) {
-      const a = this.storage.get('tskit_appeals', row.refId);
-      if (a?.status === 'pending') this.storage.update('tskit_appeals', a.id, { status: 'submitted' });
-    }
+    if (row.kind === 'appeal' && row.refId) await t.update('appeals', { id: row.refId, status: 'pending' }, { status: 'submitted' });
   }
 
-  #onParked(row: OutboxRow, error: Error): void {
-    if (row.kind === 'report' && row.refId) this.storage.update('tskit_reports', row.refId, { status: 'failed' });
-    if (row.kind === 'appeal' && row.refId) this.storage.update('tskit_appeals', row.refId, { status: 'failed' });
-    this.#emit('outbox.parked', { row, error });
+  async #onParked(t: StorageTx, row: OutboxRow, error: Error): Promise<() => void> {
+    if (row.kind === 'report' && row.refId) await t.update('reports', { id: row.refId }, { status: 'failed' });
+    if (row.kind === 'appeal' && row.refId) await t.update('appeals', { id: row.refId }, { status: 'failed' });
+    return () => this.#emit('outbox.parked', { row, error });
+  }
+
+  /** Delivers what is due now (`maxMs` bounds it); for cron jobs in manual mode, and tests. */
+  drain(opts: { maxMs?: number } = {}): Promise<void> {
+    this.#assertReady();
+    return this.#outbox.drain(opts);
   }
 
   // ---------------------------------------------------------------- inbound
 
   /**
-   * Verify → dedupe → classify → normalize → replay and ordering guards → effects. Framework-agnostic.
+   * Verify → serialize copies of the body → dedupe → normalize → guards → effects → ledger.
    * `deliveryId` is Coop's `Coop-Delivery-Id` header (same on every retry of a delivery), when sent.
    */
   async handleWebhook(input: { rawBody: Uint8Array; signature?: string | null; deliveryId?: string | null }): Promise<WebhookResult> {
+    this.#assertReady();
     const raw = input.rawBody ?? new Uint8Array();
     if (!verifySignature(this.#publicKey, raw, input.signature)) {
       this.#emit('webhook.rejected', { reason: input.signature ? 'invalid signature' : 'missing signature', signature: input.signature ?? undefined });
       this.#log.warn(`[tskit webhook] rejected: ${input.signature ? 'invalid' : 'missing'} signature`);
       return { status: 401, body: { error: 'invalid signature' } };
     }
-    const hash = bodyHash(raw);
-    const deliveryId = typeof input.deliveryId === 'string' && input.deliveryId.trim() ? input.deliveryId.trim().slice(0, 200) : null;
-    // One body at a time: copies of it (a retry, a replay, the same decision under another
-    // delivery id) are judged against the first copy's outcome, never alongside it.
-    for (let first = this.#inFlight.get(hash); first; first = this.#inFlight.get(hash)) {
-      if (first.deliveryId === deliveryId) {
-        // The original's answer: a duplicate of a delivery that fails must fail too, so Coop retries it.
-        const result = await first.run;
-        return result.status === 200 ? { status: 200, body: { ...result.body, duplicate: true } } : result;
-      }
-      await first.run.catch(() => {});
-    }
-    const run = this.#processWebhook(raw, hash, input.signature!, deliveryId);
-    this.#inFlight.set(hash, { deliveryId, run });
-    try {
-      return await run;
-    } finally {
-      this.#inFlight.delete(hash);
-      this.outbox.kick();
-    }
-  }
-
-  async #processWebhook(raw: Uint8Array, hash: string, signature: string, deliveryId: string | null): Promise<WebhookResult> {
     let body: unknown;
     try {
       body = JSON.parse(Buffer.from(raw).toString('utf8'));
     } catch {
       return { status: 400, body: { error: 'invalid JSON' } };
     }
+    const hash = bodyHash(raw);
+    const deliveryId = typeof input.deliveryId === 'string' && input.deliveryId.trim() ? input.deliveryId.trim().slice(0, 200) : null;
+    const after: (() => unknown)[] = [];
+    let settle!: () => void;
+    const committed = new Promise<void>((r) => (settle = r));
+    let result: WebhookResult;
+    try {
+      // One copy of a body at a time: a later copy is processed after the first, against its outcome.
+      result = await this.#r3.serialize(hash, (t, write, signal) =>
+        this.#processWebhook(raw, body, hash, input.signature!, deliveryId, { t, write, signal, after, committed }),
+      );
+    } finally {
+      settle();
+    }
+    if (result.status === 200) {
+      for (const f of after) {
+        try {
+          await f();
+        } catch (e) {
+          this.#log.error('[tskit webhook] after-commit step failed', e);
+        }
+      }
+    }
+    return result;
+  }
+
+  async #processWebhook(raw: Uint8Array, body: unknown, hash: string, signature: string, deliveryId: string | null, ctx: Dispatch): Promise<WebhookResult> {
     const receivedAt = Date.now();
     const eventId = deliveryId ?? eventIdFor(hash, receivedAt);
     const event = normalizePayload(body, {
@@ -571,51 +733,64 @@ export class TrustSafety<M = undefined> {
       // Exact dedupe by delivery id and body: the id header isn't signed, so on its own it can't
       // make a different body a duplicate. Without an id there is no window: Ignore bodies
       // legitimately repeat byte for byte, and the ledger makes actions and appeals idempotent.
-      const seen = await this.#write(() => {
-        const sameId = deliveryId ? this.storage.find('tskit_webhook_events', { deliveryId }).filter((e) => e.outcome !== null && e.error === null) : [];
+      const seen = await this.#on(ctx, async (t) => {
+        const sameId = deliveryId ? (await t.find('webhook_events', { deliveryId })).filter((e) => e.outcome !== null && e.error === null) : [];
         const done = sameId.find((e) => e.hash === hash);
-        if (!done) this.storage.insert('tskit_webhook_events', row);
+        if (!done) await t.insert('webhook_events', row);
         return { done, reused: sameId.length > 0 };
       });
       if (seen.done) return { status: 200, body: { ok: true, duplicate: true, eventId: seen.done.eventId } };
       stored = true;
       if (seen.reused) this.#log.warn(`[tskit webhook] delivery id ${deliveryId} was already used for a different body; processing this one on its own`);
       // 200 for no-ops and items that aren't ours: Coop never retries 4xx, and a deleted item is final.
-      const outcome = event ? await this.#dispatch(event, row) : 'ignored: not an item of this app';
-      await this.#write(() => this.storage.update('tskit_webhook_events', row.id, { processedAt: Date.now(), outcome }));
+      const outcome = event ? await this.#dispatch(event, row, ctx) : 'ignored: not an item of this app';
+      await this.#on(ctx, (t) => t.update('webhook_events', { id: row.id }, { processedAt: Date.now(), outcome }));
       this.#log.info(`[tskit webhook] ${row.kind} ${row.ref ?? ''}: ${outcome}`);
       return { status: 200, body: { ok: true, outcome, eventId, ...(outcome.startsWith(DUPLICATE) ? { duplicate: true } : {}) } };
     } catch (e) {
-      if (stored) await this.#write(() => this.storage.update('tskit_webhook_events', row.id, { error: String((e as Error)?.stack ?? e) })).catch(() => {});
+      // The error goes on the row, which keeps `banked` for the retry. In a Postgres dispatch
+      // transaction that can't take the write, the whole delivery rolls back.
+      if (stored) {
+        await this.#on(ctx, (t) => t.update('webhook_events', { id: row.id }, { error: String((e as Error)?.stack ?? e) })).catch((e2) => {
+          if (ctx.t) throw e2;
+        });
+      }
       this.#log.error(`[tskit webhook] ${row.kind} ${row.ref ?? ''} failed`, e);
       // 5xx so Coop retries.
       return { status: 500, body: { error: 'processing failed' } };
     }
   }
 
-  #dispatch(event: ModerationEvent, row: WebhookEventRow): Promise<string> {
-    if (event.kind === 'action') return this.#applyAction(event, row);
-    if (event.kind === 'dismiss') return this.#applyDismiss(event, row);
-    return this.#applyAppeal(event);
+  /** A statement group in the dispatch transaction (Postgres) or in a library transaction of its own. */
+  #on<R>(ctx: Dispatch, fn: (t: StorageTx) => Promise<R>): Promise<R> {
+    return ctx.t ? fn(ctx.t) : this.storage.transaction(fn);
   }
 
-  async #runEffect(effect: string, ctx: Omit<EffectContext, 'effect' | 'ts'>): Promise<void> {
+  #dispatch(event: ModerationEvent, row: WebhookEventRow, ctx: Dispatch): Promise<string> {
+    if (event.kind === 'action') return this.#applyAction(event, row, ctx);
+    if (event.kind === 'dismiss') return this.#applyDismiss(event, row, ctx);
+    return this.#applyAppeal(event, ctx);
+  }
+
+  async #runEffect(effect: string, ctx: Omit<EffectContext, 'effect' | 'ts'>, signal: AbortSignal): Promise<void> {
     const handler = this.#o.effects?.[effect];
     if (!handler) return;
-    // App code on the shared connection: don't let it run inside another request's open transaction.
-    await whenIdleThen(this.storage, () => this.#inEffect.run(true, () => handler({ ...ctx, effect, ts: this })), this.#o.busyTimeoutMs);
+    await race(
+      Promise.resolve().then(() => this.#r3.runAsEffect(() => handler({ ...ctx, effect, ts: this }))),
+      signal,
+    );
   }
 
   /**
    * Strike thresholds and author actions name the content item; act on its creator when the action
    * is for users. Null when it's for users but no user can be found.
    */
-  async #targetFor(action: ActionConfig, event: ModerationEvent): Promise<EntityRef | null> {
+  async #targetFor(action: ActionConfig, event: ModerationEvent, tx: unknown): Promise<EntityRef | null> {
     const forCreator = action.target === 'creator' || !action.on.includes(event.ref.entity);
     if (forCreator && action.on.includes(this.userEntity) && this.config.entities[event.ref.entity]?.kind === 'content') {
       if (event.creator?.entity === this.userEntity) return event.creator;
       // Coop's creator lookup is best-effort; the item's creatorId role knows too.
-      const owner = await this.ownerOf(event.ref).catch(() => null);
+      const owner = await this.#ownerOf(event.ref, undefined, tx).catch(() => null);
       return owner ? makeRef(this.userEntity, owner) : null;
     }
     if (action.on.includes(event.ref.entity)) return event.ref;
@@ -629,141 +804,88 @@ export class TrustSafety<M = undefined> {
     return entity?.whenDeleted === 'ignore' && Boolean(field && data[field]);
   }
 
-  #active(refKey: string): EnforcementRow[] {
-    return this.storage.find('tskit_enforcements', { ref: refKey, reversedAt: null }, { orderBy: 'createdAt' });
-  }
-
-  /**
-   * The item's latest version Coop may have: delivered, or handed to Coop at least once (Coop
-   * can run rules on it before answering). Undefined if none is known.
-   */
-  #lastSubmitted(ref: EntityRef): OutboxRow | undefined {
-    return this.outbox.lastSent(`item:${formatRef(ref)}`);
-  }
-
-  /**
-   * For an Ignore about an older version of the item than the latest Coop may have: the sequence
-   * numbers of that version's submission (`version`, -Infinity if it is no longer stored) and of
-   * the next one (`next`). Null when it is about the latest version, or no version is known.
-   */
-  #olderVersion(event: ModerationEvent, refKey: string): { version: number; next: number } | null {
-    // The Ignore can be about any version Coop has, one an effect submitted included (a report on a
-    // suspended user). Only versions the app submitted after it are newer: versions submitted by
-    // effects (a suspension setting `suspended`) aren't news to a moderator.
-    const versions = this.outbox.sentRows(`item:${refKey}`);
-    const coopData = (event.raw as CoopIgnorePayload | undefined)?.data;
-    const about = versions.findIndex((v) => this.#isVersion(event.ref, v, coopData));
-    // Newest first: newer versions come before the Ignore's in the list.
-    const newer = (about >= 0 ? versions.slice(0, about) : versions).filter((v) => !v.byEffect);
-    if (!newer.length) return null;
-    return about >= 0 ? { version: versions[about]!.seq, next: newer.at(-1)!.seq } : { version: -Infinity, next: newer[0]!.seq };
-  }
-
-  /**
-   * Whether `coopData` (item data from an Ignore body) is the version in outbox row `row`. Whether
-   * the owner deleted the item doesn't make a new version: the moderator judged the same content.
-   */
-  #isVersion(ref: EntityRef, row: OutboxRow, coopData: unknown): boolean {
-    const entity = this.config.entities[ref.entity]!;
-    const sent = (row.payload as { items?: { data?: EntityData }[] } | undefined)?.items?.[0]?.data;
-    if (!sent || !coopData || typeof coopData !== 'object') return true;
-    const deleted = entity.roles?.isDeleted;
-    return sameItemVersion(entity, sent, coopData as EntityData, new Set(deleted ? [deleted] : []));
+  #active(t: StorageTx | undefined, refKey: string): Promise<EnforcementRow[]> {
+    return (t ?? this.storage).find('enforcements', { ref: refKey, reversedAt: null }, { orderBy: 'seq' });
   }
 
   /** A signed body that is not acted on, so operators can see it (it is still answered 200). */
-  #refuse(event: ModerationEvent, row: WebhookEventRow, reason: string): string {
-    this.#emit('webhook.refused', { event, reason, eventId: row.eventId, deliveryId: row.deliveryId ?? null });
+  #refuse(event: ModerationEvent, row: WebhookEventRow, reason: string, ctx: Dispatch): string {
     this.#log.warn(`[tskit webhook] refused ${row.kind} ${row.ref ?? ''}: ${reason}`);
+    ctx.after.push(() => this.#emit('webhook.refused', { event, reason, eventId: row.eventId, deliveryId: row.deliveryId ?? null }));
     return `ignored: ${reason}`;
   }
 
-  #reverse(e: EnforcementRow): void {
-    this.storage.update('tskit_enforcements', e.id, { reversedAt: nowIso(), reversedSeq: nextSeq() });
-  }
-
-  /**
-   * A retry of a delivery that failed after banking reuses that content instead of banking a
-   * second copy. Only a retry: a failed copy that no later copy has processed, and never content an
-   * appeal or reversal took out of the bank since.
-   */
-  #bankedByFailedAttempt(row: WebhookEventRow, refKey: string): EnforcementRow['banked'] {
-    const copies = this.storage.find('tskit_webhook_events', { hash: row.hash }).filter((e) => e.id !== row.id);
-    const unbanked = this.storage.find('tskit_enforcements', { ref: refKey }).filter((e) => e.reversedAt && e.banked);
-    const failed = copies
-      .filter((e) => e.error !== null && e.banked)
-      .filter((e) => !copies.some((c) => c.error === null && c.outcome !== null && c.receivedAt >= e.receivedAt))
-      .filter((e) => !unbanked.some((u) => u.banked!.bank === e.banked!.bank && u.banked!.contentId === e.banked!.contentId))
-      .sort((a, b) => b.receivedAt - a.receivedAt);
-    return failed[0]?.banked ?? null;
+  async #reverse(t: StorageTx, e: EnforcementRow): Promise<boolean> {
+    return (await t.update('enforcements', { id: e.id, reversedAt: null }, { reversedAt: nowIso(), reversedSeq: nextSeq() })).length > 0;
   }
 
   #isProvisional(e: EnforcementRow): boolean {
-    return e.by === 'gate' || Boolean(this.config.actions[e.effect]?.review);
+    return e.decidedBy === 'gate' || Boolean(this.config.actions[e.effect]?.review);
   }
 
-  async #applyAction(event: ModerationEvent, row: WebhookEventRow): Promise<string> {
+  async #applyAction(event: ModerationEvent, row: WebhookEventRow, ctx: Dispatch): Promise<string> {
+    const h = ctx.t?.handle;
     const effect = event.effect;
     const action = effect ? this.config.actions[effect] : undefined;
     if (!effect || !action) return `ignored: unknown effect ${effect ?? '(none)'}`;
-    const target = await this.#targetFor(action, event);
+    const target = await this.#targetFor(action, event, h);
     if (!target) return `ignored: ${effect} is for users, and neither Coop nor the item names one`;
     const refKey = formatRef(target);
-    const submitted = this.#lastSubmitted(event.ref)?.seq ?? 0;
+    // Every ledger row for the target and the item's latest submission: read now, and again under the lock.
+    const read = async (t: StorageTx | undefined) =>
+      [
+        await (t ?? this.storage).find('enforcements', { ref: refKey }, { orderBy: 'seq' }),
+        (await this.#r3.sentRows(`item:${formatRef(event.ref)}`, t))[0],
+      ] as const;
+    const verdict = this.#r3.checkAction(event, row, ...(await read(ctx.t)));
+    if (verdict) return verdict.refused ? this.#refuse(event, row, verdict.refused, ctx) : verdict.outcome;
 
-    // A byte-identical body is the same decision (a retry, or a replay: Coop's signature has no timestamp).
-    const same = this.storage.find('tskit_enforcements', { ref: refKey }).filter((e) => e.eventHashes?.includes(row.hash));
-    if (same.some((e) => !e.reversedAt)) return `${DUPLICATE}: already applied ${effect}`;
-    // Rules fire once per submitted version, so a rule's body (it names the rules that fired)
-    // re-applied after it was reversed (on appeal, by a dismiss, by a later decision) needs a newer
-    // version of the item. Anything else can legitimately be decided again on an unchanged item
-    // with a byte-identical body: a moderator, a REST /actions call with an API key (no
-    // actorEmail), a strike threshold (Coop's body for it looks the same as an API call). Those are
-    // applied (the replay risk is in the design, R3).
-    if (event.by === 'rule' && same.length && !same.some((e) => submitted > reversedSeqOf(e))) {
-      return this.#refuse(event, row, 'this decision was reversed');
-    }
-
-    // Coop sends no ordering information. A rule hit on a version of the item that a moderator
-    // has since ruled on must not override them; a hit on a version submitted after their
-    // decision is news, and applies.
-    if (event.by === 'rule') {
-      const decided = this.#active(refKey).filter((e) => e.by === 'moderator');
-      if (decided.length && !decided.every((e) => submitted > seqOf(e))) return this.#refuse(event, row, 'moderator decision stands');
-    }
-    const data = await this.load(target);
+    const data = await this.#load(target, h);
     if (!data) return 'ignored: unknown item';
     if (this.#ignoreAsDeleted(target, data)) return 'ignored: deleted by its owner';
-    const active = this.#active(refKey);
+    const active = await this.#active(ctx.t, refKey);
     const existing = action.state || action.undo ? active.find((e) => e.effect === effect) : undefined;
     // The gate already told the owner; Coop's rules matching the same bank shouldn't tell them again.
-    const gated = event.by !== 'moderator' && active.some((e) => e.by === 'gate');
+    const gated = event.by !== 'moderator' && active.some((e) => e.decidedBy === 'gate');
     const subject =
       this.config.entities[target.entity]!.kind === 'user'
         ? target.id
-        : (event.creator?.entity === this.userEntity ? event.creator.id : null) ?? (await this.ownerOf(target, data));
+        : ((event.creator?.entity === this.userEntity ? event.creator.id : null) ?? (await this.#ownerOf(target, data, h)));
 
     let banked: EnforcementRow['banked'] = existing?.banked ?? null;
     if (action.bank && !banked) {
-      banked = this.#bankedByFailedAttempt(row, refKey);
+      banked = await this.#r3.bankedByFailedAttempt(row, refKey);
       if (!banked) {
         const addToBank = (this.media as MediaHooks | undefined)?.addToBank;
         if (!addToBank) throw new Error(`action '${effect}' banks media but no media plugin is configured`);
-        const res = (await addToBank(action.bank, target)) as { id?: number | string } | undefined;
-        banked = { bank: action.bank, contentId: res?.id ?? null };
-        await this.#write(() => this.storage.update('tskit_webhook_events', row.id, { banked }));
+        const bank = action.bank;
+        const adding = addToBank(bank, target).then((res) => ({ bank, contentId: (res as { id?: number | string } | undefined)?.id ?? null }));
+        // Banking that finishes after the deadline is still written onto the committed row, for the retry to reuse.
+        adding
+          .then(async (late) => {
+            if (!ctx.signal.aborted) return;
+            await ctx.committed;
+            await this.storage.update('webhook_events', { id: row.id }, { banked: late });
+          })
+          .catch((e) => this.#log.warn(`[tskit webhook] could not record late banking for ${row.id}`, e));
+        banked = await race(adding, ctx.signal);
+        await this.#test.afterBank?.(event);
+        const b = banked;
+        await this.#on(ctx, (t) => t.update('webhook_events', { id: row.id }, { banked: b }));
       }
     }
-    await this.#runEffect(effect, { ref: target, event, reversal: false });
-    if (action.then) await this.#runEffect(action.then, { ref: target, event, reversal: false });
+    const ownBank = banked && banked !== existing?.banked ? banked : null;
+    await this.#runEffect(effect, { ref: target, event, reversal: false }, ctx.signal);
+    if (action.then) await this.#runEffect(action.then, { ref: target, event, reversal: false }, ctx.signal);
+    await this.#test.afterEffects?.(event);
 
-    const enforcement: EnforcementRow = existing ?? {
+    const enforcement: EnforcementRow = {
       id: newId('enf'),
       ref: refKey,
       effect,
       coopActionId: event.coopActionId ?? null,
       policies: event.policies,
-      by: event.by,
+      decidedBy: event.by,
       actor: event.actor ?? null,
       reason: event.reason ?? null,
       subject,
@@ -778,121 +900,162 @@ export class TrustSafety<M = undefined> {
     };
     const policies = this.#policyNames(event.policies);
     const notice =
-      !existing && !gated && subject && action.message !== false
+      !gated && subject && action.message !== false
         ? render(action.message ?? this.messages.decision, {
             actor: event.by === 'moderator' ? this.messages.actorModerator : this.messages.actorAutomated,
-            target: await this.#describe(target, 'own', data),
+            target: await this.#describe(target, 'own', data, h),
             policies,
           }) + (enforcement.appealable ? ` ${this.messages.appealHint}` : '')
         : null;
-    const reported = await this.#describe(target, 'other', data);
+    const reported = await this.#describe(target, 'other', data, h);
 
-    const resolved = await this.#write(() => {
-      for (const e of this.#active(refKey)) {
-        if (e.id === existing?.id) continue;
+    await this.#test.beforeLedgerTx?.(event);
+    const done = await ctx.write(async (t) => {
+      await t.lock('ref', refKey);
+      // Another body for the item may have been written since the pre-check.
+      const recheck = this.#r3.checkAction(event, row, ...(await read(t)));
+      if (recheck) return { recheck };
+      const current = await this.#active(t, refKey);
+      const now = action.state || action.undo ? current.find((e) => e.effect === effect) : undefined;
+      for (const e of current) {
+        if (e.id === now?.id) continue;
         // Holds (the upload gate, review actions) are provisional: a moderator's decision replaces them.
         const superseded = event.by === 'moderator' && !action.review && this.#isProvisional(e);
-        if (superseded || this.config.actions[e.effect]?.undo === effect) this.#reverse(e);
+        if (superseded || this.config.actions[e.effect]?.undo === effect) await this.#reverse(t, e);
       }
-      if (existing) this.storage.update('tskit_enforcements', existing.id, { eventHashes: [...(existing.eventHashes ?? []), row.hash] });
-      else this.storage.insert('tskit_enforcements', enforcement);
-      if (notice) this.notify(makeRef(this.userEntity, subject!), { kind: effect, message: notice, link: enforcement.appealable ? this.#links.appeal : null, ref: refKey });
+      if (now) await t.update('enforcements', { id: now.id }, { eventHashes: [...(now.eventHashes ?? []), row.hash] });
+      else await t.insert('enforcements', enforcement);
+      if (notice && !now) {
+        await this.#notify(t, makeRef(this.userEntity, subject!), { kind: effect, message: notice, link: enforcement.appealable ? this.#links.appeal : null, ref: refKey }, ctx.after);
+      }
       // A review hold sends the item to moderators; their decision resolves the reports.
-      return action.review ? [] : this.#resolveReports(refKey, 'actioned', render(this.messages.reportActioned, { reported, policies }));
+      const resolved = action.review ? [] : await this.#resolveReports(t, refKey, 'actioned', render(this.messages.reportActioned, { reported, policies }), Infinity, ctx.after);
+      return { existing: now, resolved };
     });
-    this.#emit('decision.applied', { event, ref: target, enforcement, isNew: !existing });
-    for (const report of resolved) this.#emit('report.resolved', { report, event });
-    if (existing) return `already applied ${effect}`;
+    if (ownBank && (done.recheck || done.existing)) this.#unbankLoser(refKey, ownBank, ctx);
+    if (done.recheck) return done.recheck.refused ? this.#refuse(event, row, done.recheck.refused, ctx) : done.recheck.outcome;
+    const applied = done.existing ?? enforcement;
+    ctx.after.push(() => this.#emit('decision.applied', { event, ref: target, enforcement: applied, isNew: !done.existing }));
+    for (const report of done.resolved ?? []) ctx.after.push(() => this.#emit('report.resolved', { report, event }));
+    if (done.existing) return `already applied ${effect}`;
     return `applied ${effect}${banked ? `; banked in ${banked.bank}` : ''}${gated && subject && action.message !== false ? '; owner already notified by the gate' : ''}`;
   }
 
-  async #applyDismiss(event: ModerationEvent, row: WebhookEventRow): Promise<string> {
+  /** Content this body banked but the ledger refused or merged: out of the bank after commit, unless an enforcement uses it. */
+  #unbankLoser(refKey: string, banked: NonNullable<EnforcementRow['banked']>, ctx: Dispatch): void {
+    const removeFromBank = (this.media as MediaHooks | undefined)?.removeFromBank;
+    if (banked.contentId == null || !removeFromBank) return;
+    ctx.after.push(async () => {
+      const rows = await this.storage.find('enforcements', { ref: refKey });
+      if (!rows.some((e) => e.banked?.bank === banked.bank && e.banked.contentId === banked.contentId)) await removeFromBank(banked.bank, banked.contentId!);
+    });
+  }
+
+  async #applyDismiss(event: ModerationEvent, row: WebhookEventRow, ctx: Dispatch): Promise<string> {
+    const h = ctx.t?.handle;
     const refKey = formatRef(event.ref);
-    const data = await this.load(event.ref);
+    const data = await this.#load(event.ref, h);
     // Coop's Ignore body carries the item data the job was about. If the item changed since, the
     // moderator ignored an older version (or the body is replayed): leave what is about newer
     // versions (holds and reports after the next version was submitted, rules on them) alone.
-    const stale = this.#olderVersion(event, refKey);
+    const stale = await this.#r3.ignoreScope(event, refKey, ctx.t);
     const newer = stale?.next ?? null;
     // A dismiss lifts review holds (photos: "Ignore" on a held photo publishes it). A gate block
     // is a known-bad match, not a hold: dismissing a job about the item doesn't publish it.
-    const holds = this.#active(refKey)
-      .filter((e) => this.config.actions[e.effect]?.review || (e.by === 'gate' && e.effect === 'gate:hold'))
-      // The gate checks a version before it is submitted, so a gate hold is about the version
-      // submitted after it: lifted only if that is the Ignore's version or older.
-      .filter((e) => !stale || seqOf(e) < (e.by === 'gate' ? stale.version : stale.next));
+    const holds = holdsInScope(
+      (await this.#active(ctx.t, refKey)).filter((e) => this.config.actions[e.effect]?.review || (e.decidedBy === 'gate' && e.effect === 'gate:hold')),
+      stale,
+    );
     for (const hold of holds) {
-      const undo = hold.by === 'gate' ? this.config.media?.gate?.release : this.config.actions[hold.effect]?.undo;
-      if (undo && data) await this.#runEffect(undo, { ref: event.ref, event, enforcement: hold, reversal: true });
+      const undo = hold.decidedBy === 'gate' ? this.config.media?.gate?.release : this.config.actions[hold.effect]?.undo;
+      if (undo && data) await this.#runEffect(undo, { ref: event.ref, event, enforcement: hold, reversal: true }, ctx.signal);
     }
-    const reported = await this.#describe(event.ref, 'other', data);
-    const owner = holds.find((h) => h.subject)?.subject ?? null;
-    const released = owner && data ? render(this.messages.released, { target: await this.#describe(event.ref, 'own', data) }) : null;
-    const resolved = await this.#write(() => {
-      for (const hold of holds) this.#reverse(hold);
-      if (released) this.notify(makeRef(this.userEntity, owner!), { kind: 'released', message: released, ref: refKey });
-      if (newer !== null) return this.#resolveReports(refKey, 'no_violation', render(this.messages.reportDismissed, { reported }), newer);
-      this.storage.insert('tskit_enforcements', {
+    await this.#test.afterEffects?.(event);
+    const reported = await this.#describe(event.ref, 'other', data, h);
+    const owner = holds.find((x) => x.subject)?.subject ?? null;
+    const released = owner && data ? render(this.messages.released, { target: await this.#describe(event.ref, 'own', data, h) }) : null;
+    await this.#test.beforeLedgerTx?.(event);
+    const { resolved, lifted } = await ctx.write(async (t) => {
+      await t.lock('ref', refKey);
+      // Only holds still active: another decision may have lifted them since.
+      let lifted = 0;
+      for (const hold of holds) if (await this.#reverse(t, hold)) lifted++;
+      if (released && lifted) await this.#notify(t, makeRef(this.userEntity, owner!), { kind: 'released', message: released, ref: refKey }, ctx.after);
+      const message = render(this.messages.reportDismissed, { reported });
+      if (newer !== null) return { lifted, resolved: await this.#resolveReports(t, refKey, 'no_violation', message, newer, ctx.after) };
+      await t.insert('enforcements', {
         id: newId('enf'),
         ref: refKey,
         effect: 'dismiss',
         coopActionId: null,
         policies: [],
-        by: 'moderator',
+        decidedBy: 'moderator',
         actor: null,
         reason: null,
         subject: null,
         state: null,
         appealable: false,
+        banked: null,
+        eventHashes: null,
         createdAt: nowIso(),
         reversedAt: null,
         seq: nextSeq(),
         reversedSeq: null,
       });
-      return this.#resolveReports(refKey, 'no_violation', render(this.messages.reportDismissed, { reported }));
+      return { lifted, resolved: await this.#resolveReports(t, refKey, 'no_violation', message, Infinity, ctx.after) };
     });
-    for (const report of resolved) this.#emit('report.resolved', { report, event });
-    // Once its writes are done: a failed attempt (500, retried) doesn't report it again.
-    if (newer !== null) this.#refuse(event, row, 'Ignore is for an older version of the item; only what came before the next version is dismissed');
-    return `dismissed${newer !== null ? ' an older version' : ''}; resolved ${resolved.length} report(s)${holds.length ? `; lifted ${holds.length} hold(s)` : ''}`;
+    for (const report of resolved) ctx.after.push(() => this.#emit('report.resolved', { report, event }));
+    if (newer !== null) this.#refuse(event, row, 'Ignore is for an older version of the item; only what came before the next version is dismissed', ctx);
+    return `dismissed${newer !== null ? ' an older version' : ''}; resolved ${resolved.length} report(s)${lifted ? `; lifted ${lifted} hold(s)` : ''}`;
   }
 
-  async #applyAppeal(event: ModerationEvent): Promise<string> {
+  async #applyAppeal(event: ModerationEvent, ctx: Dispatch): Promise<string> {
+    const read = ctx.t ?? this.storage;
     // Idempotent through the ledger: a retried or replayed appeal decision finds the appeal decided.
-    const appeal = this.storage.get('tskit_appeals', event.appeal!.id);
+    const appeal = await read.get('appeals', event.appeal!.id);
     if (!appeal) return 'ignored: unknown appeal';
     if (appeal.status === 'accepted' || appeal.status === 'rejected') return `already ${appeal.status}`;
-    const enforcement = this.storage.get('tskit_enforcements', appeal.enforcementId)!;
+    const enforcement = (await read.get('enforcements', appeal.enforcementId))!;
     const ref = parseRef(enforcement.ref)!;
     const accepted = event.appeal!.decision === 'accept';
-    if (accepted && !enforcement.reversedAt) {
+    const reverse = accepted && !enforcement.reversedAt;
+    if (reverse) {
       if (enforcement.banked?.contentId != null) {
         const removeFromBank = (this.media as MediaHooks | undefined)?.removeFromBank;
         if (!removeFromBank) throw new Error(`enforcement ${enforcement.id} banked media but no media plugin is configured`);
-        await removeFromBank(enforcement.banked.bank, enforcement.banked.contentId);
+        await race(Promise.resolve(removeFromBank(enforcement.banked.bank, enforcement.banked.contentId)), ctx.signal);
       }
       const undo = this.config.actions[enforcement.effect]?.undo;
-      if (undo) await this.#runEffect(undo, { ref, event, enforcement, reversal: true });
+      if (undo) await this.#runEffect(undo, { ref, event, enforcement, reversal: true }, ctx.signal);
     }
-    const target = await this.#describe(ref, 'own');
-    const decided = await this.#write(() => {
-      const now = nowIso();
-      if (accepted && !enforcement.reversedAt) {
-        this.#reverse(enforcement);
+    await this.#test.afterEffects?.(event);
+    const target = await this.#describe(ref, 'own', undefined, ctx.t?.handle);
+    await this.#test.beforeLedgerTx?.(event);
+    const done = await ctx.write(async (t) => {
+      await t.lock('ref', enforcement.ref);
+      const current = (await t.get('appeals', appeal.id))!;
+      if (current.status === 'accepted' || current.status === 'rejected') return { already: current.status };
+      if (reverse && (await this.#reverse(t, enforcement))) {
         // An accepted appeal is a moderator decision: it also lifts what the upload gate did.
-        for (const e of this.#active(enforcement.ref)) if (e.by === 'gate') this.#reverse(e);
+        for (const e of await this.#active(t, enforcement.ref)) if (e.decidedBy === 'gate') await this.#reverse(t, e);
       }
-      this.storage.update('tskit_appeals', appeal.id, { status: accepted ? 'accepted' : 'rejected', decidedAt: now });
-      this.notify(makeRef(this.userEntity, appeal.user), {
-        kind: accepted ? 'appeal_accepted' : 'appeal_rejected',
-        message: render(accepted ? this.messages.appealAccepted : this.messages.appealRejected, { target }),
-        link: this.#links.appeal,
-        ref: enforcement.ref,
-      });
-      return this.storage.get('tskit_appeals', appeal.id)!;
+      await t.update('appeals', { id: appeal.id }, { status: accepted ? 'accepted' : 'rejected', decidedAt: nowIso() });
+      await this.#notify(
+        t,
+        makeRef(this.userEntity, appeal.userId),
+        {
+          kind: accepted ? 'appeal_accepted' : 'appeal_rejected',
+          message: render(accepted ? this.messages.appealAccepted : this.messages.appealRejected, { target }),
+          link: this.#links.appeal,
+          ref: enforcement.ref,
+        },
+        ctx.after,
+      );
+      return { decided: (await t.get('appeals', appeal.id))!, enforcement: (await t.get('enforcements', enforcement.id))! };
     });
-    this.#emit('appeal.decided', { appeal: decided, enforcement: this.storage.get('tskit_enforcements', enforcement.id)!, event });
-    return accepted ? `appeal accepted; reversed${enforcement.banked?.contentId != null && !enforcement.reversedAt ? `; removed from ${enforcement.banked.bank}` : ''}` : 'appeal rejected';
+    if ('already' in done) return `already ${done.already}`;
+    ctx.after.push(() => this.#emit('appeal.decided', { appeal: done.decided, enforcement: done.enforcement, event }));
+    return accepted ? `appeal accepted; reversed${enforcement.banked?.contentId != null && reverse ? `; removed from ${enforcement.banked.bank}` : ''}` : 'appeal rejected';
   }
 
   /**
@@ -900,14 +1063,16 @@ export class TrustSafety<M = undefined> {
    * `before`, when given). Only reports Coop has accepted are resolved: one still in the outbox
    * will join or open a Coop job of its own and get its own decision.
    */
-  #resolveReports(refKey: string, resolution: 'actioned' | 'no_violation', message: string, before = Infinity): ReportRow[] {
-    const open = this.storage.find('tskit_reports', { target: refKey, status: 'submitted' }).filter((r) => Date.parse(r.createdAt) < Math.floor(before / 1000));
+  async #resolveReports(t: StorageTx, refKey: string, resolution: 'actioned' | 'no_violation', message: string, before: number, after: (() => unknown)[]): Promise<ReportRow[]> {
+    const open = reportsBefore(await t.find('reports', { target: refKey, status: 'submitted' }, { orderBy: 'createdAt' }), before);
     const now = nowIso();
-    return open.map((r) => {
-      this.storage.update('tskit_reports', r.id, { status: 'resolved', resolution, resolvedAt: now });
-      this.notify(makeRef(this.userEntity, r.reporter), { kind: 'report_resolved', message, link: this.#links.reports, ref: refKey });
-      return { ...r, status: 'resolved' as const, resolution, resolvedAt: now };
-    });
+    const resolved: ReportRow[] = [];
+    for (const r of open) {
+      if (!(await t.update('reports', { id: r.id, status: 'submitted' }, { status: 'resolved', resolution, resolvedAt: now })).length) continue;
+      await this.#notify(t, makeRef(this.userEntity, r.reporter), { kind: 'report_resolved', message, link: this.#links.reports, ref: refKey }, after);
+      resolved.push({ ...r, status: 'resolved', resolution, resolvedAt: now });
+    }
+    return resolved;
   }
 
   get #links() {
@@ -923,23 +1088,24 @@ export class TrustSafety<M = undefined> {
   }
 
   /** "your post "Title"" (own) or "the post "Title"" (other), for messages. */
-  async #describe(ref: EntityRef, perspective: 'own' | 'other', data?: EntityData | null): Promise<string> {
+  async #describe(ref: EntityRef, perspective: 'own' | 'other', data: EntityData | null | undefined, tx: unknown): Promise<string> {
     const entity = this.config.entities[ref.entity]!;
-    const d = data === undefined ? await this.load(ref).catch(() => null) : data;
+    const d = data === undefined ? await this.#load(ref, tx).catch(() => null) : data;
     const noun = entity.noun ?? ref.entity;
     const displayField = entity.roles?.displayName;
-    const name = d ? (this.#o.describe?.[ref.entity]?.(d) ?? (displayField ? String(d[displayField] ?? '') : '')) : '';
+    const custom = this.#o.describe?.[ref.entity];
+    const name = d ? ((custom ? await this.#hook(`describe.${ref.entity}`, tx, (o) => custom(d, o)) : undefined) ?? (displayField ? String(d[displayField] ?? '') : '')) : '';
     if (entity.kind === 'user') return perspective === 'own' ? 'your account' : name ? `the user ${name}` : 'a user';
-    const quoted = name && !this.#o.describe?.[ref.entity] ? `"${name}"` : name;
+    const quoted = name && !custom ? `"${name}"` : name;
     if (perspective === 'own') return quoted ? `your ${noun} ${quoted}` : `your ${noun}`;
     return quoted ? `the ${noun} ${quoted}` : `a ${noun}`;
   }
 
   // ---------------------------------------------------------------- queries
 
-  #enforcementView(e: EnforcementRow): EnforcementView {
+  async #enforcementView(t: StorageTx, e: EnforcementRow): Promise<EnforcementView> {
     const action = this.config.actions[e.effect];
-    const appeal = this.storage.find('tskit_appeals', { enforcementId: e.id }, { orderBy: 'createdAt', desc: true })[0];
+    const [appeal] = await t.find('appeals', { enforcementId: e.id }, { limit: 1 });
     return {
       id: e.id,
       ref: e.ref,
@@ -949,7 +1115,7 @@ export class TrustSafety<M = undefined> {
       state: e.state,
       policies: e.policies.map((p) => p.name ?? p.id),
       reason: e.reason,
-      by: e.by,
+      by: e.decidedBy,
       createdAt: e.createdAt,
       reversedAt: e.reversedAt,
       appeal: appeal ? { id: appeal.id, status: appeal.status } : null,
@@ -957,114 +1123,152 @@ export class TrustSafety<M = undefined> {
     };
   }
 
+  async #views(t: StorageTx, rows: EnforcementRow[]): Promise<EnforcementView[]> {
+    const out: EnforcementView[] = [];
+    for (const e of rows) out.push(await this.#enforcementView(t, e));
+    return out;
+  }
+
   /** Decisions about a user (their content and their account), newest first. */
-  enforcementsFor(user: EntityRef): EnforcementView[] {
-    return this.storage
-      .find('tskit_enforcements', { subject: user.id }, { orderBy: 'createdAt', desc: true })
-      .filter((e) => e.effect !== 'dismiss')
-      .map((e) => this.#enforcementView(e));
+  enforcementsFor(user: EntityRef, opts: TxOptions = {}): Promise<EnforcementView[]> {
+    return this.#tx('enforcementsFor', opts.tx, async (t) =>
+      this.#views(t, (await t.find('enforcements', { subject: user.id }, { orderBy: 'seq', desc: true })).filter((e) => e.effect !== 'dismiss')),
+    );
   }
 
-  enforcement(id: string): EnforcementView | null {
-    const e = this.storage.get('tskit_enforcements', id);
-    return e ? this.#enforcementView(e) : null;
+  enforcement(id: string, opts: TxOptions = {}): Promise<EnforcementView | null> {
+    return this.#tx('enforcement', opts.tx, async (t) => {
+      const e = await t.get('enforcements', id);
+      return e ? this.#enforcementView(t, e) : null;
+    });
   }
 
-  status(ref: EntityRef): StatusView {
-    const active = this.#active(formatRef(ref)).filter((e) => e.effect !== 'dismiss');
+  status(ref: EntityRef, opts: TxOptions = {}): Promise<StatusView> {
+    return this.#tx('status', opts.tx, (t) => this.#status(t, ref));
+  }
+
+  async #status(t: StorageTx, ref: EntityRef): Promise<StatusView> {
+    const active = (await this.#active(t, formatRef(ref))).filter((e) => e.effect !== 'dismiss');
     const withState = active.filter((e) => e.state).at(-1);
     const kind = this.config.entities[ref.entity]?.kind;
     return {
       ref: formatRef(ref),
       state: withState?.state ?? (kind === 'user' ? 'active' : 'published'),
-      enforcements: active.map((e) => this.#enforcementView(e)),
+      enforcements: await this.#views(t, active),
     };
   }
 
   /** What the UI needs about the signed-in user. */
-  me(user: EntityRef): AccountView {
-    const status = this.status(user);
-    const suspension = status.enforcements.filter((e) => e.state === 'suspended').at(-1);
-    return {
-      user: { id: user.id },
-      active: status.state !== 'suspended',
-      suspension: suspension ? { enforcementId: suspension.id, policies: suspension.policies } : null,
-      unread: this.inbox(user).unreadCount(),
-    };
+  me(user: EntityRef, opts: TxOptions = {}): Promise<AccountView> {
+    return this.#tx('me', opts.tx, async (t) => {
+      const status = await this.#status(t, user);
+      const suspension = status.enforcements.filter((e) => e.state === 'suspended').at(-1);
+      return {
+        user: { id: user.id },
+        active: status.state !== 'suspended',
+        suspension: suspension ? { enforcementId: suspension.id, policies: suspension.policies } : null,
+        unread: await t.count('notifications', { userId: user.id, readAt: null }),
+      };
+    });
   }
 
-  isActive(user: EntityRef): boolean {
-    return this.status(user).state !== 'suspended';
+  isActive(user: EntityRef, opts: TxOptions = {}): Promise<boolean> {
+    return this.#tx('isActive', opts.tx, async (t) => (await this.#status(t, user)).state !== 'suspended');
   }
 
-  reportsBy(user: EntityRef): ReportView[] {
-    return this.storage.find('tskit_reports', { reporter: user.id }, { orderBy: 'createdAt', desc: true }).map((r) => ({
-      id: r.id,
-      target: r.target,
-      entity: parseRef(r.target)!.entity,
-      policy: r.policy,
-      policyLabel: this.config.policies[r.policy]?.userText ?? this.config.policies[r.policy]?.name ?? r.policy,
-      details: r.details,
-      status: r.status,
-      resolution: r.resolution,
-      statusLabel:
-        r.status === 'resolved'
-          ? r.resolution === 'actioned'
-            ? 'Action taken'
-            : 'No violation found'
-          : r.status === 'failed'
-            ? 'Could not be submitted'
-            : 'Under review',
-      createdAt: r.createdAt,
-    }));
+  reportsBy(user: EntityRef, opts: TxOptions = {}): Promise<ReportView[]> {
+    return this.#tx('reportsBy', opts.tx, async (t) =>
+      (await t.find('reports', { reporter: user.id }, { orderBy: 'createdAt', desc: true })).map((r) => ({
+        id: r.id,
+        target: r.target,
+        entity: parseRef(r.target)!.entity,
+        policy: r.policy,
+        policyLabel: this.config.policies[r.policy]?.userText ?? this.config.policies[r.policy]?.name ?? r.policy,
+        details: r.details,
+        status: r.status,
+        resolution: r.resolution,
+        statusLabel:
+          r.status === 'resolved'
+            ? r.resolution === 'actioned'
+              ? 'Action taken'
+              : 'No violation found'
+            : r.status === 'failed'
+              ? 'Could not be submitted'
+              : 'Under review',
+        createdAt: r.createdAt,
+      })),
+    );
   }
 
   /**
    * Record a decision made outside Coop (e.g. the media gate). `subject` defaults to the item's
    * owner; `notice` (placeholder {target}) is sent to them as a notification of kind `effect`.
    */
-  async recordEnforcement(input: {
-    ref: EntityRef;
-    effect: string;
-    state?: string;
-    by?: EnforcementRow['by'];
-    policies?: EnforcementRow['policies'];
-    reason?: string;
-    subject?: string | null;
-    notice?: string | false;
-  }): Promise<EnforcementRow> {
-    const data = input.subject === undefined || input.notice ? await this.load(input.ref).catch(() => null) : null;
-    const subject = input.subject !== undefined ? input.subject : data ? await this.ownerOf(input.ref, data) : null;
-    const message = input.notice && subject ? render(input.notice, { target: await this.#describe(input.ref, 'own', data) }) : null;
-    const row: EnforcementRow = {
-      id: newId('enf'),
-      ref: formatRef(input.ref),
-      effect: input.effect,
-      coopActionId: null,
-      policies: input.policies ?? [],
-      by: input.by ?? 'gate',
-      actor: null,
-      reason: input.reason ?? null,
-      subject,
-      state: input.state ?? null,
-      appealable: false,
-      createdAt: nowIso(),
-      reversedAt: null,
-      seq: nextSeq(),
-      reversedSeq: null,
-    };
-    await this.#write(() => {
-      this.storage.insert('tskit_enforcements', row);
-      if (message) this.notify(makeRef(this.userEntity, subject!), { kind: input.effect, message, ref: row.ref });
-    });
+  async recordEnforcement(
+    input: {
+      ref: EntityRef;
+      effect: string;
+      state?: string;
+      by?: EnforcementRow['decidedBy'];
+      policies?: EnforcementRow['policies'];
+      reason?: string;
+      subject?: string | null;
+      notice?: string | false;
+    },
+    opts: TxOptions = {},
+  ): Promise<EnforcementRow> {
+    const after: (() => unknown)[] = [];
+    const row = await this.#tx(
+      'recordEnforcement',
+      opts.tx,
+      async (t) => {
+        await t.lock('ref', formatRef(input.ref));
+        const h = t.handle;
+        const data = input.subject === undefined || input.notice ? await this.#load(input.ref, h).catch(() => null) : null;
+        const subject = input.subject !== undefined ? input.subject : data ? await this.#ownerOf(input.ref, data, h) : null;
+        const message = input.notice && subject ? render(input.notice, { target: await this.#describe(input.ref, 'own', data, h) }) : null;
+        const row: EnforcementRow = {
+          id: newId('enf'),
+          ref: formatRef(input.ref),
+          effect: input.effect,
+          coopActionId: null,
+          policies: input.policies ?? [],
+          decidedBy: input.by ?? 'gate',
+          actor: null,
+          reason: input.reason ?? null,
+          subject,
+          state: input.state ?? null,
+          appealable: false,
+          banked: null,
+          eventHashes: null,
+          createdAt: nowIso(),
+          reversedAt: null,
+          seq: nextSeq(),
+          reversedSeq: null,
+        };
+        await t.insert('enforcements', row);
+        if (message) await this.#notify(t, makeRef(this.userEntity, subject!), { kind: input.effect, message, ref: row.ref }, after);
+        return row;
+      },
+      RC_OR_SERIALIZABLE,
+    );
+    for (const f of after) f();
     return row;
   }
 
-  notify(user: EntityRef, n: { kind: string; message: string; link?: string | null; ref?: string | null }): NotificationRow {
+  /** In-app notification to `user`. */
+  async notify(user: EntityRef, n: { kind: string; message: string; link?: string | null; ref?: string | null }, opts: TxOptions = {}): Promise<NotificationRow> {
+    const after: (() => unknown)[] = [];
+    const row = await this.#tx('notify', opts.tx, (t) => this.#notify(t, user, n, after));
+    for (const f of after) f();
+    return row;
+  }
+
+  async #notify(t: StorageTx, user: EntityRef, n: { kind: string; message: string; link?: string | null; ref?: string | null }, after: (() => unknown)[]): Promise<NotificationRow> {
     const row: NotificationRow = {
       id: newId('ntf'),
       seq: nextSeq(),
-      user: user.id,
+      userId: user.id,
       kind: n.kind,
       message: n.message,
       link: n.link ?? null,
@@ -1072,32 +1276,28 @@ export class TrustSafety<M = undefined> {
       createdAt: nowIso(),
       readAt: null,
     };
-    this.storage.insert('tskit_notifications', row);
-    this.#emit('notification.created', { notification: row });
+    await t.insert('notifications', row);
+    after.push(() => this.#emit('notification.created', { notification: row }));
     return row;
   }
 
-  inbox(user: EntityRef) {
-    const storage = this.storage;
+  inbox(user: EntityRef, opts: TxOptions = {}) {
     return {
       /** Newest first; `limit` is clamped to 1–100. */
       list: (limit = 100) => {
         const n = Math.min(100, Math.max(1, Math.trunc(Number(limit)) || 100));
-        return storage.find('tskit_notifications', { user: user.id }, { orderBy: 'seq', desc: true, limit: n });
+        return this.#tx('inbox', opts.tx, (t) => t.find('notifications', { userId: user.id }, { orderBy: 'seq', desc: true, limit: n }));
       },
-      unreadCount: () => storage.find('tskit_notifications', { user: user.id, readAt: null }).length,
+      unreadCount: () => this.#tx('inbox', opts.tx, (t) => t.count('notifications', { userId: user.id, readAt: null })),
       markAllRead: () =>
-        this.#write(() => {
-          const now = nowIso();
-          for (const n of storage.find('tskit_notifications', { user: user.id, readAt: null })) {
-            storage.update('tskit_notifications', n.id, { readAt: now });
-          }
+        this.#tx('inbox', opts.tx, async (t) => {
+          await t.update('notifications', { userId: user.id, readAt: null }, { readAt: nowIso() });
         }),
     };
   }
 
-  webhookEvents(limit = 50): WebhookEventRow[] {
-    return this.storage.find('tskit_webhook_events', {}, { orderBy: 'receivedAt', desc: true, limit });
+  webhookEvents(limit = 50, opts: TxOptions = {}): Promise<WebhookEventRow[]> {
+    return this.#tx('webhookEvents', opts.tx, (t) => t.find('webhook_events', {}, { orderBy: 'receivedAt', desc: true, limit }));
   }
 
   /**
@@ -1105,20 +1305,27 @@ export class TrustSafety<M = undefined> {
    * than `retention`. The ledger, reports, appeals and notifications are kept.
    */
   async prune(now = Date.now()): Promise<{ webhookEvents: number; outbox: number }> {
+    this.#assertReady();
     const keepEvents = this.#o.retention?.webhookEventsMs ?? 7 * DAY_MS;
     const keepOutbox = this.#o.retention?.deliveredOutboxMs ?? 7 * DAY_MS;
-    return this.#write(() => ({
-      webhookEvents: this.storage.deleteBefore('tskit_webhook_events', 'receivedAt', now - keepEvents),
-      outbox: this.storage.deleteBefore('tskit_outbox', 'deliveredAt', new Date(now - keepOutbox).toISOString(), { status: 'done' }),
-    }));
+    const all = async (fn: () => Promise<number>) => {
+      let total = 0;
+      for (let n = await fn(); n > 0; n = await fn()) total += n;
+      return total;
+    };
+    return {
+      webhookEvents: await all(() => this.storage.delete('webhook_events', { receivedAt: { lt: now - keepEvents } })),
+      outbox: await all(() => this.storage.delete('outbox', { status: 'done', deliveredAt: { lt: new Date(now - keepOutbox).toISOString() } })),
+    };
   }
 
   /** Whether `viewer` may see `target`'s moderation state: its owner, or whom `canView` allows. */
-  async canView(viewer: EntityRef, target: EntityRef): Promise<'owner' | 'viewer' | false> {
-    const data = await this.load(target);
+  async canView(viewer: EntityRef, target: EntityRef, opts: TxOptions = {}): Promise<'owner' | 'viewer' | false> {
+    const data = await this.#load(target, opts.tx);
     if (!data) return false;
-    if ((await this.ownerOf(target, data)) === viewer.id) return 'owner';
-    return (await this.#o.canView?.({ viewer, target, data })) ? 'viewer' : false;
+    if ((await this.#ownerOf(target, data, opts.tx)) === viewer.id) return 'owner';
+    const canView = this.#o.canView;
+    return canView && (await this.#hook('canView', opts.tx, (o) => canView({ viewer, target, data }, o))) ? 'viewer' : false;
   }
 
   // ---------------------------------------------------------------- events
@@ -1141,9 +1348,10 @@ export class TrustSafety<M = undefined> {
     }
   }
 
-  close(): void {
-    this.outbox.stop();
+  /** Stops the poller and prune timer, and releases claimed outbox rows not sent yet. */
+  async close(): Promise<void> {
     clearInterval(this.#pruneTimer);
+    await this.#outbox.close();
   }
 }
 

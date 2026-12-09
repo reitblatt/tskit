@@ -12,9 +12,11 @@ export default defineConfig({
       '@tskit/express': src('express'),
       '@tskit/ui': src('ui'),
       '@tskit/testing': src('testing'),
+      '@tskit/kysely': src('kysely'),
     },
   },
   test: {
     include: ['packages/*/test/**/*.test.ts'],
+    globalSetup: ['./vitest.setup.ts'],
   },
 });

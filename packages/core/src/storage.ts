@@ -2,20 +2,27 @@ import { randomBytes } from 'node:crypto';
 
 export interface OutboxRow {
   id: string;
+  /** Database-assigned delivery order. */
+  pos: number;
+  /** `nextSeq()` when written: orders the row against decisions for the R3 guards. */
   seq: number;
   kind: 'item' | 'report' | 'appeal';
-  /** Rows with the same key are delivered in order (an item's edits, for example). */
-  key: string;
+  /** Rows with the same key are delivered in `pos` order (an item's edits, for example). */
+  orderKey: string;
   refId: string | null;
   payload: unknown;
   status: 'pending' | 'done' | 'parked';
+  /** Incremented when a row is claimed: a row with attempts > 0 was handed to Coop at least once. */
   attempts: number;
   nextAttemptAt: number;
+  /** Epoch ms until which a claim holds the row; 0 when unclaimed. */
+  leaseUntil: number;
+  claimToken: string | null;
   lastError: string | null;
   createdAt: string;
   deliveredAt: string | null;
   /** An item version submitted by a library effect (e.g. `suspended` set), not by the app. */
-  byEffect?: boolean | null;
+  byEffect: boolean;
 }
 
 export interface WebhookEventRow {
@@ -25,7 +32,7 @@ export interface WebhookEventRow {
   /** sha256 of the raw body. */
   hash: string;
   /** `Coop-Delivery-Id` header: the same on every retry of one delivery. Not covered by the signature. */
-  deliveryId?: string | null;
+  deliveryId: string | null;
   kind: string;
   ref: string | null;
   body: string;
@@ -35,7 +42,7 @@ export interface WebhookEventRow {
   outcome: string | null;
   error: string | null;
   /** HMA content a failed attempt already banked, reused by the retry. */
-  banked?: { bank: string; contentId: number | string | null } | null;
+  banked: { bank: string; contentId: number | string | null } | null;
 }
 
 export interface EnforcementRow {
@@ -44,7 +51,7 @@ export interface EnforcementRow {
   effect: string;
   coopActionId: string | null;
   policies: { id: string; name?: string }[];
-  by: 'moderator' | 'rule' | 'strikes' | 'gate';
+  decidedBy: 'moderator' | 'rule' | 'strikes' | 'gate';
   actor: string | null;
   reason: string | null;
   /** App id of the user the decision is about (author or the user themself). */
@@ -52,14 +59,14 @@ export interface EnforcementRow {
   state: string | null;
   appealable: boolean;
   /** HMA content this decision added to a bank, removed again if the decision is reversed on appeal. */
-  banked?: { bank: string; contentId: number | string | null } | null;
+  banked: { bank: string; contentId: number | string | null } | null;
   /** Body hashes of the webhooks that applied it: a byte-identical delivery is the same decision. */
-  eventHashes?: string[] | null;
+  eventHashes: string[] | null;
   createdAt: string;
   reversedAt: string | null;
   /** `nextSeq()` when created and reversed, to order decisions against item submissions. */
-  seq?: number | null;
-  reversedSeq?: number | null;
+  seq: number;
+  reversedSeq: number | null;
 }
 
 export interface ReportRow {
@@ -78,7 +85,7 @@ export interface ReportRow {
 export interface AppealRow {
   id: string;
   enforcementId: string;
-  user: string;
+  userId: string;
   reason: string;
   status: 'pending' | 'submitted' | 'accepted' | 'rejected' | 'failed';
   createdAt: string;
@@ -88,7 +95,7 @@ export interface AppealRow {
 export interface NotificationRow {
   id: string;
   seq: number;
-  user: string;
+  userId: string;
   kind: string;
   message: string;
   link: string | null;
@@ -98,134 +105,115 @@ export interface NotificationRow {
 }
 
 export interface Tables {
-  tskit_outbox: OutboxRow;
-  tskit_webhook_events: WebhookEventRow;
-  tskit_enforcements: EnforcementRow;
-  tskit_reports: ReportRow;
-  tskit_appeals: AppealRow;
-  tskit_notifications: NotificationRow;
+  outbox: OutboxRow;
+  webhook_events: WebhookEventRow;
+  enforcements: EnforcementRow;
+  reports: ReportRow;
+  appeals: AppealRow;
+  notifications: NotificationRow;
 }
 
 export type TableName = keyof Tables;
+/** A row as inserted: `outbox.pos` is assigned by the database. */
+export type InsertRow<T extends TableName> = T extends 'outbox' ? Omit<OutboxRow, 'pos'> : Tables[T];
 
+export type Cond<V> = V | null | { lt: V } | { lte: V } | { gt: V } | { gte: V } | { in: readonly V[] };
+/** AND of all keys; `null` = IS NULL. */
+export type Where<R> = { [K in keyof R]?: Cond<NonNullable<R[K]>> };
 export interface FindOptions<R> {
   orderBy?: keyof R & string;
   desc?: boolean;
   limit?: number;
+  columns?: (keyof R & string)[];
 }
 
-/**
- * Library-owned tables. Synchronous on purpose: with an adapter on the app's own
- * connection, an outbox write inside the app's transaction commits with it.
- */
-export interface Storage {
-  insert<T extends TableName>(table: T, row: Tables[T]): void;
-  update<T extends TableName>(table: T, id: string, patch: Partial<Tables[T]>): void;
-  get<T extends TableName>(table: T, id: string): Tables[T] | undefined;
-  /** Equality match on every key of `where`; `null` matches NULL. */
-  find<T extends TableName>(table: T, where: Partial<Tables[T]>, opts?: FindOptions<Tables[T]>): Tables[T][];
-  /** Deletes rows matching `where` whose `column` is below `before`. Returns how many. */
-  deleteBefore<T extends TableName>(table: T, column: keyof Tables[T] & string, before: number | string, where?: Partial<Tables[T]>): number;
+export interface StorageOps {
+  /** With `onConflict: 'nothing'`, returns false instead of inserting when a unique index already has the row. */
+  insert<T extends TableName>(table: T, row: InsertRow<T>, opts?: { onConflict?: 'nothing' }): Promise<boolean>;
+  get<T extends TableName>(table: T, id: string): Promise<Tables[T] | undefined>;
+  find<T extends TableName>(table: T, where: Where<Tables[T]>, opts?: FindOptions<Tables[T]>): Promise<Tables[T][]>;
+  count<T extends TableName>(table: T, where: Where<Tables[T]>): Promise<number>;
+  /** Returns the ids changed (`RETURNING id`). `where` must not be empty. */
+  update<T extends TableName>(table: T, where: Where<Tables[T]>, patch: Partial<Tables[T]>): Promise<string[]>;
+  /** Deletes up to `limit` (default 1000) matching rows; returns how many. */
+  delete<T extends TableName>(table: T, where: Where<Tables[T]>, opts?: { limit?: number }): Promise<number>;
+  /** Pending outbox rows that are first by `pos` among pending rows of their order key, due, and not leased. */
+  dueOutboxHeads(now: number, limit: number, key?: string): Promise<OutboxRow[]>;
+}
+
+export type LockKind = 'item' | 'ref' | 'wh' | 'outbox' | 'migrate';
+export const LOCK_KINDS: readonly LockKind[] = ['item', 'ref', 'wh', 'outbox', 'migrate'];
+
+export interface StorageTx extends StorageOps {
   /**
-   * Nested calls join the outer transaction, and so does a call made while a transaction the
-   * library didn't open is in progress on the same connection (that is how `submit()` joins the
-   * app's transaction). Library writes that aren't part of an app call wait for `busy()` first.
+   * Postgres: pg_advisory_xact_lock(namespace + kind index, fnv1a32(key)). With `timeoutMs`
+   * (library-owned transactions only), it loops pg_try_advisory_xact_lock until the deadline and
+   * throws LockTimeout. SQLite and memory: no-op.
    */
-  transaction<R>(fn: () => R): R;
-  /** True while a transaction the library didn't open is in progress on the connection. */
-  busy?(): boolean;
+  lock(kind: LockKind, key: string, opts?: { timeoutMs?: number }): Promise<void>;
+  /** SAVEPOINT; rolls back to it if `fn` throws, then rethrows. */
+  savepoint<R>(fn: () => Promise<R>): Promise<R>;
+  /** The handle app hooks and `schedule()` receive as `tx`: it carries the app's Kysely plugins. */
+  readonly handle: unknown;
 }
 
-export class StorageBusyError extends Error {
-  override name = 'StorageBusyError';
+export type IsolationLevel = 'read committed' | 'repeatable read' | 'serializable';
+
+export interface TransactionOptions<Tx> {
+  /** An app transaction handle to run in, once, with no commit, rollback or retry. */
+  join?: Tx;
+  /** Postgres: retry on 40001/40P01 (3 attempts in total). Default true. */
+  retry?: boolean;
+  /** Levels a joined transaction may have. Default: any. */
+  isolation?: readonly IsolationLevel[];
 }
 
-/** A wait for the shared connection needs a positive, finite timeout: 0 or less would fail every busy write at once. */
-export function assertTimeout(ms: unknown, name: string): void {
-  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) throw new RangeError(`${name} must be a positive number of milliseconds (got ${String(ms)})`);
+export interface Storage<Tx = unknown> extends StorageOps {
+  readonly dialect: 'postgres' | 'sqlite' | 'memory';
+  /** False on single-connection storages (SQLite, memory): waits and hooks are bounded by `waitMs`. */
+  readonly multipleConnections: boolean;
+  /** Bound on waits for the connection and on hooks inside transactions (single connection). Default 5000. */
+  readonly waitMs: number;
+  /**
+   * Runs `fn` in a new library transaction (Postgres: READ COMMITTED, 3 attempts on 40001/40P01
+   * unless `retry: false`, so `fn` must only touch the database; SQLite: BEGIN IMMEDIATE). With
+   * `join` (an app transaction handle), it runs `fn` inside that transaction once. A `join` that
+   * isn't a transaction handle, or has an isolation level not in `isolation`, throws.
+   */
+  transaction<R>(fn: (tx: StorageTx) => Promise<R>, opts?: TransactionOptions<Tx>): Promise<R>;
+  /** Applies missing migrations; returns their ids. */
+  migrate(): Promise<string[]>;
+  /** Migration ids the database lacks. Throws on prototype tables. */
+  missingMigrations(): Promise<string[]>;
 }
 
-/**
- * Waits until no app transaction is open on the shared connection, so a library write can't
- * join (and roll back with) an unrelated transaction an app holds across an `await`.
- */
-export async function whenIdle(storage: Storage, timeoutMs = 5_000): Promise<void> {
-  if (!storage.busy?.()) return;
-  const deadline = Date.now() + timeoutMs;
-  while (storage.busy()) {
-    if (Date.now() >= deadline) {
-      throw new StorageBusyError(
-        `a transaction has been open on the shared database connection for over ${timeoutMs} ms: ` +
-          'keep app transactions synchronous (no await inside), and call ts.report()/ts.appeal() outside them',
-      );
-    }
-    await new Promise((r) => setTimeout(r, 2));
-  }
+/** A wait for the only database connection (SQLite, memory) ran out. */
+export class ConnectionTimeoutError extends Error {
+  override name = 'ConnectionTimeoutError';
 }
 
-/**
- * Runs the synchronous `fn` once no app transaction is open. `busy()` is re-checked in the same
- * tick as `fn`, so app code that opens a transaction between `whenIdle` resolving and `fn`
- * running can't have `fn` read its uncommitted rows or write into it.
- */
-export async function whenIdleThen<R>(storage: Storage, fn: () => R, timeoutMs = 5_000): Promise<R> {
-  assertTimeout(timeoutMs, 'whenIdleThen timeoutMs');
-  // One deadline for the whole wait: an app opening transaction after transaction can't extend it.
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    await whenIdle(storage, Math.max(0, deadline - Date.now()));
-    if (!storage.busy?.()) return fn();
-    if (Date.now() >= deadline) throw new StorageBusyError(`the shared database connection stayed busy for over ${timeoutMs} ms`);
-  }
+export class LockTimeout extends Error {
+  override name = 'LockTimeout';
 }
-
-type ColumnType = 'text' | 'int' | 'json' | 'bool';
-
-export const SCHEMA: { [T in TableName]: { columns: Record<keyof Tables[T] & string, ColumnType>; indexes: string[][] } } = {
-  tskit_outbox: {
-    columns: {
-      id: 'text', seq: 'int', kind: 'text', key: 'text', refId: 'text', payload: 'json', status: 'text', attempts: 'int',
-      nextAttemptAt: 'int', lastError: 'text', createdAt: 'text', deliveredAt: 'text', byEffect: 'bool',
-    },
-    indexes: [['status', 'seq'], ['key', 'seq']],
-  },
-  tskit_webhook_events: {
-    columns: {
-      id: 'text', eventId: 'text', hash: 'text', deliveryId: 'text', kind: 'text', ref: 'text', body: 'text', signature: 'text',
-      receivedAt: 'int', processedAt: 'int', outcome: 'text', error: 'text', banked: 'json',
-    },
-    indexes: [['hash'], ['eventId'], ['deliveryId'], ['receivedAt']],
-  },
-  tskit_enforcements: {
-    columns: {
-      id: 'text', ref: 'text', effect: 'text', coopActionId: 'text', policies: 'json', by: 'text', actor: 'text', reason: 'text',
-      subject: 'text', state: 'text', appealable: 'bool', banked: 'json', eventHashes: 'json', createdAt: 'text', reversedAt: 'text',
-      seq: 'int', reversedSeq: 'int',
-    },
-    indexes: [['ref'], ['subject']],
-  },
-  tskit_reports: {
-    columns: {
-      id: 'text', reporter: 'text', target: 'text', policy: 'text', details: 'text', status: 'text', coopReportId: 'text',
-      resolution: 'text', createdAt: 'text', resolvedAt: 'text',
-    },
-    indexes: [['reporter'], ['target', 'status']],
-  },
-  tskit_appeals: {
-    columns: { id: 'text', enforcementId: 'text', user: 'text', reason: 'text', status: 'text', createdAt: 'text', decidedAt: 'text' },
-    indexes: [['enforcementId'], ['user']],
-  },
-  tskit_notifications: {
-    columns: { id: 'text', seq: 'int', user: 'text', kind: 'text', message: 'text', link: 'text', ref: 'text', createdAt: 'text', readAt: 'text' },
-    indexes: [['user', 'seq']],
-  },
-};
 
 export const newId = (prefix: string): string => `${prefix}_${randomBytes(9).toString('base64url')}`;
 
-let lastSeq = 0;
-/** Monotonic sequence number for ordering rows created in the same millisecond. */
-export function nextSeq(): number {
-  lastSeq = Math.max(lastSeq + 1, Date.now() * 1000);
-  return lastSeq;
+/** 32-bit FNV-1a of the key's UTF-8 bytes, as a signed int4. */
+export function fnv1a32(key: string): number {
+  let h = 0x811c9dc5;
+  for (const b of Buffer.from(key, 'utf8')) {
+    h ^= b;
+    h = Math.imul(h, 0x01000193);
+  }
+  return h | 0;
+}
+
+/** Rejects with `message()` after `ms` unless `p` settles first. */
+export function withTimeout<R>(p: Promise<R>, ms: number, message: () => Error): Promise<R> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(message()), ms);
+    timer.unref();
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
 }

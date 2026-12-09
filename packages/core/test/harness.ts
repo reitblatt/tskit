@@ -79,8 +79,8 @@ export class FakeCoop {
 export const coopError = (status: number) =>
   new CoopError(`HTTP ${status}`, { status, retryable: status === 429 || status >= 500 });
 
-/** A tiny app: users, posts, comments, photos in maps; effects record what they did. */
-export function makeApp(opts: { storage?: Storage; overrides?: Partial<TrustSafetyOptions<unknown>> } = {}) {
+/** A tiny app: users, posts, comments, photos in maps; effects record what they did. Ready unless `ready: false`. */
+export async function makeApp(opts: { storage?: Storage; overrides?: Partial<TrustSafetyOptions<unknown>>; ready?: boolean } = {}) {
   const db = {
     users: new Map<string, { username: string; suspended?: boolean }>(),
     posts: new Map<string, { title: string; body: string; author: string; removed?: boolean; deleted?: boolean }>(),
@@ -100,7 +100,7 @@ export function makeApp(opts: { storage?: Storage; overrides?: Partial<TrustSafe
     state,
     storage: opts.storage ?? memoryStorage(),
     coop,
-    outbox: { autoStart: false, backoffMs: [0] },
+    outbox: { intervalMs: false, backoffMs: [0] },
     log: { info() {}, warn() {}, error() {} },
     load: {
       user: (id) => db.users.get(id) ?? null,
@@ -149,6 +149,7 @@ export function makeApp(opts: { storage?: Storage; overrides?: Partial<TrustSafe
   db.comments.set('c_1', { body: 'first', author: 'u_rep', post: 'p_1' });
   db.comments.set('c_2', { body: 'rude', author: 'u_author', post: 'p_1' });
   db.photos.set('ph_1', { caption: 'sunset', owner: 'u_author', status: 'published' });
+  if (opts.ready !== false) await ts.ready();
   return { ts, db, coop, effectLog, banked, unbanked };
 }
 
@@ -180,6 +181,8 @@ export function actionBody(opts: {
   });
 }
 
-export async function deliver(ts: ReturnType<typeof makeApp>['ts'], body: string, signature: string | null = signBody(body)) {
+export type App = Awaited<ReturnType<typeof makeApp>>;
+
+export async function deliver(ts: App['ts'], body: string, signature: string | null = signBody(body)) {
   return ts.handleWebhook({ rawBody: Buffer.from(body), signature });
 }

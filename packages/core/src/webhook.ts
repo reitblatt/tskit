@@ -151,7 +151,7 @@ export function bodyHash(rawBody: Uint8Array): string {
   return createHash('sha256').update(rawBody).digest('hex');
 }
 
-/** Event id when Coop sends no `Coop-Delivery-Id`: body hash + receive time. */
-export function eventIdFor(hash: string, receivedAt: number): string {
-  return `${hash.slice(0, 24)}.${receivedAt.toString(36)}`;
+export interface WebhookResult {
+  status: number;
+  body: { ok?: boolean; duplicate?: boolean; outcome?: string; eventId?: string; error?: string };
 }
