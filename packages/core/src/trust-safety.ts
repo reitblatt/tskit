@@ -211,8 +211,16 @@ export interface TrustSafetyEvents {
    * version dismisses only what came before the next version (see the design's replay and ordering rules).
    */
   'webhook.refused': { event: ModerationEvent; reason: string; eventId: string; deliveryId: string | null };
+  /**
+   * `inboxNotify()` wrote a notice and tskit's transaction committed. Not emitted for a notice
+   * written in the app's transaction (`{ tx }`): tskit can't see that commit.
+   */
   'notification.created': { notification: NotificationRow };
-  /** The `notify` hook threw: its writes rolled back and the decision committed without the notice. */
+  /**
+   * The `notify` hook threw: its writes rolled back and the decision stands without the notice.
+   * Emitted once the call that ran the hook returns: after tskit's commit, or, in a joined call,
+   * before the app's.
+   */
   'notify.failed': { notice: Notice; error: unknown };
   /** Coop will never accept the item's current data (400, 413, 422): it waits for the next edit. */
   'item.rejected': { ref: EntityRef; error: Error };
@@ -1368,10 +1376,12 @@ export class TrustSafety<M = undefined> {
     };
     try {
       await t.savepoint(() => this.#hook('notify', t.handle, () => hook(notice, ctx)));
-      after.push(...queued);
+      // Joined: the app's commit is out of sight, so nothing that claims a commit (notification.created) is emitted.
+      if (!joined) after.push(...queued);
     } catch (error) {
       this.#log.error(`[tskit] notify hook failed (${notice.cause} ${notice.kind} to ${formatRef(notice.user)}); the decision stands without the notice`, error);
-      this.#emit('notify.failed', { notice, error });
+      // With the transaction's other after-commit steps: a rolled-back or retried attempt emits nothing.
+      after.push(() => this.#emit('notify.failed', { notice, error }));
     }
   }
 

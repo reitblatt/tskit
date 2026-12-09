@@ -1,7 +1,7 @@
 // The `notify` hook (design-storage.md §5).
 import { describe, expect, it } from 'vitest';
 
-import { type Notice, type NotifyHook, type Storage, type StorageTx } from '@tskit/core';
+import { inboxNotify, type Notice, type NotifyHook, type Storage, type StorageTx } from '@tskit/core';
 
 import { type AnyDb, sql, storageFactories } from '../../kysely/test/storages.js';
 import { actionBody, deliver, makeApp } from './harness.js';
@@ -136,6 +136,51 @@ describe.each(storageFactories.filter(([name]) => name !== 'memory'))('notify ho
     ]);
     await app.db.transaction().execute((tx) => ((appTx = tx), app.ts.notify(user('u_rep'), { kind: 'k', message: 'm' }, { tx })));
     expect(await app.rows()).toEqual(['app:u_rep:k']);
+  });
+
+  it('joined inbox writes emit no notification.created, whether the app commits or rolls back', async () => {
+    const app = await setup(inboxNotify());
+    const created: string[] = [];
+    app.ts.on('notification.created', (e) => void created.push(e.notification.kind));
+    await expect(
+      app.db.transaction().execute(async (tx) => {
+        await app.ts.notify(user('u_rep'), { kind: 'k', message: 'm' }, { tx });
+        throw new Error('app rollback');
+      }),
+    ).rejects.toThrow('app rollback');
+    await app.db.transaction().execute((tx) => app.ts.recordEnforcement({ ref: postRef, effect: 'gate:hold', state: 'held', notice: 'Held: {target}' }, { tx }));
+    expect(created).toEqual([]);
+    expect((await app.ts.inbox(user('u_rep')).list()).length).toBe(0);
+    expect((await app.ts.inbox(user('u_author')).list()).map((n) => n.kind)).toEqual(['gate:hold']);
+    await app.ts.notify(user('u_rep'), { kind: 'own', message: 'm' });
+    expect(created).toEqual(['own']);
+  });
+
+  it('notify.failed is emitted after the commit, once, and not for a rolled-back attempt', async () => {
+    let attempt = 0;
+    const app = await setup(
+      async () => {
+        throw new Error('hook down');
+      },
+      (s) => ({
+        ...s,
+        transaction: async (fn, o) => {
+          // The first library transaction rolls back after the hook ran, then is retried (as on 40001).
+          if (!o?.join && attempt++ === 0) {
+            await s.transaction(async (t) => {
+              await fn(t);
+              throw new Error('serialization failure');
+            }).catch(() => {});
+          }
+          return s.transaction(fn, o);
+        },
+      }),
+    );
+    const failed: string[] = [];
+    app.ts.on('notify.failed', (e) => void failed.push(e.notice.message));
+    await app.ts.notify(user('u_rep'), { kind: 'k', message: 'once' });
+    expect(attempt).toBe(1);
+    expect(failed).toEqual(['once']);
   });
 
   it('notices carry their cause', async () => {
