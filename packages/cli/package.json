@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "license": "Apache-2.0",
   "private": true,
-  "description": "tskit command line: sync, doctor, webhooks replay",
+  "description": "tskit command line: sync, doctor, webhooks replay, migrate",
   "type": "module",
   "engines": {
     "node": ">=24"
@@ -20,9 +20,22 @@
   ],
   "dependencies": {
     "@tskit/core": "workspace:*",
+    "@tskit/kysely": "workspace:*",
     "@tskit/media": "workspace:*"
   },
   "bin": {
     "tskit": "./bin/tskit.js"
+  },
+  "peerDependencies": {
+    "kysely": "^0.29.9",
+    "pg": "^8.23.1"
+  },
+  "peerDependenciesMeta": {
+    "pg": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "kysely": "^0.29.9"
   }
 }
