@@ -52,8 +52,10 @@ export function sqliteDb(path = ':memory:', plugins: KyselyPlugin[] = []): AnyDb
 /**
  * A pool on this file's test database. Pools live until the file's afterAll, so they stay small and
  * close idle connections quickly: test files run in parallel against one server's max_connections.
+ * At least 6: a dispatch needs webhooks.maxConcurrent (4) + 2 (design-storage.md §2), and pg.Pool
+ * waits rather than fails when it runs out.
  */
-export async function pgDb(plugins: KyselyPlugin[] = [], max = 5): Promise<AnyDb> {
+export async function pgDb(plugins: KyselyPlugin[] = [], max = 6): Promise<AnyDb> {
   const pg = await pgModule();
   const pool = new pg.Pool({ connectionString: await pgUrl(), max, idleTimeoutMillis: 200, allowExitOnIdle: true });
   const db = new Kysely({ dialect: new PostgresDialect({ pool }), plugins });
