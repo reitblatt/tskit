@@ -88,6 +88,10 @@ the global setup calls `Moderator.resetQueues()`, which deletes every job in
 every review queue of the org, and every run adds users, posts, reports,
 appeals and decisions to the org's history in Coop.
 
+pg-boss (MIT) is a dependency of this example only. In the workspace lockfile
+it also brings `@opentelemetry/api`, which vitest then resolves as its optional
+peer; the `@tskit` packages don't depend on either.
+
 ## Layout
 
 | Path | What |
