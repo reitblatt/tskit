@@ -142,7 +142,7 @@ export default defineConfig({
 
 ```ts
 const ts = createTrustSafety({
-  config, storage: sqliteStorage(db),               // library-owned tables, see 3.6
+  config, storage: kyselyStorage(db),               // library-owned tables, see design-storage.md §2
   effects: {                                        // app-owned state changes; must be idempotent
     remove:    async ({ ref }) => db.hide(ref.id),
     restore:   async ({ ref }) => db.unhide(ref.id),
@@ -150,7 +150,7 @@ const ts = createTrustSafety({
     unsuspend: async ({ ref }) => db.unsuspend(ref.id),
     hold:      async ({ ref }) => db.setStatus(ref.id, 'held'),
   },
-  load: {                                           // how to turn a ref into entity data (for submit/report/context)
+  load: {                                           // how to turn a ref into entity data (for item sync/report/context)
     post: (id) => db.getPost(id), photo: (id) => db.getPhoto(id), user: (id) => db.getUser(id),
   },
   relations: { thread: (postRef) => [...], byCreator: (userRef) => [...] },   // report context
@@ -249,7 +249,7 @@ The library owns its tables through an adapter interface:
 - `tskit_appeals`
 - `tskit_notifications`
 
-The prototype ships `node:sqlite` and in-memory adapters, and Postgres is the obvious next one. The interface is synchronous (`insert/update/get/find/deleteBefore/transaction`), so a library write can join a transaction the app already has open on the same `node:sqlite` connection. The contract:
+The prototype's storage, as below, is replaced by the async storage of design-storage.md §2–§3. The prototype ships `node:sqlite` and in-memory adapters, and Postgres is the obvious next one. The interface is synchronous (`insert/update/get/find/deleteBefore/transaction`), so a library write can join a transaction the app already has open on the same `node:sqlite` connection. The contract:
 
 - `ts.submit()` is synchronous and is the one call meant to write into the app's transaction: inside `BEGIN … COMMIT` its outbox row commits or rolls back with the app's own write. Every failure (unknown entity, item that doesn't load, unmappable field, storage error) throws from `submit()` itself, so it rolls the transaction back instead of leaving a rejected promise. It needs `data` or a synchronous loader; an async loader is refused with an error.
 - The outbox reads rows, and marks them delivered, only while no app transaction is open (`storage.busy()`). A row is therefore sent after the transaction commits, whether or not the caller awaited anything, and never sent if it rolls back.
@@ -276,7 +276,7 @@ A Postgres adapter needs an async variant of the interface. Apps keep their own 
 
 | Library feature | ROOST API used | Notes |
 | --- | --- | --- |
-| `submit` | Coop `POST /api/v1/items/async` | delete = resubmit with `isDeleted` role (no withdraw API) |
+| `syncItem` / `enqueueSync` | Coop `POST /api/v1/items/async` | delete = resubmit with `isDeleted` role (no withdraw API) |
 | `report` | Coop `POST /api/v1/report` | no idempotency key; a retry after a timeout may duplicate |
 | `appeal` | Coop `POST /api/v1/report/appeal` | `actionsTaken` and `violatingPolicies` from the ledger |
 | webhooks | Coop action callbacks, `ignoreCallbackUrl`, appeal callback | all three pointed at one URL; dispatch by body |
@@ -325,7 +325,7 @@ Kept:
 
 - `tskit.config.js`, which is what `config-spec.js` was.
 - Effect handlers: hide/unhide, suspend/unsuspend, warn.
-- `ts.submit` calls on create, edit and delete.
+- `ts.enqueueSync` (or the app's own job calling `ts.syncItem`) on create, edit and delete.
 - `<ts-report-button>`, `<ts-appeal-form>`, `<ts-notifications>` and `<ts-my-reports>` in templates.
 
 Expected: roughly 1,300 → under 250 lines of T&S code.

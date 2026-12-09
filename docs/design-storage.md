@@ -39,7 +39,7 @@ export type LockKind = 'ref' | 'wh' | 'migrate';          // 'item' and 'outbox'
 // The `identity` column type (outbox.pos) is gone.
 ```
 
-Kept as specified in r5: `Storage`, `StorageTx` (`lock`, `savepoint`, `handle`), `SqlExecutor`, `sqlStorage`, `kyselyStorage` and its dialect detection, `nodeSqlite`, `memoryStorage`, the transaction model (r5 §2.5) minus `submit`, the single-connection rules (5 s bound on connection waits and on hooks inside a transaction), the Postgres pool note (`webhooks.maxConcurrent + 2` connections beyond the app's peak), readiness.
+Kept as specified in r5: `Storage`, `StorageTx` (`lock`, `savepoint`, `handle`), `SqlExecutor`, `sqlStorage`, `kyselyStorage` and its dialect detection, `nodeSqlite`, `memoryStorage`, the transaction model (r5 §2.5) minus `submit`, the single-connection rules (5 s bound on connection waits and on hooks inside a transaction; on SQLite the handle a hook gets refuses queries once its transaction has ended, so a hook that timed out can't write into whatever transaction holds the connection next; Kysely checks this when it compiles a query, so a precompiled `executeQuery` isn't covered), the Postgres pool note (`webhooks.maxConcurrent + 2` connections beyond the app's peak), readiness.
 
 Joined isolation: `enqueueSync` accepts any level (it is one upsert; under REPEATABLE READ or SERIALIZABLE any concurrent write to the item's row, whether another enqueue, a poller claim or finish, or `syncItem`'s writes, can raise 40001, which the app retries like its own write). `report`, `appeal` and `recordEnforcement` accept READ COMMITTED or SERIALIZABLE, as in r5. Read-only methods accept any level.
 
@@ -208,6 +208,7 @@ ts.notify(user: EntityRef, n: Omit<Notice, 'user' | 'cause'>, opts?: { tx?: unkn
 - In a joined call (`ts.notify(…, { tx })`, `recordEnforcement(…, { tx })`, a gate notice in the caller's transaction) the library can't see the app's commit, so `ctx.joined` is true and `ctx.afterCommit` throws; a hook checks `ctx.joined` and falls back to `ctx.tx`. The error: "afterCommit is unavailable inside your transaction: use ctx.tx, or deliver after your own commit".
 - A hook that does I/O directly runs before commit and holds the `ref:` lock meanwhile; if the dispatch then fails, a redelivery (only with R1's prototype, or a `tskit webhooks replay`) calls it again. The docs say to enqueue through `ctx.tx` or use `afterCommit`.
 - `ts.notify()` and gate notices run in the caller's `tx` when given, else in a library transaction.
+- `notification.created` is emitted only after tskit's own commit: a joined call's inbox row commits with the app's transaction, which tskit can't see, so it emits none (as `afterCommit` throws there). `notify.failed` is queued with the transaction's after-commit steps, so a rolled-back or retried attempt doesn't emit it.
 - `inboxNotify()` (the default) keeps today's table, `ts.inbox()`, the `/me/notifications` routes, `<ts-notifications>` and `me().unread`. With `notify: false` or a custom hook, those routes answer 404 and the element renders nothing. `ts.hasInbox` says which, for adapters and pages.
 
 ## 6. Ledger writes and webhooks across instances
