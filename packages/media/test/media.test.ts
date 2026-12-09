@@ -82,7 +82,7 @@ const config = defineConfig({
   media: { gate: { block: ['knownBad'], hold: ['needsReview'], onError: 'hold', release: 'approve' } },
 });
 
-function setup(gate?: typeof config.media) {
+async function setup(gate?: typeof config.media) {
   const effects: string[] = [];
   const ts = createTrustSafety({
     config: { ...config, hma: { url: hmaUrl }, media: gate ?? config.media },
@@ -98,7 +98,7 @@ function setup(gate?: typeof config.media) {
     },
     storage: memoryStorage(),
     coop: { submitItems: async () => ({}), submitReport: async () => ({}), submitAppeal: async () => ({}) },
-    outbox: { autoStart: false },
+    outbox: { intervalMs: false },
     log: { info() {}, warn() {}, error() {} },
     load: { user: () => ({ name: 'u' }), photo: (id) => ({ image: `http://app.test/m/${id}.png`, owner: 'u1' }) },
     canReport: () => true,
@@ -109,12 +109,13 @@ function setup(gate?: typeof config.media) {
     },
     media: hmaMedia({ read: (ref) => Buffer.from(`bytes-of-${ref.id}`) }),
   });
+  await ts.ready();
   return { ts, effects };
 }
 
 describe('media gate', () => {
   it('looks up only the gate banks, never every tenant', async () => {
-    const { ts } = setup();
+    const { ts } = await setup();
     lookups.length = 0;
     await ts.media.check({ bytes: Buffer.from('nothing') });
     expect(lookups).toEqual(['KNOWN_BAD,NEEDS_REVIEW']);
@@ -122,7 +123,7 @@ describe('media gate', () => {
   });
 
   it('block wins over hold; no match allows', async () => {
-    const { ts } = setup();
+    const { ts } = await setup();
     expect(await ts.media.check({ bytes: Buffer.from('KNOWN_BAD image') })).toMatchObject({ verdict: 'block', banks: ['knownBad'] });
     expect(await ts.media.check({ bytes: Buffer.from('NEEDS_REVIEW image') })).toMatchObject({ verdict: 'hold', banks: ['needsReview'] });
     expect(await ts.media.check({ bytes: Buffer.from('benign') })).toMatchObject({ verdict: 'allow', banks: [] });
@@ -132,12 +133,12 @@ describe('media gate', () => {
   it('applies onError when HMA fails (default hold, configurable)', async () => {
     down = true;
     try {
-      const held = await setup().ts.media.check({ bytes: Buffer.from('x') });
+      const held = await (await setup()).ts.media.check({ bytes: Buffer.from('x') });
       expect(held).toMatchObject({ verdict: 'hold' });
       expect(held.error).toMatch(/503/);
-      const open = await setup({ gate: { block: ['knownBad'], onError: 'allow' } }).ts.media.check({ bytes: Buffer.from('x') });
+      const open = await (await setup({ gate: { block: ['knownBad'], onError: 'allow' } })).ts.media.check({ bytes: Buffer.from('x') });
       expect(open.verdict).toBe('allow');
-      const closed = await setup({ gate: { block: ['knownBad'], onError: 'block' } }).ts.media.check({ bytes: Buffer.from('x') });
+      const closed = await (await setup({ gate: { block: ['knownBad'], onError: 'block' } })).ts.media.check({ bytes: Buffer.from('x') });
       expect(closed.verdict).toBe('block');
     } finally {
       down = false;
@@ -145,12 +146,12 @@ describe('media gate', () => {
   });
 
   it('allows media with no usable hash (HMA 400 invalid signal): nothing can match it, and it is not an outage', async () => {
-    const { ts } = setup();
+    const { ts } = await setup();
     const ref = ts.ref('photo', 'ph_flat');
     const result = await ts.media.check({ bytes: Buffer.from('FLAT grey square'), ref });
     expect(result).toMatchObject({ verdict: 'allow', banks: [], unhashable: true });
     expect(result.error).toBeUndefined();
-    expect(ts.status(ref).state).toBe('published');
+    expect((await ts.status(ref)).state).toBe('published');
   });
 
   it('still applies onError to other 4xx answers from HMA', async () => {
@@ -158,7 +159,7 @@ describe('media gate', () => {
     const realFetch = globalThis.fetch;
     globalThis.fetch = (async () => new Response('Missing multipart/form-data file upload', { status: 400 })) as typeof fetch;
     try {
-      expect(await setup().ts.media.check({ bytes: Buffer.from('x') })).toMatchObject({ verdict: 'hold', error: expect.stringMatching(/400/) });
+      expect(await (await setup()).ts.media.check({ bytes: Buffer.from('x') })).toMatchObject({ verdict: 'hold', error: expect.stringMatching(/400/) });
     } finally {
       globalThis.fetch = realFetch;
     }
@@ -170,48 +171,48 @@ describe('media gate', () => {
 
   it('allows without a lookup when no gate is configured', async () => {
     lookups.length = 0;
-    expect((await setup({}).ts.media.check({ bytes: Buffer.from('KNOWN_BAD') })).verdict).toBe('allow');
+    expect((await (await setup({})).ts.media.check({ bytes: Buffer.from('KNOWN_BAD') })).verdict).toBe('allow');
     expect(lookups).toEqual([]);
   });
 
   it('records holds in the ledger until a moderator dismisses them', async () => {
-    const { ts, effects } = setup();
+    const { ts, effects } = await setup();
     const ref = ts.ref('photo', 'ph_9');
     await ts.media.check({ bytes: Buffer.from('NEEDS_REVIEW x'), ref });
-    expect(ts.status(ref).state).toBe('held');
+    expect((await ts.status(ref)).state).toBe('held');
     await deliver(ts as never, JSON.stringify({ id: 'ph_9', typeId: 'T_photo', data: {} }));
-    expect(ts.status(ref).state).toBe('published');
+    expect((await ts.status(ref)).state).toBe('published');
     expect(effects).toEqual(['approve ph_9']);
   });
 
   it('tells the owner about a hold or block, once', async () => {
-    const { ts } = setup();
+    const { ts } = await setup();
     await ts.media.check({ bytes: Buffer.from('KNOWN_BAD x'), ref: ts.ref('photo', 'ph_7') });
     await ts.media.check({ bytes: Buffer.from('NEEDS_REVIEW x'), ref: ts.ref('photo', 'ph_6') });
     await ts.media.check({ bytes: Buffer.from('benign'), ref: ts.ref('photo', 'ph_5') });
-    expect(ts.inbox(ts.ref('user', 'u1')).list().map((n) => [n.kind, n.ref, n.message])).toEqual([
+    expect((await ts.inbox(ts.ref('user', 'u1')).list()).map((n) => [n.kind, n.ref, n.message])).toEqual([
       ['gate:hold', 'photo:ph_6', 'We are reviewing your photo; until then only you can see it.'],
       ['gate:block', 'photo:ph_7', 'We did not publish your photo: it matches content that is not allowed.'],
     ]);
-    expect(ts.enforcementsFor(ts.ref('user', 'u1')).map((e) => [e.ref, e.label, e.canAppeal])).toEqual([
+    expect((await ts.enforcementsFor(ts.ref('user', 'u1'))).map((e) => [e.ref, e.label, e.canAppeal])).toEqual([
       ['photo:ph_6', 'Held for review on upload', false],
       ['photo:ph_7', 'Blocked on upload', false],
     ]);
   });
 
   it('a moderator action replaces a gate block', async () => {
-    const { ts } = setup();
+    const { ts } = await setup();
     const ref = ts.ref('photo', 'ph_8');
     await ts.media.check({ bytes: Buffer.from('KNOWN_BAD x'), ref });
-    expect(ts.status(ref).state).toBe('blocked');
+    expect((await ts.status(ref)).state).toBe('blocked');
     await deliver(ts as never, actionBody({ effect: 'remove', item: { id: 'ph_8', typeId: 'T_photo' }, moderator: true }));
-    expect(ts.status(ref).state).toBe('removed');
+    expect((await ts.status(ref)).state).toBe('removed');
   });
 });
 
 describe('bank effects', () => {
   it('ban adds the image to the bank via read(), then removes', async () => {
-    const { ts, effects } = setup();
+    const { ts, effects } = await setup();
     added.length = 0;
     const res = await deliver(ts as never, actionBody({ effect: 'ban', item: { id: 'ph_1', typeId: 'T_photo' }, moderator: true }));
     expect(res.body.outcome).toBe('applied ban; banked in knownBad');
@@ -220,11 +221,11 @@ describe('bank effects', () => {
   });
 
   it('an accepted appeal removes the banked image from HMA', async () => {
-    const { ts, effects } = setup();
+    const { ts, effects } = await setup();
     added.length = 0;
     deleted.length = 0;
     await deliver(ts as never, actionBody({ effect: 'ban', item: { id: 'ph_3', typeId: 'T_photo' }, moderator: true }));
-    const enf = ts.enforcementsFor(ts.ref('user', 'u1')).find((e) => e.ref === 'photo:ph_3')!;
+    const enf = (await ts.enforcementsFor(ts.ref('user', 'u1'))).find((e) => e.ref === 'photo:ph_3')!;
     const appeal = await ts.appeal({ user: ts.ref('user', 'u1'), enforcementId: enf.id, reason: 'mine' });
     const res = await deliver(ts as never, JSON.stringify({ appealDecision: 'ACCEPT', appealId: appeal.id, item: { id: 'ph_3', typeId: 'T_photo' }, custom: {} }));
     expect(res.body.outcome).toBe('appeal accepted; reversed; removed from knownBad');
@@ -233,7 +234,7 @@ describe('bank effects', () => {
   });
 
   it('a failed add-to-bank answers 500 so Coop retries', async () => {
-    const { ts, effects } = setup();
+    const { ts, effects } = await setup();
     down = true;
     try {
       const res = await deliver(ts as never, actionBody({ effect: 'ban', item: { id: 'ph_2', typeId: 'T_photo' }, moderator: true }));

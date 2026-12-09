@@ -76,16 +76,16 @@ export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
 
   api.get(
     '/me',
-    authed((user, _req, res) => res.json(ts.me(user))),
+    authed(async (user, _req, res) => res.json(await ts.me(user))),
   );
 
   api.get(
     '/me/reports',
-    authed((user, _req, res) => res.json({ reports: ts.reportsBy(user) })),
+    authed(async (user, _req, res) => res.json({ reports: await ts.reportsBy(user) })),
   );
   api.get(
     '/me/notifications',
-    authed((user, req, res) => res.json({ notifications: ts.inbox(user).list(Number(req.query.limit) || undefined), unread: ts.inbox(user).unreadCount() })),
+    authed(async (user, req, res) => res.json({ notifications: await ts.inbox(user).list(Number(req.query.limit) || undefined), unread: await ts.inbox(user).unreadCount() })),
   );
   api.post(
     '/me/notifications/read',
@@ -96,7 +96,7 @@ export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
   );
   api.get(
     '/me/enforcements',
-    authed((user, _req, res) => res.json({ enforcements: ts.enforcementsFor(user) })),
+    authed(async (user, _req, res) => res.json({ enforcements: await ts.enforcementsFor(user) })),
   );
 
   api.post(
@@ -105,7 +105,7 @@ export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
       const target = typeof req.body?.target === 'string' ? ts.parseRef(req.body.target) : null;
       if (!target) throw new TsError('invalid', 'Unknown report target');
       const report = await ts.report({ reporter: user, target, policy: String(req.body.policy ?? ''), details: String(req.body.details ?? '') });
-      res.status(201).json({ report: ts.reportsBy(user).find((r) => r.id === report.id) });
+      res.status(201).json({ report: (await ts.reportsBy(user)).find((r) => r.id === report.id) });
     }),
   );
 
@@ -128,7 +128,7 @@ export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
         res.status(404).json({ error: 'Unknown item' });
         return;
       }
-      const status = ts.status(ref);
+      const status = await ts.status(ref);
       res.json(access === 'owner' ? { ...status, owner: true } : { ref: status.ref, state: status.state, owner: false });
     }),
   );
@@ -154,7 +154,7 @@ export function requireActive(ts: AnyTrustSafety, opts: RequireActiveOptions): R
     (async () => {
       if (except.some((p) => (typeof p === 'string' ? req.path.startsWith(p) : p.test(req.path)))) return next();
       const user = await opts.getUser(req);
-      if (!user || ts.isActive(ts.ref(ts.userEntity, user.id))) return next();
+      if (!user || (await ts.isActive(ts.ref(ts.userEntity, user.id)))) return next();
       if (opts.onBlocked) return opts.onBlocked(req, res);
       res.status(403).type('text').send('Your account is suspended.');
     })().catch(next);
