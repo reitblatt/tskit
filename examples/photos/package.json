@@ -17,6 +17,7 @@
   "dependencies": {
     "@tskit/core": "workspace:*",
     "@tskit/express": "workspace:*",
+    "@tskit/kysely": "workspace:*",
     "@tskit/media": "workspace:*",
     "@tskit/ui": "workspace:*",
     "express": "^5.3.0",

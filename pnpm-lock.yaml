@@ -35,6 +35,9 @@ importers:
       '@tskit/express':
         specifier: workspace:*
         version: link:../../packages/express
+      '@tskit/kysely':
+        specifier: workspace:*
+        version: link:../../packages/kysely
       '@tskit/ui':
         specifier: workspace:*
         version: link:../../packages/ui
@@ -66,6 +69,9 @@ importers:
       '@tskit/express':
         specifier: workspace:*
         version: link:../../packages/express
+      '@tskit/kysely':
+        specifier: workspace:*
+        version: link:../../packages/kysely
       '@tskit/media':
         specifier: workspace:*
         version: link:../../packages/media

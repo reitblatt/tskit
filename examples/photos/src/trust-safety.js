@@ -4,7 +4,8 @@
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createTrustSafety, sqliteStorage } from '@tskit/core';
+import { createTrustSafety } from '@tskit/core';
+import { kyselyStorage } from '@tskit/kysely';
 import { hmaMedia } from '@tskit/media';
 
 import config from '../tskit.config.js';
@@ -14,33 +15,38 @@ const EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'imag
 export const extOf = (mime) => EXT[mime] ?? 'bin';
 
 export function makeTrustSafety({ db, media, signer }) {
-  const getUser = db.prepare('SELECT * FROM users WHERE id = ?');
-  const getPhoto = db.prepare('SELECT * FROM photos WHERE id = ?');
+  // Hooks get the transaction the library runs in as { tx }: on SQLite it holds the only
+  // connection, so a query on `db` would wait for it.
+  const byId = (tx, table, id) => (tx ?? db).selectFrom(table).selectAll().where('id', '=', id).executeTakeFirst();
   // Effects are idempotent status transitions; anything else (e.g. a blocked or deleted photo) stays put.
-  const move = (to, from) => {
-    const stmt = db.prepare(`UPDATE photos SET status = ?, updated_at = ? WHERE id = ? AND status IN (${from.map(() => '?').join(', ')})`);
-    return ({ ref }) => stmt.run(to, now(), ref.id, ...from);
-  };
-  const setUser = (status) => ({ ref }) => db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, ref.id);
+  const move =
+    (to, from) =>
+    ({ ref }) =>
+      db.updateTable('photos').set({ status: to, updated_at: now() }).where('id', '=', ref.id).where('status', 'in', from).execute();
+  const setUser =
+    (status) =>
+    ({ ref }) =>
+      db.updateTable('users').set({ status }).where('id', '=', ref.id).execute();
 
   return createTrustSafety({
     config,
     configDir: join(dirname(fileURLToPath(import.meta.url)), '..'),
-    storage: sqliteStorage(db),
+    storage: kyselyStorage(db),
     load: {
-      user: (id) => {
-        const u = getUser.get(id);
+      user: async (id, { tx }) => {
+        const u = await byId(tx, 'users', id);
         return u && { name: u.username, joinedAt: u.created_at };
       },
-      photo: (id) => {
-        const p = getPhoto.get(id);
+      photo: async (id, { tx }) => {
+        const p = await byId(tx, 'photos', id);
         return p && { image: extOf(p.mime), caption: p.caption, owner: p.owner_id, uploadedAt: p.created_at, deleted: p.status === 'deleted' };
       },
     },
     // Coop, HMA and moderators fetch images unauthenticated; held and blocked ones must not be public.
     mediaUrl: (ref, field, ext) => signer.url(ref.id, ext),
-    media: hmaMedia({ read: (ref) => media.read(getPhoto.get(ref.id).file) }),
-    canReport: ({ target }) => target.entity !== 'photo' || getPhoto.get(target.id)?.status === 'published',
+    // Called when a `bank:` action banks a photo, outside any transaction on SQLite.
+    media: hmaMedia({ read: async (ref) => media.read((await byId(undefined, 'photos', ref.id)).file) }),
+    canReport: async ({ target }, { tx }) => target.entity !== 'photo' || (await byId(tx, 'photos', target.id))?.status === 'published',
     effects: {
       hold: move('held', ['published']),
       approve: move('published', ['held', 'removed', 'blocked']),
