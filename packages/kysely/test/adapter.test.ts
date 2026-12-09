@@ -329,6 +329,18 @@ describe.each(factories)('storage on %s', (name, make) => {
       await sql`INSERT INTO app_log (msg) VALUES ('hook')`.execute(scoped.handle as AnyDb);
       scoped.end();
       await expect(sql`INSERT INTO app_log (msg) VALUES ('late')`.execute(scoped.handle as AnyDb)).rejects.toThrow("tskit's transaction has ended");
+      // A library call joined to it while it was live (a hook's ts.<method>(…, { tx }) still running) is refused too.
+      const second = storage.scopeHandle!(t.handle);
+      await expect(
+        storage.transaction(
+          async (j) => {
+            second.end();
+            await j.enqueueItem('post:late', 1);
+          },
+          { join: second.handle },
+        ),
+      ).rejects.toThrow("tskit's transaction has ended");
+      expect(await t.get('items', 'post:late')).toBeUndefined();
       await sql`INSERT INTO app_log (msg) VALUES ('library')`.execute(t.handle as AnyDb);
     });
     expect((await sql<{ msg: string }>`SELECT msg FROM app_log`.execute(db!)).rows.map((r) => r.msg)).toEqual(['hook', 'library']);

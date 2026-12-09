@@ -43,6 +43,8 @@ export function kyselyStorage<DB>(db: Kysely<DB>, opts: KyselyStorageOptions = {
     throw new Error('tskit needs a Postgres pool: the dispatch transaction and effects need separate connections');
   }
   const handles = new WeakSet<object>();
+  /** Handles whose transaction or hook call has ended: library SQL runs without plugins, so it checks here. */
+  const ended = new WeakSet<object>();
   const isolation = new WeakMap<object, string>();
   const raw = (text: string) => CompiledQuery.raw(text, []);
 
@@ -50,6 +52,7 @@ export function kyselyStorage<DB>(db: Kysely<DB>, opts: KyselyStorageOptions = {
     dialect,
     multipleConnections: dialect === 'postgres',
     async query(text, params, o = {}) {
+      if (o.tx && ended.has(o.tx)) throw new Error(ENDED_MESSAGE);
       const result = await (o.tx ?? db).withoutPlugins().executeQuery(CompiledQuery.raw(text, params), { signal: o.signal });
       return result.rows as Record<string, unknown>[];
     },
@@ -73,6 +76,7 @@ export function kyselyStorage<DB>(db: Kysely<DB>, opts: KyselyStorageOptions = {
             throw e;
           } finally {
             state.ended = true;
+            ended.add(c);
             handles.delete(c);
           }
         },
@@ -103,6 +107,7 @@ export function kyselyStorage<DB>(db: Kysely<DB>, opts: KyselyStorageOptions = {
         handle: scoped,
         end: () => {
           state.ended = true;
+          ended.add(scoped);
           handles.delete(scoped);
         },
       };
@@ -112,6 +117,8 @@ export function kyselyStorage<DB>(db: Kysely<DB>, opts: KyselyStorageOptions = {
   return sqlStorage(executor, { tablePrefix: opts.tablePrefix, schema: opts.schema, lockNamespace: opts.lockNamespace, waitMs: opts.waitMs });
 }
 
+const ENDED_MESSAGE = "tskit's transaction has ended: this handle (a hook's { tx } or ctx.tx) can't be used after the hook's call returns or times out";
+
 /**
  * Refuses queries through a SQLite transaction handle after its transaction ended. Kysely runs
  * plugins when it compiles a query (builders, `sql` templates); a precompiled `executeQuery` skips them.
@@ -119,7 +126,7 @@ export function kyselyStorage<DB>(db: Kysely<DB>, opts: KyselyStorageOptions = {
 function endedGuard(state: { ended: boolean }): KyselyPlugin {
   return {
     transformQuery(args) {
-      if (state.ended) throw new Error("tskit's transaction has ended: this handle (a hook's { tx } or ctx.tx) can't be used after the hook's call returns or times out");
+      if (state.ended) throw new Error(ENDED_MESSAGE);
       return args.node;
     },
     transformResult: async (args) => args.result,
