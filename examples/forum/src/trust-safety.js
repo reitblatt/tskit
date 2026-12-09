@@ -10,6 +10,15 @@ import { kyselyStorage } from '@tskit/kysely';
 import config from '../tskit.config.js';
 import { now } from './db.js';
 
+/**
+ * The forum's one call site for "send this item to Coop once the write commits": every write path
+ * calls it inside its transaction. It uses tskit's built-in fallback (a row the poller drains). An
+ * app with a job queue swaps this body for its own job, e.g. pg-boss in the same transaction:
+ * `boss.send('tskit-sync', ref, { singletonKey: \`${ref.entity}:${ref.id}\`, db: fromKysely(tx) })`
+ * with a worker calling `ts.syncItem(ref)` (docs/design-storage.md §10 A).
+ */
+export const syncToCoop = (ts, tx, ref) => ts.enqueueSync(ref, { tx });
+
 export function makeTrustSafety({ db, appUrl }) {
   // Hooks get the transaction the library runs in as { tx }: query through it when it is set.
   const q = (tx) => tx ?? db;
@@ -27,7 +36,7 @@ export function makeTrustSafety({ db, appUrl }) {
         .set({ suspended_at: suspended ? (eb) => eb.fn.coalesce('suspended_at', eb.val(now())) : null })
         .where('id', '=', ref.id)
         .execute();
-      await ts.in(tx).submit(ref);
+      await syncToCoop(ts, tx, ref);
     });
 
   return createTrustSafety({

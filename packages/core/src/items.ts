@@ -33,7 +33,7 @@ export function coopDateTime(v: string): string | null {
 
 /**
  * Coop's BOOLEAN coercion: booleans, and 'true'/'1'/'false'/'0' in any case. Anything else ('no',
- * 'off') is sent as it is, for Coop to reject (the outbox parks the row), rather than guessed at.
+ * 'off') is sent as it is, for Coop to reject (the item's sync is rejected), rather than guessed at.
  */
 function coopBoolean(v: unknown): unknown {
   if (typeof v === 'boolean') return v;
@@ -48,7 +48,7 @@ const BLANK_IS_MISSING = new Set(['datetime', 'url', 'email', 'ip', 'image', 'vi
 
 /**
  * A field value in the form Coop stores it (server/services/itemProcessingService/fieldTypeHandlers.ts),
- * so what the outbox sent can be compared with item data Coop sends back. Undefined: Coop treats
+ * so what tskit sent can be compared with item data Coop sends back. Undefined: Coop treats
  * it as missing. Media stays a URL string here; Coop stores `{ url }`.
  */
 export function coopValue(f: ParsedField, v: unknown): unknown {
@@ -58,7 +58,7 @@ export function coopValue(f: ParsedField, v: unknown): unknown {
     case 'datetime':
       if (v instanceof Date) return v.toISOString();
       if (typeof v === 'number') return new Date(v).toISOString();
-      // An unparseable string is sent as it is: Coop rejects it and the outbox parks the row.
+      // An unparseable string is sent as it is: Coop rejects it and the item's sync is marked rejected.
       return coopDateTime(String(v)) ?? String(v);
     case 'boolean':
       return coopBoolean(v);

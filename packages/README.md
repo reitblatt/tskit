@@ -7,11 +7,12 @@ of what follows.
 
 | Package | What |
 | --- | --- |
-| `@tskit/core` | `defineConfig`, `createTrustSafety`: submit/report/appeal, webhooks, ledger, outbox, notifications |
+| `@tskit/core` | `defineConfig`, `createTrustSafety`: item sync, reports/appeals, webhooks, ledger, notifications, migrations |
+| `@tskit/kysely` | `kyselyStorage(db)` for Postgres and SQLite, `nodeSqlite` (`node:sqlite` for Kysely) |
 | `@tskit/express` | `tskitRouter` (webhook + JSON API + UI bundle), `requireActive` |
 | `@tskit/ui` | Web Components (`<ts-report-button>`, `<ts-my-reports>`, `<ts-notifications>`, `<ts-appeal-form>`, …) and SSR helpers |
 | `@tskit/media` | HMA upload gate, add-to-bank, signed media URLs |
-| `@tskit/cli` | `tskit sync`, `tskit doctor`, `tskit webhooks list/replay` |
+| `@tskit/cli` | `tskit sync`, `tskit doctor`, `tskit migrations sql`, `tskit migrate`, `tskit webhooks list/replay` |
 | `@tskit/testing` | `Moderator` (decide jobs via GraphQL or Coop's console), image fixtures, browser bootstrap |
 
 ## 1. Coop org and config
@@ -60,39 +61,70 @@ Gitignore `.tskit/`: the state file holds per-environment Coop ids.
 ## 2. Wire the app
 
 ```js
-import { createTrustSafety, sqliteStorage } from '@tskit/core';
+import { DatabaseSync } from 'node:sqlite';
+import { createTrustSafety } from '@tskit/core';
 import { tskitRouter } from '@tskit/express';
-import { reportButtonHtml, uiScript } from '@tskit/ui';
+import { kyselyStorage, nodeSqlite } from '@tskit/kysely';
+import { Kysely, SqliteDialect } from 'kysely';
 import config from './tskit.config.js';
+
+// Postgres works the same way: new Kysely({ dialect: new PostgresDialect({ pool }) }).
+const db = new Kysely({ dialect: new SqliteDialect({ database: nodeSqlite(new DatabaseSync('app.db')) }) });
+const byId = (tx, table, id) => (tx ?? db).selectFrom(table).selectAll().where('id', '=', id).executeTakeFirst();
 
 const ts = createTrustSafety({
   config,
-  storage: sqliteStorage(db), // your node:sqlite DatabaseSync; tskit adds tskit_* tables
+  storage: kyselyStorage(db),
+  // Loaders get the transaction tskit runs in as { tx }: query through it when it is set.
   load: {
-    user: (id) => db.prepare('SELECT username FROM users WHERE id = ?').get(id),
-    post: (id) => db.prepare('SELECT title, body, author_id AS author FROM posts WHERE id = ?').get(id),
+    user: async (id, { tx }) => {
+      const u = await byId(tx, 'users', id);
+      return u && { username: u.username };
+    },
+    post: async (id, { tx }) => {
+      const p = await byId(tx, 'posts', id);
+      return p && { title: p.title, body: p.body, author: p.author_id };
+    },
   },
   // Only what the reporter can see is reportable (required: hidden items mustn't be probeable).
-  canReport: ({ target }) => !db.prepare('SELECT hidden FROM posts WHERE id = ?').get(target.id)?.hidden,
+  canReport: async ({ target }, { tx }) => !(await byId(tx, 'posts', target.id))?.hidden,
   effects: {
-    remove: ({ ref }) => db.prepare('UPDATE posts SET hidden = 1 WHERE id = ?').run(ref.id),
-    restore: ({ ref }) => db.prepare('UPDATE posts SET hidden = 0 WHERE id = ?').run(ref.id),
+    remove: ({ ref }) => db.updateTable('posts').set({ hidden: 1 }).where('id', '=', ref.id).execute(),
+    restore: ({ ref }) => db.updateTable('posts').set({ hidden: 0 }).where('id', '=', ref.id).execute(),
   },
 });
 
 // Before any body parser: Coop's webhook needs the raw body.
 app.use(tskitRouter(ts, { getUser: (req) => req.user && { id: req.user.id } }));
+await ts.ready(); // fails fast if the tskit_* tables are missing (step 3)
 
-// Send content to Coop when it is created, edited or deleted. submit() is synchronous: call it
-// inside the transaction that writes the post, and it commits or rolls back with it (and throws,
-// rolling it back, if the item can't be sent). Keep such transactions free of `await`.
-app.post('/posts', (req, res) => {
-  tx(db, () => { // BEGIN … COMMIT (ROLLBACK on throw), as in examples/forum/src/db.js
-    /* insert the post */
-    ts.submit(ts.ref('post', post.id));
+// Send content to Coop when it is created, edited or deleted: enqueueSync in the transaction that
+// writes it commits or rolls back with it, and tskit's poller sends it within about a second.
+app.post('/posts', async (req, res) => {
+  await db.transaction().execute(async (tx) => {
+    await tx.insertInto('posts').values(post).execute();
+    await ts.enqueueSync(ts.ref('post', post.id), { tx });
   });
   /* … */
 });
+
+// On shutdown: finish in-flight sends.
+process.once('SIGTERM', () => ts.close().finally(() => process.exit(0)));
+```
+
+An app with its own job queue sends a job instead of calling `enqueueSync`, and the job calls
+`await ts.syncItem(ref)` after the commit (`docs/design-storage.md` §10). In a serverless
+deployment set `delivery: { intervalMs: false }` and call `await ts.deliver()` from a cron.
+
+Notices to users go to tskit's inbox (`<ts-notifications>`) by default. To send them your own way,
+pass `notify: async (notice, { tx }) => …`: it runs in the decision's transaction, so a row
+written through `tx` commits with the decision.
+
+## 3. Tables
+
+```bash
+pnpm exec tskit migrations sql --dialect sqlite --out migrations/   # one .sql file per migration, for your migration tool
+pnpm exec tskit migrate --db app.db                                 # or apply them directly
 ```
 
 In your pages:
@@ -105,10 +137,10 @@ In your pages:
  <ts-appeal-form></ts-appeal-form>`
 ```
 
-## 3. Report → decision → effect
+## 4. Report → decision → effect
 
 1. A user clicks **Report**, picks a reason and sends it. The report goes to Coop's
-   review queue (through a retried outbox), and shows as "Under review" in `<ts-my-reports>`.
+   review queue (retried until Coop accepts it), and shows as "Under review" in `<ts-my-reports>`.
 2. A moderator opens the job in Coop's review console and picks **Remove content**.
 3. Coop calls `/tskit/webhook`. tskit verifies the signature, drops repeats, runs your
    `remove` effect, records the decision, tells the author (with an appeal link) and
@@ -116,7 +148,8 @@ In your pages:
 4. If the author appeals in `<ts-appeal-form>` and the moderator accepts, tskit runs
    `restore`.
 
-Check the setup with `pnpm exec tskit doctor --db <your sqlite file>`. In Playwright tests, decide jobs with
+Check the setup with `pnpm exec tskit doctor --db <your sqlite file or postgres URL>`; it also lists
+item syncs, reports and appeals Coop rejected or that keep failing. In Playwright tests, decide jobs with
 `@tskit/testing`:
 
 ```js

@@ -9,7 +9,7 @@ integration took before the library existed; `FINDINGS.md` ends with what the mi
 | --- | --- |
 | `tskit.config.js` | entities, policies, actions, banks (with seed images), rules, queues, strikes, upload gate |
 | `src/trust-safety.js` | how photos and users look to Coop, signed media URLs, and the effect of each decision on app data |
-| `src/server.js` | the app; `ts.media.check` in the upload route, `ts.submit` in the transaction of each signup/upload/delete, `tskitRouter`, `requireActive` |
+| `src/server.js` | the app; `ts.media.check` in the upload route, `ts.enqueueSync` in the transaction of each signup/upload/delete, `tskitRouter`, `requireActive` |
 | `src/db.js` | one Kysely instance on `.data/photos.sqlite` (`node:sqlite` through `nodeSqlite`, WAL); startup applies the tskit migrations and awaits `ts.ready()` |
 | `src/views.js` | pages, with `<ts-report-button>`, `<ts-appeal-form>` and `<ts-notifications>` from `@tskit/ui` |
 
@@ -70,7 +70,7 @@ The E2E suite makes moderator decisions by clicking in Coop's review console (`M
 1. The app stores the file and calls `ts.media.check`: a synchronous HMA lookup against this org's
    gate banks only. Known-bad bank -> **blocked**; needs-review bank -> **held** (only the uploader
    sees it); HMA down -> held; else **published**. A hold or block is recorded and the uploader notified.
-2. In the transaction that sets the photo's status, `ts.submit(ref, undefined, { tx })` queues it
+2. In the transaction that sets the photo's status, `ts.enqueueSync(ref, { tx })` queues it
    for Coop (blocked ones too, so Coop's rules add the strike). The HMA lookup runs before that
    transaction: on SQLite a transaction holds the only connection, so it must stay short.
 3. Coop rules (the same banks, caption terms) call back with Remove (+strike) or Hold (+review).

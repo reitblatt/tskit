@@ -6,7 +6,7 @@ import { requireActive, tskitRouter } from '@tskit/express';
 import express from 'express';
 
 import { createTables, DEFAULT_DATABASE_URL, ensureDatabase, newId, now, openDb } from './db.js';
-import { makeTrustSafety } from './trust-safety.js';
+import { makeTrustSafety, syncToCoop } from './trust-safety.js';
 import * as V from './views.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -89,7 +89,7 @@ app.post('/signup', async (req, res) => {
   const user = { id: newId('u'), username, password_hash: hashPassword(password), bio, created_at: now() };
   await db.transaction().execute(async (tx) => {
     await tx.insertInto('users').values(user).execute();
-    await ts.in(tx).submit(userRef(user.id));
+    await syncToCoop(ts, tx, userRef(user.id));
   });
   await startSession(res, user.id);
   res.redirect('/');
@@ -119,7 +119,7 @@ app.get('/', async (req, res) => {
   await res.page('Home', V.home({ user: req.user, active: await isActive(req.user), posts }));
 });
 
-// Every new, edited or deleted post/comment/user goes to Coop (ts.submit) in the same
+// Every new, edited or deleted post/comment/user is queued for Coop (syncToCoop) in the same
 // transaction as the write, so Coop's rules see it and moderators see the latest version.
 app.post('/posts', activeUser, async (req, res) => {
   const { title, body } = req.body;
@@ -127,7 +127,7 @@ app.post('/posts', activeUser, async (req, res) => {
   const post = { id: newId('p'), author_id: req.user.id, title: title.trim(), body: body.trim(), created_at: now() };
   await db.transaction().execute(async (tx) => {
     await tx.insertInto('posts').values(post).execute();
-    await ts.in(tx).submit(ts.ref('post', post.id));
+    await syncToCoop(ts, tx, ts.ref('post', post.id));
   });
   res.redirect(`/posts/${post.id}`);
 });
@@ -157,7 +157,7 @@ app.post('/posts/:id/edit', activeUser, async (req, res) => {
   if (!editable(post, req.user)) return notFound(res);
   await db.transaction().execute(async (tx) => {
     await tx.updateTable('posts').set({ title: req.body.title.trim(), body: req.body.body.trim(), edited_at: now() }).where('id', '=', post.id).execute();
-    await ts.in(tx).submit(ts.ref('post', post.id));
+    await syncToCoop(ts, tx, ts.ref('post', post.id));
   });
   res.redirect(`/posts/${post.id}`);
 });
@@ -166,7 +166,7 @@ app.post('/posts/:id/delete', requireUser, async (req, res) => {
   if (!post || post.author_id !== req.user.id) return notFound(res);
   await db.transaction().execute(async (tx) => {
     await tx.updateTable('posts').set({ deleted_at: now() }).where('id', '=', post.id).where('deleted_at', 'is', null).execute();
-    await ts.in(tx).submit(ts.ref('post', post.id));
+    await syncToCoop(ts, tx, ts.ref('post', post.id));
   });
   back(res, '/', 'Post deleted');
 });
@@ -178,7 +178,7 @@ app.post('/posts/:id/comments', activeUser, async (req, res) => {
   const c = { id: newId('c'), post_id: post.id, author_id: req.user.id, body: req.body.body.trim(), created_at: now() };
   await db.transaction().execute(async (tx) => {
     await tx.insertInto('comments').values(c).execute();
-    await ts.in(tx).submit(ts.ref('comment', c.id));
+    await syncToCoop(ts, tx, ts.ref('comment', c.id));
   });
   res.redirect(`/posts/${post.id}#${c.id}`);
 });
@@ -187,7 +187,7 @@ app.post('/comments/:id/delete', requireUser, async (req, res) => {
   if (!c || c.author_id !== req.user.id) return notFound(res);
   await db.transaction().execute(async (tx) => {
     await tx.updateTable('comments').set({ deleted_at: now() }).where('id', '=', c.id).where('deleted_at', 'is', null).execute();
-    await ts.in(tx).submit(ts.ref('comment', c.id));
+    await syncToCoop(ts, tx, ts.ref('comment', c.id));
   });
   back(res, `/posts/${c.post_id}`, 'Comment deleted');
 });
@@ -206,7 +206,7 @@ app.get('/account', requireUser, (req, res) => res.page('Account', V.accountPage
 
 // Introspection for the E2E tests (async Coop round-trips). Off by default.
 if (process.env.ENABLE_DEBUG_ROUTES === '1') {
-  app.get('/_debug/state', async (req, res) => res.json({ outbox: await ts.outbox.pending(), webhooks: await ts.webhookEvents(50) }));
+  app.get('/_debug/state', async (req, res) => res.json({ webhooks: await ts.webhookEvents(50) }));
 }
 
 app.use((err, req, res, _next) => {
@@ -214,4 +214,12 @@ app.use((err, req, res, _next) => {
   res.status(500).send('Internal error');
 });
 
-app.listen(PORT, () => console.log(`Forum listening on ${APP_URL} (Coop ${ts.config.coop.url}, org ${ts.state.orgName ?? ts.state.orgId})`));
+const server = app.listen(PORT, () => console.log(`Forum listening on ${APP_URL} (Coop ${ts.config.coop.url}, org ${ts.state.orgName ?? ts.state.orgId})`));
+
+// Finish in-flight sends to Coop before exiting; claims of sends cut short expire on their own.
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.once(signal, () => {
+    server.close();
+    ts.close().finally(() => process.exit(0));
+  });
+}

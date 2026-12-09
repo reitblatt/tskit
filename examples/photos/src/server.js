@@ -101,7 +101,7 @@ app.post('/signup', async (req, res) => {
   const user = { id: newId('u'), username, created_at: now() };
   await db.transaction().execute(async (tx) => {
     await tx.insertInto('users').values({ ...user, password_hash: hashPw(password) }).execute();
-    await ts.in(tx).submit(ts.ref('user', user.id));
+    await ts.enqueueSync(ts.ref('user', user.id), { tx });
   });
   login(res, user).redirect('/');
 });
@@ -144,7 +144,7 @@ app.post('/upload', needUser, active, upload.single('image'), async (req, res) =
   // Blocked uploads go to Coop too: its rules add the strike and keep the record.
   await db.transaction().execute(async (tx) => {
     await tx.updateTable('photos').set({ status, gate: JSON.stringify({ ...gate, matches: undefined }), updated_at: now() }).where('id', '=', id).execute();
-    await ts.submit(photoRef(id), undefined, { tx });
+    await ts.enqueueSync(photoRef(id), { tx });
   });
   res.redirect(`/me?msg=${encodeURIComponent(UPLOAD_MSG[status])}`);
 });
@@ -179,7 +179,7 @@ app.post('/p/:id/delete', needUser, async (req, res) => {
     if (p.file) media.delete(p.file);
     await db.transaction().execute(async (tx) => {
       await tx.updateTable('photos').set({ status: 'deleted', file: null, updated_at: now() }).where('id', '=', p.id).execute();
-      await ts.in(tx).submit(photoRef(p.id));
+      await ts.enqueueSync(photoRef(p.id), { tx });
     });
   }
   res.redirect('/me?msg=Deleted');
@@ -214,4 +214,12 @@ function sniffImage(b) {
   return null;
 }
 
-app.listen(PORT, () => console.log(`photos app on ${APP_URL} (Coop org ${ts.state.orgName ?? ts.state.orgId})`));
+const server = app.listen(PORT, () => console.log(`photos app on ${APP_URL} (Coop org ${ts.state.orgName ?? ts.state.orgId})`));
+
+// Finish in-flight sends to Coop before exiting; claims of sends cut short expire on their own.
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.once(signal, () => {
+    server.close();
+    ts.close().finally(() => process.exit(0));
+  });
+}

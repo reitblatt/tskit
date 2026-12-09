@@ -1,5 +1,5 @@
 // Two forum processes on one Postgres database: users act through :4101 while Coop's
-// webhooks go to :4100. The outbox, the ledger and notifications are shared through the
+// webhooks go to :4100. Pending syncs, reports, the ledger and notifications are shared through the
 // database, so either instance sends what the other enqueued and shows what it applied.
 import { expect, test } from '@playwright/test';
 

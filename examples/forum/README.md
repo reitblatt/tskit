@@ -15,7 +15,7 @@ packages in this repo:
 - **appeals** of removals/suspensions (`<ts-appeal-form>` on `/account`) go to
   Coop's appeals queue and the decision comes back (restore or uphold);
 - every new/edited/deleted post, comment and user is sent to Coop
-  (`ts.submit`), and a Coop **proactive rule** auto-removes posts/comments
+  (`syncToCoop` in `src/trust-safety.js`, one call site for every write path), and a Coop **proactive rule** auto-removes posts/comments
   containing a scam phrase.
 
 The Coop setup (item types, policies, actions, rule, queues, callbacks) is
@@ -49,7 +49,7 @@ cp .env.example .env   # fill in COOP_API_KEY and COOP_ADMIN_PASSWORD
 pnpm sync              # shows the plan
 pnpm sync --yes        # applies it
 pnpm exec tskit doctor --db postgres://postgres:postgres123@localhost:5432/tskit_forum
-                       # checks Coop, the key, the webhook endpoint, the outbox
+                       # checks Coop, the key, the webhook endpoint, pending syncs
 
 # 3. Run the forum on http://localhost:4100 (Coop's webhooks call this port).
 pnpm start
@@ -72,7 +72,7 @@ Needs `pnpm sync --yes` to have run once, and ports 4100 and 4101 free. The
 run resets the database `tskit_forum_e2e` (`scripts/reset-db.js` refuses names
 that don't start with `tskit_`). A second forum process on :4101 shares that
 database: one test posts, reports and appeals through it while Coop's webhooks
-go to :4100, so the two instances share the outbox and the ledger.
+go to :4100, so the two instances share pending syncs, reports and the ledger.
 
 **Use a Coop org dedicated to this example.** The suite changes shared state:
 the global setup calls `Moderator.resetQueues()`, which deletes every job in

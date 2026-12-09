@@ -184,7 +184,7 @@ This is the trade-off the app already made for its other side effects (search in
 Coop's `/report` and `/report/appeal` have no idempotency key (R7), and a report's status (`pending` → `submitted` → `resolved`) follows delivery. Their rows are their own delivery queue, with `payload` json (the snapshot built at report time, as in r5) and the delivery columns of §3.3:
 
 - `ts.report()` / `ts.appeal()` insert the row, due now, in one transaction (the app's with `{ tx }`). The poller, or `ts.deliver()` from cron, sends it, typically within `intervalMs`.
-- Record: `UPDATE … SET status = 'submitted', coop_report_id = … WHERE id = :id AND status = 'pending'`; `failed` when rejected (§3.1; a new report is then allowed); otherwise the poller's backoff.
+- Record: `UPDATE … SET status = 'submitted', coop_report_id = … WHERE id = :id AND status = 'pending'`; `failed` when rejected (§3.1; a new report is then allowed; emits `delivery.rejected { kind, id, error }`, as `item.rejected` does for items); otherwise the poller's backoff.
 - Duplicates in Coop happen only if a sender dies or times out after Coop accepted the request (R7, as in r5).
 
 Rejected alternatives: sending inline from `ts.report()` (a second row state, a pre-claim and fire-and-forget sends that a serverless runtime freezes, to save about a second); sending inline with no retry (a Coop outage loses reports); routing them through the app's queue (a second job type for every app, for a rare one-shot action whose status lives in library rows anyway).
@@ -208,7 +208,7 @@ ts.notify(user: EntityRef, n: Omit<Notice, 'user' | 'cause'>, opts?: { tx?: unkn
 - In a joined call (`ts.notify(…, { tx })`, `recordEnforcement(…, { tx })`, a gate notice in the caller's transaction) the library can't see the app's commit, so `ctx.joined` is true and `ctx.afterCommit` throws; a hook checks `ctx.joined` and falls back to `ctx.tx`. The error: "afterCommit is unavailable inside your transaction: use ctx.tx, or deliver after your own commit".
 - A hook that does I/O directly runs before commit and holds the `ref:` lock meanwhile; if the dispatch then fails, a redelivery (only with R1's prototype, or a `tskit webhooks replay`) calls it again. The docs say to enqueue through `ctx.tx` or use `afterCommit`.
 - `ts.notify()` and gate notices run in the caller's `tx` when given, else in a library transaction.
-- `inboxNotify()` (the default) keeps today's table, `ts.inbox()`, the `/me/notifications` routes, `<ts-notifications>` and `me().unread`. With `notify: false` or a custom hook, those routes answer 404 and the element renders nothing.
+- `inboxNotify()` (the default) keeps today's table, `ts.inbox()`, the `/me/notifications` routes, `<ts-notifications>` and `me().unread`. With `notify: false` or a custom hook, those routes answer 404 and the element renders nothing. `ts.hasInbox` says which, for adapters and pages.
 
 ## 6. Ledger writes and webhooks across instances
 
@@ -285,7 +285,7 @@ Degradations, documented in design.md R3 and not worked around:
 - **No row, or `sent_version` NULL** (an item synced before `items` existed; a row `enqueueSync` or a backfill created that hasn't been sent; a `gone` or failed first sync): the Ignore is treated as current, and the ordering guard reads the item as never submitted (`sent_seq` 0), as r5 did for an item with no sent rows.
 - **A version is dated by its send, not its write.** r5 assigned `seq` in the app's transaction; now `sent_seq` and `sent_version` change only when a sync runs. Between an edit and its sync (a queue backlog, hours of retries during an outage) an Ignore about the old version matches `sent_version` and is a full dismiss: it also resolves reports and lifts holds placed against the edited content, which Coop hasn't seen yet.
 
-design.md's R3 row lists these five and drops the two exceptions revision 6 removes (parked-after-retries rows, the effect mark leaking into timers). Removed from `r3/`: `sentRows`, `isVersion`'s history walk, `by_effect` and the effect mark (`runAsEffect`/`isEffect`). Added: `versionHash` and `unversioned` (~10 lines). R3 code goes from ~195 to ~175 lines. R3-only columns to drop later: `items.sent_version`, `items.sent_seq`, `enforcements.event_hashes`, `seq`, `reversed_seq`; `webhook_events.hash`.
+design.md's R3 row lists these five and drops the two exceptions revision 6 removes (parked-after-retries rows, the effect mark leaking into timers). Removed from `r3/`: `sentRows`, `isVersion`'s history walk, `by_effect` and the effect mark (`runAsEffect`/`isEffect`). Added: `versionHash` and `unversioned` (~10 lines). R3 code (`wc -l packages/core/src/r3/*.ts`) goes from 223 lines in the parked implementation to 205. R3-only columns to drop later: `items.sent_version`, `items.sent_seq`, `enforcements.event_hashes`, `seq`, `reversed_seq`; `webhook_events.hash`.
 
 ## 9. Framework adapters
 
