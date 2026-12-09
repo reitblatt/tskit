@@ -238,7 +238,7 @@ Identity works like Clerk's "bring your own auth" mode: the middleware takes `ge
 
 ### 3.6 Storage
 
-> Superseded by [Design revision: storage](design-storage.md): async adapters (Kysely first, `node:sqlite` through Kysely), `ts.submit(ref, data, { tx })` in the app's own transaction, and an outbox and webhook handling that are correct across instances. The synchronous contract below describes the prototype.
+> Superseded by [Design revision: storage and integration](design-storage.md) (revision 6): async adapters (Kysely first, `node:sqlite` through Kysely); items reach Coop through `ts.syncItem(ref)` called from the app's own queue or outbox, or through the built-in `ts.enqueueSync(ref, { tx })` fallback, instead of a library outbox; reports and appeals carry their own delivery state; notifications go through an app `notify` hook (the inbox is optional); webhook handling is correct across instances. The synchronous contract below describes the prototype.
 
 The library owns its tables through an adapter interface:
 
