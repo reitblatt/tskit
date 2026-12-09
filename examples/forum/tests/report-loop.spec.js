@@ -21,10 +21,14 @@ test('reported post is removed by a moderator; author and reporter are notified'
 
   // Moderator: the job shows up in Coop with the report details.
   const page = await consolePage(browser);
-  await mod.open(page, { entity: 'post', id: postId });
+  // The console looks the reporter up when the job opens: reopen until Coop has the reporter's
+  // user item (synced at signup through the queue, then processed by Coop's item worker).
+  await expect(async () => {
+    await mod.open(page, { entity: 'post', id: postId });
+    await expect(page.getByText(`User: ${reporter.username}`)).toBeVisible({ timeout: 2000 });
+  }).toPass({ timeout: 30_000 });
   await expect(page.getByText(title).first()).toBeVisible();
   await expect(page.getByText('Obvious advertising')).toBeVisible();
-  await expect(page.getByText(`User: ${reporter.username}`)).toBeVisible();
   await mod.submitInConsole(page, { decision: 'Remove content', policy: 'Spam', reason: 'Commercial spam' });
 
   // Webhook -> the post disappears for everyone else...

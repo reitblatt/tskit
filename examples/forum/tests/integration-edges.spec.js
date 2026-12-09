@@ -122,14 +122,18 @@ test('author edits a reported post: moderator reviews the reported version; remo
   await expect(author.page.getByTestId('post-body')).toHaveText(edited);
 
   const page = await consolePage(browser);
-  await mod.open(page, post);
-  // Coop's job keeps the snapshot sent with the report.
-  await expect(page.getByText(original).first()).toBeVisible();
-  // ...while "Additional Items From This User" shows the latest version we
-  // re-submitted via /items/async, so the reviewer can see both.
-  const text = await page.locator('body').innerText();
-  expect(text.indexOf('Reported Post')).toBeLessThan(text.indexOf(original));
-  expect(text.indexOf('Additional Items From This User')).toBeLessThan(text.indexOf(edited));
+  // The edit reaches Coop asynchronously (queue, then Coop's item worker): reopen until it shows.
+  await expect(async () => {
+    await mod.open(page, post);
+    // Coop's job keeps the snapshot sent with the report...
+    await expect(page.getByText(original).first()).toBeVisible({ timeout: 2000 });
+    // ...while "Additional Items From This User" shows the latest version we
+    // re-submitted via /items/async, so the reviewer can see both.
+    const text = await page.locator('body').innerText();
+    expect(text.indexOf('Reported Post')).toBeLessThan(text.indexOf(original));
+    expect(text.indexOf('Additional Items From This User')).toBeGreaterThan(-1);
+    expect(text.indexOf('Additional Items From This User')).toBeLessThan(text.indexOf(edited));
+  }).toPass({ timeout: 30_000 });
   await mod.submitInConsole(page, { decision: 'Remove content', policy: 'Other', reason: 'Phishing attempt' });
 
   await expectNotification(reporter.page, 'took action');
