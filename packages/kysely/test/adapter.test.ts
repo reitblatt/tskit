@@ -320,6 +320,22 @@ describe.each(factories)('storage on %s', (name, make) => {
     expect((await sql<{ msg: string }>`SELECT msg FROM app_log`.execute(db!)).rows.map((r) => r.msg)).toEqual(['inside', 'app']);
   });
 
+  it.runIf(name === 'sqlite')('a scoped handle is refused once ended, while its transaction carries on', async () => {
+    const { storage, db } = await make();
+    await sql`CREATE TABLE app_log (msg text)`.execute(db!);
+    await storage.transaction(async (t) => {
+      const scoped = storage.scopeHandle!(t.handle);
+      expect(scoped.handle).not.toBe(t.handle);
+      await sql`INSERT INTO app_log (msg) VALUES ('hook')`.execute(scoped.handle as AnyDb);
+      scoped.end();
+      await expect(sql`INSERT INTO app_log (msg) VALUES ('late')`.execute(scoped.handle as AnyDb)).rejects.toThrow("tskit's transaction has ended");
+      await sql`INSERT INTO app_log (msg) VALUES ('library')`.execute(t.handle as AnyDb);
+    });
+    expect((await sql<{ msg: string }>`SELECT msg FROM app_log`.execute(db!)).rows.map((r) => r.msg)).toEqual(['hook', 'library']);
+    // An app's own transaction is passed through unscoped.
+    await db!.transaction().execute(async (tx) => expect(storage.scopeHandle!(tx).handle).toBe(tx));
+  });
+
   describe.runIf(isPg)('locks', () => {
     it('excludes, times out without leaving a setting behind, and keeps kinds apart', async () => {
       const { storage } = await make();

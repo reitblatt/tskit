@@ -26,8 +26,8 @@ function failingAfterNotice(storage: Storage, fail: { on: boolean }): Storage {
 }
 
 describe.each(storageFactories.filter(([name]) => name !== 'memory'))('notify hook on %s', (_name, make) => {
-  async function setup(hook: NotifyHook | false, wrapStorage: (s: Storage) => Storage = (s) => s) {
-    const { storage, db } = await make();
+  async function setup(hook: NotifyHook | false, wrapStorage: (s: Storage) => Storage = (s) => s, waitMs?: number) {
+    const { storage, db } = await make({ waitMs });
     await sql`CREATE TABLE app_outbox (msg text)`.execute(db!);
     const app = await makeApp({ storage: wrapStorage(storage), overrides: { notify: hook } });
     const rows = async () => (await sql<{ msg: string }>`SELECT msg FROM app_outbox`.execute(db!)).rows.map((r) => r.msg);
@@ -69,6 +69,44 @@ describe.each(storageFactories.filter(([name]) => name !== 'memory'))('notify ho
     expect(await app.rows()).toEqual([]);
     expect(ran).toEqual([]);
     expect(failed).toMatchObject([{ cause: 'decision', kind: 'remove', user: { id: 'u_author' } }]);
+  });
+
+  it.runIf(_name === 'sqlite')("a hook that timed out can't write through ctx.tx while the decision's transaction carries on", async () => {
+    let attempted!: () => void;
+    const lateAttempted = new Promise<void>((r) => (attempted = r));
+    let late: Promise<unknown> | undefined;
+    const app = await setup(
+      async (n, ctx) => {
+        await new Promise((r) => setTimeout(r, 100));
+        // Past its 50 ms bound: the savepoint has rolled back, the transaction is still open.
+        late = enqueue(n, ctx);
+        attempted();
+        await late;
+      },
+      // The decision's transaction waits, after the notice, until the late write was tried.
+      (s) => ({
+        ...s,
+        transaction: (fn, o) =>
+          s.transaction(
+            (t) =>
+              fn({
+                ...t,
+                find: (async (table: string, ...rest: unknown[]) => {
+                  if (table === 'reports') await lateAttempted;
+                  return (t.find as (...a: unknown[]) => unknown)(table, ...rest);
+                }) as StorageTx['find'],
+              }),
+            o,
+          ),
+      }),
+      50,
+    );
+    const failed: string[] = [];
+    app.ts.on('notify.failed', (e) => void failed.push(String((e.error as Error).message)));
+    expect((await deliver(app.ts, actionBody({ effect: 'remove', item: post, moderator: true }))).body.outcome).toBe('applied remove');
+    await expect(late).rejects.toThrow("tskit's transaction has ended");
+    expect(await app.rows()).toEqual([]);
+    expect(failed).toEqual([expect.stringContaining('hook notify did not finish')]);
   });
 
   it('afterCommit runs once, after the commit', async () => {

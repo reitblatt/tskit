@@ -198,6 +198,11 @@ export interface Storage<Tx = unknown> extends StorageOps {
   /** Bound on waits for the connection and on hooks inside transactions (single connection). Default 5000. */
   readonly waitMs: number;
   /**
+   * A handle for one hook call on `handle`, refused once `end()` runs: a hook that timed out can't
+   * write into the transaction after the library moved on. Undefined: the handle is passed as is.
+   */
+  scopeHandle?(handle: unknown): { handle: unknown; end(): void };
+  /**
    * Runs `fn` in a new library transaction (Postgres: READ COMMITTED, 3 attempts on 40001/40P01
    * unless `retry: false`, so `fn` must only touch the database; SQLite: BEGIN IMMEDIATE). With
    * `join` (an app transaction handle), it runs `fn` inside that transaction once. A `join` that

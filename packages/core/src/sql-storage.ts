@@ -31,6 +31,8 @@ export interface SqlExecutor<Tx = unknown> {
   isolationOf?(tx: Tx): Promise<string>;
   /** Postgres 40001, 40P01. */
   isRetryable(e: unknown): boolean;
+  /** `Storage.scopeHandle`, for handles of transactions this executor created. */
+  scopeHandle?(handle: Tx): { handle: Tx; end(): void };
 }
 
 export interface SqlStorageOptions {
@@ -298,6 +300,7 @@ export function sqlStorage<Tx>(ex: SqlExecutor<Tx>, opts: SqlStorageOptions = {}
     dialect,
     multipleConnections: ex.multipleConnections,
     waitMs,
+    ...(ex.scopeHandle ? { scopeHandle: (h: unknown) => ex.scopeHandle!(h as Tx) } : {}),
     ...ops(undefined),
     async transaction<R>(fn: (tx: StorageTx) => Promise<R>, o: { join?: Tx; retry?: boolean; isolation?: readonly IsolationLevel[] } = {}) {
       if (o.join !== undefined) {

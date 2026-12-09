@@ -93,6 +93,20 @@ export function kyselyStorage<DB>(db: Kysely<DB>, opts: KyselyStorageOptions = {
           },
         }
       : {}),
+    // SQLite, library transactions only: an app's own transaction handle stays the app's.
+    scopeHandle(h) {
+      if (dialect !== 'sqlite' || !handles.has(h)) return { handle: h, end: () => {} };
+      const state = { ended: false };
+      const scoped = h.withPlugin(endedGuard(state)) as Kysely<DB>;
+      handles.add(scoped);
+      return {
+        handle: scoped,
+        end: () => {
+          state.ended = true;
+          handles.delete(scoped);
+        },
+      };
+    },
     isRetryable: (e) => ['40001', '40P01'].includes(String((e as { code?: unknown } | null)?.code)),
   };
   return sqlStorage(executor, { tablePrefix: opts.tablePrefix, schema: opts.schema, lockNamespace: opts.lockNamespace, waitMs: opts.waitMs });

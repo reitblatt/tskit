@@ -395,10 +395,13 @@ export class TrustSafety<M = undefined> {
 
   /** An app hook. Inside a transaction on a single connection, it must finish within `waitMs`. */
   #hook<R>(name: string, tx: unknown, call: (opts: HookOptions) => MaybePromise<R>): Promise<R> {
-    const p = Promise.resolve().then(() => call({ tx }));
-    if (tx === undefined || this.storage.multipleConnections) return p;
+    if (tx === undefined || this.storage.multipleConnections) return Promise.resolve().then(() => call({ tx }));
+    // The hook's handle stops working when its call returns or times out (a hook that outlived its
+    // bound must not write into the transaction the library carries on with).
+    const scoped = this.storage.scopeHandle?.(tx) ?? { handle: tx, end: () => {} };
+    const p = Promise.resolve().then(() => call({ tx: scoped.handle }));
     const s = this.storage.waitMs / 1000;
-    return withTimeout(p, this.storage.waitMs, () => new Error(`hook ${name} did not finish in ${s} s (does it query db instead of tx?)`));
+    return withTimeout(p, this.storage.waitMs, () => new Error(`hook ${name} did not finish in ${s} s (does it query db instead of tx?)`)).finally(() => scoped.end());
   }
 
   /** The app's transaction handle for `ts.<method>(…, { tx })`: binds `tx` to every method. */
@@ -1395,7 +1398,7 @@ export class TrustSafety<M = undefined> {
       [NOTIFY_INTERNAL]: internal,
     };
     try {
-      await t.savepoint(() => this.#hook('notify', t.handle, () => hook(notice, ctx)));
+      await t.savepoint(() => this.#hook('notify', t.handle, (o) => hook(notice, { ...ctx, tx: o.tx })));
       // Joined: the app's commit is out of sight, so nothing that claims a commit (notification.created) is emitted.
       if (!joined) after.push(...queued);
     } catch (error) {
