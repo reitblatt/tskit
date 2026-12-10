@@ -186,7 +186,7 @@ Coop's `/report` and `/report/appeal` have no idempotency key (R7), and a report
 - `ts.report()` / `ts.appeal()` insert the row, due now, in one transaction (the app's with `{ tx }`). The poller, or `ts.deliver()` from cron, sends it, typically within `intervalMs`.
 - Record: `UPDATE … SET status = 'submitted', coop_report_id = … WHERE id = :id AND status = 'pending'`; `failed` when rejected (§3.1; a new report is then allowed; emits `delivery.rejected { kind, id, error }`, as `item.rejected` does for items); otherwise the poller's backoff.
 - Duplicates in Coop happen only if a sender dies or times out after Coop accepted the request (R7, as in r5).
-- Known Coop limitation: two reports on one item can open two review jobs, because Coop enqueues after its 201 with an unlocked find-or-create of the item's job (R7); tskit doesn't work around it.
+- Known Coop limitation: Coop can drop a concurrent report from the item's review job (R7); tskit still resolves that report on the moderator's decision for the item.
 
 Rejected alternatives: sending inline from `ts.report()` (a second row state, a pre-claim and fire-and-forget sends that a serverless runtime freezes, to save about a second); sending inline with no retry (a Coop outage loses reports); routing them through the app's queue (a second job type for every app, for a rare one-shot action whose status lives in library rows anyway).
 
