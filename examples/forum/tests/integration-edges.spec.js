@@ -75,7 +75,7 @@ test('webhooks: a replayed signed decision is a duplicate, and cannot re-apply i
   await expect(reader.page.getByTestId('post-body')).toBeVisible();
 });
 
-test('two reporters, one Coop job: one decision resolves both reports', async ({ browser }) => {
+test('two reporters: both reports reach Coop, and one moderator decision resolves both', async ({ browser }) => {
   const author = await newForumUser(browser, 'ranter');
   const r1 = await newForumUser(browser, 'r1');
   const r2 = await newForumUser(browser, 'r2');
@@ -88,18 +88,22 @@ test('two reporters, one Coop job: one decision resolves both reports', async ({
     await submitReport(r.page, `post:${postId}`, { reason });
   }
 
-  // Wait until both reports are in Coop: the reports merge into one job.
+  // Both reports are in Coop. Usually they share one job; Coop can open a second job for the
+  // post when the two reports are enqueued at the same moment (upstream-issues R07), so count
+  // reports across the post's jobs rather than jobs.
   const post = { entity: 'post', id: postId };
-  await expect.poll(async () => (await mod.jobsFor(post)).length, { timeout: 30_000 }).toBe(1);
+  const reportsInCoop = async () => new Set((await mod.jobsFor(post)).flatMap((j) => (j.job.payload.reportHistory ?? []).map((h) => h.reportId))).size;
+  await expect.poll(reportsInCoop, { timeout: 30_000 }).toBe(2);
+
+  // Any of the post's jobs will do: the decision is about the post, and tskit resolves every report
+  // on the post that Coop accepted, whichever job it landed in.
   const page = await consolePage(browser);
-  await expect(async () => {
-    await mod.open(page, post);
-    await expect(page.getByText('This Post has been reported 2 times')).toBeVisible({ timeout: 2000 });
-  }).toPass({ timeout: 30_000 });
+  await mod.open(page, post);
   await mod.submitInConsole(page, { decision: 'Remove content', policy: 'Hate speech', reason: 'Dehumanizing' });
 
   await expectNotification(r1.page, 'took action for violating Hate speech');
   await expectNotification(r2.page, 'took action for violating Hate speech');
+  await expectReportStatus(r1.page, `post:${postId}`, 'Action taken');
   await expectReportStatus(r2.page, `post:${postId}`, 'Action taken');
 });
 
