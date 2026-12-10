@@ -262,11 +262,9 @@ describe.each(storageFactories)('item sync and delivery on %s', (_name, make) =>
         sent.push((report as { reportedItem: { id: string } }).reportedItem.id);
         return { reportId: `coop-${sent.length}` };
       };
-      // Five items: reports on one item go one at a time.
       for (const id of ['u_rep', 'u_rep2', 'u_x1', 'u_x2', 'u_x3']) {
         app.db.users.set(id, { username: id });
-        app.db.posts.set(`p_${id}`, { title: 't', body: 'b', author: 'u_author' });
-        await app.ts.report({ reporter: user(id), target: { entity: 'post', id: `p_${id}` }, policy: 'spam' });
+        await app.ts.report({ reporter: user(id), target: post, policy: 'spam' });
       }
       expect(await app.ts.deliver()).toMatchObject({ reports: 5 });
       expect(sent).toHaveLength(5);
@@ -447,25 +445,6 @@ describe.each(storageFactories)('item sync and delivery on %s', (_name, make) =>
   });
 
   describe('reports and appeals', () => {
-    it('reports on one item are sent one at a time, so Coop adds the second to the first one\'s job', async () => {
-      const app = await setup({ delivery: { intervalMs: false, concurrency: 4 } });
-      let inFlight = 0;
-      let most = 0;
-      app.coop.submitReport = async () => {
-        most = Math.max(most, ++inFlight);
-        await tick(10);
-        inFlight--;
-        return { reportId: `coop-${Math.random()}` };
-      };
-      for (const id of ['u_rep', 'u_rep2', 'u_x1']) {
-        app.db.users.set(id, { username: id });
-        await app.ts.report({ reporter: user(id), target: post, policy: 'spam' });
-      }
-      expect(await app.ts.deliver()).toMatchObject({ reports: 3 });
-      expect(most).toBe(1);
-      expect(await app.ts.storage.count('reports', { status: 'submitted' })).toBe(3);
-    });
-
     it('a joined report is sent by the next poll; a library-owned one too', async () => {
       const app = await setup();
       await app.appTx((tx) => app.ts.report({ reporter: user('u_rep'), target: post, policy: 'spam' }, { tx }));

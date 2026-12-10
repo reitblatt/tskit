@@ -442,21 +442,6 @@ describe.each(factories)('storage on %s', (name, make) => {
       expect(await storage.pickDue('reports', 10)).toBeUndefined();
       expect(await storage.claim('reports', 'r1', 10, 100)).toBeUndefined();
     });
-
-    it('a report is not picked or claimed while another report on its target is claimed', async () => {
-      const { storage } = await make();
-      await storage.insert('reports', report({ id: 'r1', reporter: 'u', nextAttemptAt: 1 }));
-      await storage.insert('reports', report({ id: 'r2', reporter: 'v', nextAttemptAt: 2 }));
-      await storage.insert('reports', report({ id: 'r3', reporter: 'v', target: 'post:2', nextAttemptAt: 3 }));
-      expect(await storage.claim('reports', 'r1', 10, 100)).toMatchObject({ id: 'r1' });
-      expect(await storage.pickDue('reports', 10)).toBe('r3');
-      expect(await storage.claim('reports', 'r2', 10, 100)).toBeUndefined();
-      // Once the claim is finished, or has expired, the next report on the target goes.
-      expect(await storage.claim('reports', 'r2', 100, 200)).toMatchObject({ id: 'r2' });
-      await storage.update('reports', { id: 'r2' }, { claimedUntil: null, status: 'submitted' });
-      await storage.update('reports', { id: 'r1' }, { claimedUntil: null });
-      expect(await storage.pickDue('reports', 10)).toBe('r1');
-    });
   });
 
   describe.runIf(isPg)('migrations (Postgres)', () => {

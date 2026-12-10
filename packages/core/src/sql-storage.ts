@@ -1,7 +1,6 @@
 import { compileMigrations, type ColumnType, MIGRATIONS, type Migration, namer, preambleSql, schemaOf } from './migrations.js';
 import {
   ConnectionTimeoutError,
-  type DeliveryTable,
   fnv1a32,
   type FindOptions,
   type IsolationLevel,
@@ -135,17 +134,6 @@ export function sqlStorage<Tx>(ex: SqlExecutor<Tx>, opts: SqlStorageOptions = {}
     }
   }
 
-  /**
-   * Reports: none while another report on the same target is claimed. Coop's /report looks for the
-   * item's job and adds one if there is none, without a lock, so two reports on one item sent at
-   * once can open two review jobs; sent one after the other, the second joins the first's job.
-   */
-  const siblingFree = (table: DeliveryTable, s: Sql, now: number) =>
-    table === 'reports'
-      ? ` AND NOT EXISTS (SELECT 1 FROM ${names.qualify('reports')} AS sib WHERE sib.target = cur.target AND sib.id <> cur.id` +
-        ` AND sib.claimed_until IS NOT NULL AND sib.claimed_until > ${s.p(now)})`
-      : '';
-
   const DUE = {
     items: 'queued_gen > done_gen',
     reports: "status = 'pending'",
@@ -205,17 +193,17 @@ export function sqlStorage<Tx>(ex: SqlExecutor<Tx>, opts: SqlStorageOptions = {}
         const s = new Sql();
         const n = s.p(now);
         const sql =
-          `SELECT ${pk(table)} AS k FROM ${names.qualify(table)} AS cur WHERE ${DUE[table]} AND next_attempt_at <= ${n}` +
-          ` AND (claimed_until IS NULL OR claimed_until <= ${dollar ? n : s.p(now)})${siblingFree(table, s, now)} ORDER BY next_attempt_at LIMIT 1`;
+          `SELECT ${pk(table)} AS k FROM ${names.qualify(table)} WHERE ${DUE[table]} AND next_attempt_at <= ${n}` +
+          ` AND (claimed_until IS NULL OR claimed_until <= ${dollar ? n : s.p(now)}) ORDER BY next_attempt_at LIMIT 1`;
         const [row] = await q(sql, s.params);
         return row ? String(row.k) : undefined;
       },
       async claim(table, key, now, until) {
         const s = new Sql();
         const sql =
-          `UPDATE ${names.qualify(table)} AS cur SET claimed_until = ${s.p(until)}, attempts = attempts + 1` +
+          `UPDATE ${names.qualify(table)} SET claimed_until = ${s.p(until)}, attempts = attempts + 1` +
           ` WHERE ${pk(table)} = ${s.p(key)} AND ${DUE[table]} AND next_attempt_at <= ${s.p(now)}` +
-          ` AND (claimed_until IS NULL OR claimed_until <= ${s.p(now)})${siblingFree(table, s, now)} RETURNING *`;
+          ` AND (claimed_until IS NULL OR claimed_until <= ${s.p(now)}) RETURNING *`;
         const [row] = await q(sql, s.params);
         return row ? (decode(table, row) as never) : undefined;
       },
