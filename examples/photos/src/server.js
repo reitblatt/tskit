@@ -194,6 +194,7 @@ if (process.env.ENABLE_DEBUG_ROUTES === '1') {
     res.json({
       id: p.id,
       status: p.status,
+      owner: p.owner_id,
       gate: JSON.parse(p.gate ?? 'null'),
       ledger: await ts.status(photoRef(p.id)),
       // HMA content `bank:` actions added for this photo, also after an appeal reversed them.

@@ -72,13 +72,19 @@ test('webhooks without a valid Coop signature are rejected', async ({ request })
   expect(r2.status()).toBe(401);
 });
 
-test('repeat offender: Coop user strikes from 3 blocked uploads suspend the account', async ({ page }) => {
+test('repeat offender: Coop user strikes from 3 blocked uploads suspend the account', async ({ page, request }) => {
   await signup(page, 'strikes');
-  for (const file of [images.knownBad(), images.knownBadAltered(), images.knownBad()]) {
-    await upload(page, file, 'again');
-  }
   // Each Coop "Remove photo" (applyUserStrikes) adds a strike; the 3-strike threshold fires
-  // "Suspend uploader" against the user item.
+  // "Suspend uploader" against the user item. Coop checks the threshold against the count it
+  // read before adding the strike, so strikes recorded at the same time can all miss it
+  // (docs/upstream-issues/R12-coop-user-strike-threshold-race.md): upload the next photo only
+  // once Coop has recorded the previous strike.
+  let user;
+  for (const [i, file] of [images.knownBad(), images.knownBadAltered(), images.knownBad()].entries()) {
+    const id = await upload(page, file, 'again');
+    user ??= { entity: 'user', id: String((await photoDebug(request, id)).owner) };
+    await expect.poll(() => mod.userStrikeCount(user), { timeout: 60_000, intervals: [1000, 2000] }).toBe(i + 1);
+  }
   await expectNotification(page, null, 'suspend', 60_000);
   await page.goto('/upload');
   await expect(page.getByTestId('upload-suspended')).toBeVisible();
