@@ -78,11 +78,15 @@ test('repeat offender: Coop user strikes from 3 blocked uploads suspend the acco
   // "Suspend uploader" against the user item. Coop checks the threshold against the count it
   // read before adding the strike, so strikes recorded at the same time can all miss it
   // (docs/upstream-issues/R12-coop-user-strike-threshold-race.md): upload the next photo only
-  // once Coop has recorded the previous strike.
+  // once Coop has recorded the previous strike. Upload them back to back once R12 is fixed.
   let user;
   for (const [i, file] of [images.knownBad(), images.knownBadAltered(), images.knownBad()].entries()) {
     const id = await upload(page, file, 'again');
-    user ??= { entity: 'user', id: String((await photoDebug(request, id)).owner) };
+    if (!user) {
+      const { owner } = await photoDebug(request, id);
+      expect(owner).toBeTruthy();
+      user = { entity: 'user', id: String(owner) };
+    }
     await expect.poll(() => mod.userStrikeCount(user), { timeout: 60_000, intervals: [1000, 2000] }).toBe(i + 1);
   }
   await expectNotification(page, null, 'suspend', 60_000);

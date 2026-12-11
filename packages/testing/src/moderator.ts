@@ -128,14 +128,17 @@ export class Moderator {
     return d.itemWithHistory.executions ?? [];
   }
 
-  /** The user's current strike total in Coop. Coop records strikes after it sends the action's webhook, so poll this rather than the webhook. */
-  async userStrikeCount(ref: EntityRef): Promise<number> {
+  /**
+   * The user's current strike total in Coop, or null when Coop has no such user item. Coop records
+   * strikes independently of the action's webhook, so poll this rather than the webhook.
+   */
+  async userStrikeCount(ref: EntityRef): Promise<number | null> {
     if (!this.admin.user) await this.admin.login();
     const d = await this.admin.gql<{ latestItemSubmissions: { userStrikeCount?: number }[] }>(
       `query($i: [ItemIdentifierInput!]!) { latestItemSubmissions(itemIdentifiers: $i) { ... on UserItem { userStrikeCount } } }`,
       { i: [this.coopItem(ref)] },
     );
-    return d.latestItemSubmissions[0]?.userStrikeCount ?? 0;
+    return d.latestItemSubmissions[0]?.userStrikeCount ?? null;
   }
 
   /** Waits until Coop has a review job for the item (reports and rule enqueues are async). */
