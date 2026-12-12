@@ -74,7 +74,53 @@ async function readBodyLimited(request: Request, limit: number): Promise<Uint8Ar
   return out;
 }
 
-const isJson = (contentType: string | null) => contentType?.split(';')[0]!.trim().toLowerCase() === 'application/json';
+/** `application/json`, and whether its `charset` (if any) is UTF-8. `null` for any other type. */
+function jsonType(contentType: string): { utf8: boolean } | null {
+  const [type, ...params] = contentType.split(';');
+  if (type!.trim().toLowerCase() !== 'application/json') return null;
+  for (const param of params) {
+    const eq = param.indexOf('=');
+    if (eq < 0 || param.slice(0, eq).trim().toLowerCase() !== 'charset') continue;
+    const label = param.slice(eq + 1).trim().replace(/^"(.*)"$/, '$1');
+    try {
+      return { utf8: new TextDecoder(label).encoding === 'utf-8' };
+    } catch {
+      return { utf8: false };
+    }
+  }
+  return { utf8: true };
+}
+
+/** Whether the headers announce a body: a `content-length` above 0, or `transfer-encoding`. */
+const declaresBody = (headers: Headers) => headers.has('transfer-encoding') || Number(headers.get('content-length')) > 0;
+
+/**
+ * The API's JSON body (`undefined` for none). Requests that may carry one must send JSON or no
+ * body at all: anything else (a cross-site form's `text/plain`, say) is a 415, so it never reaches
+ * the API. Like `express.json()`, only an object or array is a body.
+ */
+async function readJsonBody(request: Request): Promise<unknown> {
+  const method = request.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD') return undefined;
+  const contentType = request.headers.get('content-type');
+  if (contentType === null) {
+    if (declaresBody(request.headers)) throw new RequestError(415, 'Send JSON: Content-Type application/json');
+    return undefined;
+  }
+  const type = jsonType(contentType);
+  if (!type) throw new RequestError(415, 'Send JSON: Content-Type application/json');
+  if (!type.utf8) throw new RequestError(415, 'Send JSON as UTF-8');
+  const raw = await readBodyLimited(request, API_BODY_LIMIT);
+  if (!raw.byteLength) return undefined;
+  let body: unknown;
+  try {
+    body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
+  } catch {
+    throw new RequestError(400, 'Invalid JSON');
+  }
+  if (body === null || typeof body !== 'object') throw new RequestError(400, 'JSON body must be an object or array');
+  return body;
+}
 
 /**
  * tskit's HTTP surface as a Fetch-standard handler, for frameworks built on `Request`/`Response`
@@ -96,17 +142,7 @@ export function createFetchHandler<C = void>(ts: AnyTrustSafety, opts: FetchHand
   }
 
   async function api(request: Request, url: URL, context: C): Promise<Response> {
-    let body: unknown;
-    if (isJson(request.headers.get('content-type'))) {
-      const raw = await readBodyLimited(request, API_BODY_LIMIT);
-      if (raw.byteLength) {
-        try {
-          body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
-        } catch {
-          return json({ error: 'Invalid JSON' }, 400);
-        }
-      }
-    }
+    const body = await readJsonBody(request);
     const user = await opts.getUser(request, context);
     const result = await ts.http.handle({
       method: request.method,

@@ -127,16 +127,67 @@ describe('createFetchHandler: API', () => {
     expect(requests[1]).toMatchObject({ method: 'GET', path: '/', body: undefined, user: null });
   });
 
-  it('reads JSON bodies only: other content types reach the API without a body, unread', async () => {
-    const { ts, requests } = stub();
+  it('415 for a body that may not be JSON, unread and without calling the API', async () => {
+    const { ts, raw } = stub();
     const handler = createFetchHandler(ts, { getUser: () => null });
-    for (const type of ['text/plain', 'application/x-www-form-urlencoded', 'application/jsonx', 'application/ld+json']) {
-      const req = post('/tskit/api/reports', '{"a":1}', { 'content-type': type });
-      expect((await handler(req))!.status).toBe(200);
+    const refused: Request[] = [];
+    for (const type of ['text/plain', 'application/x-www-form-urlencoded', 'multipart/form-data; boundary=x', 'application/jsonx', 'application/ld+json']) {
+      for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+        refused.push(new Request(`${URL_BASE}/tskit/api/me/notifications/read`, { method, body: '{"a":1}', headers: { 'content-type': type } }));
+      }
+    }
+    // A body without a content type: a cross-site no-cors fetch of an untyped Blob.
+    refused.push(post('/tskit/api/me/notifications/read', null, { 'content-length': '7' }));
+    refused.push(post('/tskit/api/me/notifications/read', null, { 'transfer-encoding': 'chunked' }));
+    for (const req of refused) {
+      const res = (await handler(req))!;
+      expect(res.status, `${req.method} ${req.headers.get('content-type')}`).toBe(415);
+      expect(await res.json()).toEqual({ error: 'Send JSON: Content-Type application/json' });
       expect(req.bodyUsed).toBe(false);
     }
-    await handler(post('/tskit/api/reports', '{"a":1}'));
-    expect(requests.map((r) => r.body)).toEqual([undefined, undefined, undefined, undefined, undefined]);
+    expect(raw.http.handle).not.toHaveBeenCalled();
+  });
+
+  it('takes requests without a body or content type, and ignores the content type of GET and HEAD', async () => {
+    const { ts, requests } = stub();
+    const handler = createFetchHandler(ts, { getUser: () => null });
+    for (const req of [
+      post('/tskit/api/me/notifications/read', null),
+      post('/tskit/api/me/notifications/read', null, { 'content-length': '0' }),
+      new Request(`${URL_BASE}/tskit/api/me`, { headers: { 'content-type': 'text/plain' } }),
+      new Request(`${URL_BASE}/tskit/api/me`, { method: 'HEAD', headers: { 'content-type': 'text/plain' } }),
+    ]) {
+      expect((await handler(req))!.status, req.method).toBe(200);
+    }
+    expect(requests.map((r) => r.body)).toEqual([undefined, undefined, undefined, undefined]);
+  });
+
+  it('415 for JSON in a charset other than UTF-8', async () => {
+    const { ts, raw, requests } = stub();
+    const handler = createFetchHandler(ts, { getUser: () => null });
+    for (const type of ['application/json; charset=iso-8859-1', 'application/json; charset=utf-16', 'application/json;charset="latin1"', 'application/json; charset=nope']) {
+      const res = (await handler(post('/tskit/api/reports', '{"a":1}', { 'content-type': type })))!;
+      expect(res.status, type).toBe(415);
+      expect(await res.json()).toEqual({ error: 'Send JSON as UTF-8' });
+    }
+    expect(raw.http.handle).not.toHaveBeenCalled();
+    for (const type of ['application/json; charset=UTF-8', 'application/json;charset="utf-8"', 'Application/JSON; charset=utf8', 'application/json; foo=bar']) {
+      expect((await handler(post('/tskit/api/reports', '{"a":1}', { 'content-type': type })))!.status, type).toBe(200);
+    }
+    expect(requests.map((r) => r.body)).toEqual([{ a: 1 }, { a: 1 }, { a: 1 }, { a: 1 }]);
+  });
+
+  it('400 for a top-level JSON primitive, as express.json() in strict mode', async () => {
+    const { ts, raw, requests } = stub();
+    const handler = createFetchHandler(ts, { getUser: () => null });
+    for (const body of ['"x"', '5', 'true', 'null', ' null ']) {
+      const res = (await handler(post('/tskit/api/reports', body, { 'content-type': 'application/json' })))!;
+      expect(res.status, body).toBe(400);
+      expect(await res.json()).toEqual({ error: 'JSON body must be an object or array' });
+    }
+    expect(raw.http.handle).not.toHaveBeenCalled();
+    expect((await handler(post('/tskit/api/reports', '[1]', { 'content-type': 'application/json' })))!.status).toBe(200);
+    expect(requests[0]!.body).toEqual([1]);
   });
 
   it('an empty JSON body is no body', async () => {
@@ -283,5 +334,17 @@ describe('createFetchHandler with a TrustSafety', async () => {
     const report = (await handler(post('/tskit/api/reports', JSON.stringify({ target: 'post:p_1', policy: 'spam' }), { 'content-type': 'application/json', 'x-user': 'u_rep' })))!;
     expect(report.status).toBe(201);
     expect(await report.json()).toMatchObject({ report: { target: 'post:p_1', status: 'pending' } });
+  });
+
+  it('a cross-site text/plain POST cannot mark notifications read', async () => {
+    const user = app.ts.ref(app.ts.userEntity, 'u_csrf');
+    await app.ts.notify(user, { kind: 'test', message: 'hello' });
+    const unread = async () => ((await (await handler(new Request(`${URL_BASE}/tskit/api/me/notifications`, { headers: { 'x-user': 'u_csrf' } })))!.json()) as { unread: number }).unread;
+    expect(await unread()).toBe(1);
+    const res = (await handler(post('/tskit/api/me/notifications/read', '', { 'content-type': 'text/plain', 'x-user': 'u_csrf' })))!;
+    expect(res.status).toBe(415);
+    expect(await unread()).toBe(1);
+    expect((await handler(post('/tskit/api/me/notifications/read', null, { 'x-user': 'u_csrf' })))!.status).toBe(200);
+    expect(await unread()).toBe(0);
   });
 });

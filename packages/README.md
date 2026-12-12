@@ -136,10 +136,11 @@ const tskit = createFetchHandler(ts, { getUser: (request, event) => event.locals
 export const handle = async ({ event, resolve }) => (await tskit(event.request, event)) ?? serveUi(event.request) ?? resolve(event);
 ```
 
-- The webhook gets the exact bytes, at most 1 MB; the API takes JSON bodies (other content types
-  arrive without one), at most 64 kB. Both are counted as the body streams, and past the limit the
-  handler stops reading and answers 413. Pass a `Request` whose body stream applies backpressure:
-  h3's `toWebRequest` queues the whole body as it arrives (build one from `Readable.toWeb(req)`).
+- The webhook gets the exact bytes, at most 1 MB; the API takes UTF-8 JSON objects or arrays, at
+  most 64 kB, or no body: any other content type is a 415, so a cross-site form can't post to it.
+  Both are counted as the body streams, and past the limit the handler stops reading and answers
+  413. Pass a `Request` whose body stream applies backpressure: h3's `toWebRequest` queues the
+  whole body as it arrives (build one from `Readable.toWeb(req)`).
 - `serveUi` carries the bundle in its own module, so it works where a bundler (Next.js, Vite,
   Nitro) moves the package, without `serverExternalPackages` or `ssr.external`. `uiDir` (a directory
   found next to the module) is for static file servers such as `express.static`, in unbundled code.
