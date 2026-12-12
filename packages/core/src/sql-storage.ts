@@ -260,7 +260,8 @@ export function sqlStorage<Tx>(ex: SqlExecutor<Tx>, opts: SqlStorageOptions = {}
         const params = [lockBase + LOCK_KINDS.indexOf(kind), fnv1a32(key)];
         const p = dollar ? ['$1', '$2'] : ['?', '?'];
         if (o?.timeoutMs === undefined) {
-          await run(`SELECT pg_advisory_xact_lock(${p[0]}::int4, ${p[1]}::int4)`, params, handle);
+          // FROM: a void column is a type some drivers can't read (Prisma's $queryRaw).
+          await run(`SELECT 1 AS ok FROM pg_advisory_xact_lock(${p[0]}::int4, ${p[1]}::int4)`, params, handle);
           return;
         }
         if (!owned) throw new Error('lock timeouts are for library-owned transactions');
@@ -290,7 +291,7 @@ export function sqlStorage<Tx>(ex: SqlExecutor<Tx>, opts: SqlStorageOptions = {}
 
   async function exists(table: string, tx?: Tx): Promise<boolean> {
     const p = dollar ? '$1' : '?';
-    if (dialect === 'postgres') return (await run(`SELECT to_regclass(${p}::text) AS r`, [names.qualify(table)], tx))[0]?.r != null;
+    if (dialect === 'postgres') return (await run(`SELECT to_regclass(${p}::text)::text AS r`, [names.qualify(table)], tx))[0]?.r != null;
     return (await run(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${p}`, [names.prefix + table], tx)).length > 0;
   }
   const prototypeError = () =>
