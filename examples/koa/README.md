@@ -2,7 +2,7 @@
 
 The reference app (`../shared/SPEC.md`) on Koa 3 with `@koa/router`, `@koa/bodyparser` and
 `@koa/multer`, Knex on Postgres, and [graphile-worker](https://worker.graphile.org) for sending
-items to Coop. It runs on http://localhost:4190 with the database `tskit_koa` (graphile-worker's
+items to Coop. It runs on http://localhost:4192 with the database `tskit_koa` (graphile-worker's
 schema lives in it too).
 
 ## Run
@@ -13,7 +13,7 @@ webhook-delivery workers, `ALLOW_USER_INPUT_LOCALHOST_URIS=true`) and HMA (:9876
 ```bash
 pnpm install && pnpm build                 # repo root
 pnpm provision                             # once: this example's Coop org, .env, tskit sync
-pnpm start                                 # http://localhost:4190
+pnpm start                                 # http://localhost:4192
 ```
 
 Moderate at http://localhost:3000 as the org admin (`COOP_ADMIN_EMAIL` / `COOP_ADMIN_PASSWORD` in
@@ -31,8 +31,8 @@ graphile-worker (MIT) brings `argparse` (Python-2.0 license, a permissive licens
 flock ~/tskit-notes/framework-examples/e2e.lock pnpm test:e2e
 ```
 
-The shared suite (`../shared/e2e`) against this app on :4190 and a web-only second instance on
-:4191, with a fresh `tskit_koa_e2e` database and `.data/e2e`.
+The shared suite (`../shared/e2e`) against this app on :4192 and a web-only second instance on
+:4193, with a fresh `tskit_koa_e2e` database and `.data/e2e`.
 
 ## Where tskit is wired
 
