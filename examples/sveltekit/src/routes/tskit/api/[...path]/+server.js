@@ -45,6 +45,7 @@ export async function fallback({ request, url, locals }) {
     query: Object.fromEntries(url.searchParams),
     body,
     user: locals.user ? { id: locals.user.id } : null,
+    contentType: request.headers.get('content-type'),
   });
   return json(result.body, { status: result.status });
 }
