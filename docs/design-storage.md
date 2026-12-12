@@ -426,7 +426,7 @@ Saved ⇒ reaches Coop: yes. Concurrent syncs of one item: none. Serverless: `de
 - R3: the five degradations in §8, each pinned by a test; degradation 4 covers a backfilled row never sent and a row left by a `gone` sync.
 - `notify`: a write through `ctx.tx` rolls back with a failed dispatch; a throwing hook leaves the ledger committed and emits `notify.failed`; `afterCommit` runs after commit only, never for a throwing hook or a rolled-back attempt, and throws in a joined call, where `ctx.joined` is true; `notify: false` makes `/me/notifications` 404; `ts.notify(…, { tx })` joins `tx`; joined inbox writes emit no `notification.created`; `notify.failed` is emitted once, not for a rolled-back attempt; a hook that timed out can't write through `ctx.tx`; notices carry their `cause`.
 - `ts.http.handle`: routes by method and path, maps library refusals to their status and code, and answers 404 on the notification routes unless notices go to the inbox.
-- E2E: forum on Postgres with pg-boss (12/12, with the two-process scenario) and photos on SQLite (11/11), with and without the R1 Coop prototype.
+- E2E: the shared suite (`examples/shared/e2e`, 23 tests) against `examples/express` on Postgres with pg-boss, including the two-process scenario.
 
 Dependencies: unchanged from r5 §9 (kysely, pg, @types/pg), plus pg-boss 12.41.0 (MIT; its new transitive packages are MIT, `type-fest` MIT or CC0-1.0, `temporal-spec` and `@opentelemetry/api` Apache-2.0) in `examples/express` only. No library package depends on a queue. With pg-boss in the workspace, the lockfile also resolves vitest's optional `@opentelemetry/api` peer (the same 1.10.0); the library's own dependencies are unchanged.
 
