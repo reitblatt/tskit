@@ -59,6 +59,28 @@ describe('createFetchHandler: routing', () => {
     expect(requests[0]!.path).toBe('/me');
   });
 
+  it('tolerates a trailing slash on the webhook and the API root', async () => {
+    const { ts, webhooks, requests } = stub();
+    const handler = createFetchHandler(ts, { getUser: () => null });
+    expect((await handler(post('/tskit/webhook/', '{}')))!.status).toBe(200);
+    expect(webhooks).toHaveLength(1);
+    expect((await handler(new Request(`${URL_BASE}/tskit/api/me/`)))!.status).toBe(200);
+    expect(requests[0]!.path).toBe('/me/');
+  });
+
+  it('normalizes basePath and rejects one no request path can match', async () => {
+    const { ts, requests } = stub();
+    for (const basePath of ['mod', '/mod', 'mod/', '//mod//']) {
+      expect((await createFetchHandler(ts, { getUser: () => null, basePath })(new Request(`${URL_BASE}/mod/api/me`)))?.status, basePath).toBe(200);
+    }
+    expect((await createFetchHandler(ts, { getUser: () => null, basePath: '/' })(new Request(`${URL_BASE}/api/me`)))!.status).toBe(200);
+    expect((await createFetchHandler(ts, { getUser: () => null, basePath: '/my app/ü' })(new Request(`${URL_BASE}/my app/ü/api/me`)))!.status).toBe(200);
+    expect(requests).toHaveLength(6);
+    for (const basePath of ['/a?b', '/a#b', '/a/../b', '/a/./b', '/%2e%2e/b', '/a\\b']) {
+      expect(() => createFetchHandler(ts, { getUser: () => null, basePath }), basePath).toThrow(/basePath/);
+    }
+  });
+
   it('refuses other methods on the webhook', async () => {
     const { ts, raw } = stub();
     const res = (await createFetchHandler(ts, { getUser: () => null })(new Request(`${URL_BASE}/tskit/webhook`)))!;

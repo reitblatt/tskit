@@ -123,14 +123,30 @@ async function readJsonBody(request: Request): Promise<unknown> {
 }
 
 /**
+ * `basePath` as a request's `url.pathname` spells it: one leading slash, no trailing one,
+ * percent-encoded. Throws for a base no request path can match (`?`, `#`, dot segments, `\`).
+ */
+function mountPath(basePath = '/tskit'): string {
+  const trimmed = basePath.replace(/^\/+|\/+$/g, '');
+  if (!trimmed) return '';
+  const url = new URL(`http://x/${trimmed}`);
+  if (url.search || url.hash || url.pathname.split('/').length !== trimmed.split('/').length + 1) {
+    throw new TypeError(`basePath ${JSON.stringify(basePath)} can't match a request path`);
+  }
+  return url.pathname;
+}
+
+/**
  * tskit's HTTP surface as a Fetch-standard handler, for frameworks built on `Request`/`Response`
- * (Hono, Next.js route handlers, SvelteKit, React Router, Nuxt via `toWebRequest`):
+ * (Hono, Next.js route handlers, SvelteKit, React Router, Nuxt with a `Request` built from
+ * `Readable.toWeb(req)`):
  *   POST {basePath}/webhook   every Coop callback (exact raw bytes, at most 1 MB)
  *   {basePath}/api/*          JSON API for the UI components (`ts.http`); JSON bodies, at most 64 kB
- * Any other path resolves to `null`. Serve the UI bundle with `serveUi` from `@tskit/ui/serve`.
+ * Any other path resolves to `null`. Paths match case-sensitively, with or without a trailing
+ * slash. Serve the UI bundle with `serveUi` from `@tskit/ui/serve`.
  */
 export function createFetchHandler<C = void>(ts: AnyTrustSafety, opts: FetchHandlerOptions<C>): FetchHandler<C> {
-  const base = (opts.basePath ?? '/tskit').replace(/\/+$/, '');
+  const base = mountPath(opts.basePath);
   const webhookPath = `${base}/webhook`;
   const apiPath = `${base}/api`;
 
@@ -157,7 +173,7 @@ export function createFetchHandler<C = void>(ts: AnyTrustSafety, opts: FetchHand
 
   return async (request, context) => {
     const url = new URL(request.url);
-    const isWebhook = url.pathname === webhookPath;
+    const isWebhook = url.pathname.replace(/\/+$/, '') === webhookPath;
     if (!isWebhook && url.pathname !== apiPath && !url.pathname.startsWith(`${apiPath}/`)) return null;
     try {
       return isWebhook ? await webhook(request) : await api(request, url, context);
