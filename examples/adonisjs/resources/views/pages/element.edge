@@ -1,0 +1,8 @@
+{{-- Reports, notifications and appeals: @tskit/ui elements talking to /tskit/api. --}}
+@layout({ title })
+  <h1>{{ title }}</h1>
+  @if(subheading)
+    <h3>{{ subheading }}</h3>
+  @end
+  {{{ ui.elementHtml(element, attributes) }}}
+@end
