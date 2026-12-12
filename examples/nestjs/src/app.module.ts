@@ -3,6 +3,7 @@ import { Controller, Get, type MiddlewareConsumer, Module, type NestModule } fro
 import { APP_FILTER, APP_INTERCEPTOR } from '@nestjs/core';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import express from 'express';
+import { Redis } from 'ioredis';
 
 import { AuthController } from './auth/auth.controller.js';
 import { ActiveUserGuard, SignedInGuard } from './auth/guards.js';
@@ -37,8 +38,9 @@ class HealthController {
       migrations: [AppTables1797071838861],
       migrationsRun: true,
     }),
-    // Keys under REDIS_PREFIX (tskit-nestjs): this app shares Redis with others.
-    BullModule.forRoot({ connection: { url: env.redisUrl }, prefix: env.redisPrefix }),
+    // Keys under REDIS_PREFIX (tskit-nestjs): this app shares Redis with others. Under ESM, BullMQ
+    // takes a client instance rather than connection options.
+    BullModule.forRoot({ connection: new Redis(env.redisUrl, { maxRetriesPerRequest: null }), prefix: env.redisPrefix }),
     TrustSafetyModule,
   ],
   controllers: [HealthController, AuthController, PostsController, UsersController, ...(env.debugRoutes ? [DebugController] : [])],
@@ -54,7 +56,7 @@ class HealthController {
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer) {
     // Forms; tskit's routes parse their own bodies (TrustSafetyModule), new posts are multipart (multer).
-    consumer.apply(express.urlencoded({ extended: false })).exclude('tskit/*path').forRoutes('*path');
-    consumer.apply(SessionMiddleware).forRoutes('*path');
+    consumer.apply(express.urlencoded({ extended: false })).exclude('tskit/*path').forRoutes('{*path}');
+    consumer.apply(SessionMiddleware).forRoutes('{*path}');
   }
 }

@@ -5,7 +5,7 @@ import type { DataSource } from 'typeorm';
 
 import { Post as PostEntity } from '../entities/post.entity.js';
 import { MediaStore } from './media-store.service.js';
-import { TRUST_SAFETY, type TrustSafety } from './trust-safety.provider.js';
+import { TRUST_SAFETY, type TrustSafety } from './trust-safety.token.js';
 
 /**
  * tskit's HTTP surface. The body parsers are per route (TrustSafetyModule.configure): the webhook

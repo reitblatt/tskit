@@ -7,7 +7,7 @@ import { Comment } from '../entities/comment.entity.js';
 import { Post, type PostStatus } from '../entities/post.entity.js';
 import { CoopSync } from '../trust-safety/coop-sync.service.js';
 import { MediaStore } from '../trust-safety/media-store.service.js';
-import { TRUST_SAFETY, type TrustSafety } from '../trust-safety/trust-safety.provider.js';
+import { TRUST_SAFETY, type TrustSafety } from '../trust-safety/trust-safety.token.js';
 
 /**
  * Posts and comments. Every new, edited or deleted post and comment is queued for Coop

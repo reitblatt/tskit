@@ -5,7 +5,8 @@ import express from 'express';
 import { env } from '../env.js';
 import { CoopSync, CoopSyncProcessor, SYNC_QUEUE } from './coop-sync.service.js';
 import { MediaStore } from './media-store.service.js';
-import { TRUST_SAFETY, type TrustSafety, trustSafetyProvider } from './trust-safety.provider.js';
+import { trustSafetyProvider } from './trust-safety.provider.js';
+import { TRUST_SAFETY, type TrustSafety } from './trust-safety.token.js';
 import { TskitController } from './tskit.controller.js';
 
 /** tskit, the BullMQ queue that sends items to Coop, media files and the /tskit routes. */

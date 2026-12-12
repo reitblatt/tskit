@@ -6,7 +6,7 @@ import type { DataSource } from 'typeorm';
 import { Comment } from '../entities/comment.entity.js';
 import { Post } from '../entities/post.entity.js';
 import { User } from '../entities/user.entity.js';
-import { TRUST_SAFETY, type TrustSafety } from '../trust-safety/trust-safety.provider.js';
+import { TRUST_SAFETY, type TrustSafety } from '../trust-safety/trust-safety.token.js';
 
 /** Introspection for the E2E suite (async Coop round trips). Registered only with ENABLE_DEBUG_ROUTES=1. */
 @Controller('_debug')

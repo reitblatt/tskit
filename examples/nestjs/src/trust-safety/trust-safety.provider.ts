@@ -19,7 +19,7 @@ import { CoopSync } from './coop-sync.service.js';
 import { MediaStore } from './media-store.service.js';
 import { typeormStorage } from './typeorm-storage.js';
 
-export const TRUST_SAFETY = Symbol('TrustSafety');
+import { TRUST_SAFETY } from './trust-safety.token.js';
 export type TrustSafety = ReturnType<typeof makeTrustSafety>;
 
 function makeTrustSafety(dataSource: DataSource, sync: CoopSync, media: MediaStore) {

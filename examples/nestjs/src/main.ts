@@ -8,7 +8,7 @@ import { uiDir } from '@tskit/ui';
 import { AppModule } from './app.module.js';
 import { ensureDatabase } from './database.js';
 import { env } from './env.js';
-import { TRUST_SAFETY, type TrustSafety } from './trust-safety/trust-safety.provider.js';
+import { TRUST_SAFETY, type TrustSafety } from './trust-safety/trust-safety.token.js';
 
 await ensureDatabase(env.databaseUrl);
 

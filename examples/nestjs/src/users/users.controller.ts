@@ -6,7 +6,7 @@ import { SignedInGuard } from '../auth/guards.js';
 import { CurrentUser } from '../auth/session.js';
 import { User } from '../entities/user.entity.js';
 import { PostsService } from '../posts/posts.service.js';
-import { TRUST_SAFETY, type TrustSafety } from '../trust-safety/trust-safety.provider.js';
+import { TRUST_SAFETY, type TrustSafety } from '../trust-safety/trust-safety.token.js';
 import { page, PageException } from '../views/pages.js';
 import * as V from '../views/views.js';
 

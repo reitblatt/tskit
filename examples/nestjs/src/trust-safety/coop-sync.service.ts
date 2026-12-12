@@ -5,7 +5,7 @@ import type { EntityRef } from '@tskit/core';
 import type { Job, Queue } from 'bullmq';
 import type { DataSource, EntityManager, EntitySubscriberInterface, QueryRunner, TransactionCommitEvent, TransactionRollbackEvent } from 'typeorm';
 
-import { TRUST_SAFETY, type TrustSafety } from './trust-safety.provider.js';
+import { TRUST_SAFETY, type TrustSafety } from './trust-safety.token.js';
 
 export const SYNC_QUEUE = 'tskit-sync';
 

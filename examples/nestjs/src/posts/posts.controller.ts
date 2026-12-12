@@ -8,7 +8,7 @@ import { CurrentUser } from '../auth/session.js';
 import type { Post } from '../entities/post.entity.js';
 import type { User } from '../entities/user.entity.js';
 import { MediaStore } from '../trust-safety/media-store.service.js';
-import { TRUST_SAFETY, type TrustSafety } from '../trust-safety/trust-safety.provider.js';
+import { TRUST_SAFETY, type TrustSafety } from '../trust-safety/trust-safety.token.js';
 import { page, PageException, redirectTo } from '../views/pages.js';
 import * as V from '../views/views.js';
 import { PostsService } from './posts.service.js';

@@ -1,7 +1,7 @@
 import { type CanActivate, type ExecutionContext, ForbiddenException, HttpException, HttpStatus, Inject, Injectable } from '@nestjs/common';
 import type { Request } from 'express';
 
-import { TRUST_SAFETY, type TrustSafety } from '../trust-safety/trust-safety.provider.js';
+import { TRUST_SAFETY, type TrustSafety } from '../trust-safety/trust-safety.token.js';
 
 /** Sends visitors without a session to /login (see PageExceptionFilter). */
 export class LoginRequiredException extends HttpException {

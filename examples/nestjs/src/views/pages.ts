@@ -17,7 +17,7 @@ import type { Request, Response } from 'express';
 import { from, mergeMap } from 'rxjs';
 
 import { LoginRequiredException } from '../auth/guards.js';
-import { TRUST_SAFETY, type TrustSafety } from '../trust-safety/trust-safety.provider.js';
+import { TRUST_SAFETY, type TrustSafety } from '../trust-safety/trust-safety.token.js';
 import { layout } from './views.js';
 
 /** What a page handler returns: the title and the body inside the layout. */
