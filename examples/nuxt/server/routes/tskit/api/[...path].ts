@@ -15,7 +15,14 @@ export default defineEventHandler(async (event) => {
   const user = await currentUser(event);
   // The undecoded path: tskit decodes refs in it (`/status/post%3Ap1`) itself.
   const path = event.path.split('?')[0].slice(BASE.length) || '/';
-  const result = await ts.http.handle({ method: event.method, path, query: getQuery(event), body, user: user && { id: user.id } });
+  const result = await ts.http.handle({
+    method: event.method,
+    path,
+    query: getQuery(event),
+    body,
+    user: user && { id: user.id },
+    contentType: getHeader(event, 'content-type'),
+  });
   setResponseStatus(event, result.status);
   return result.body;
 });
