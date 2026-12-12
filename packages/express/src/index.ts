@@ -11,6 +11,21 @@ export interface RouterOptions {
   basePath?: string;
 }
 
+/**
+ * Requests that may carry a body must send JSON or no body at all: anything else (a cross-site
+ * form's `text/plain`, say) is a 415, so it never reaches the API.
+ */
+const jsonOrNoBody: RequestHandler = (req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD') return next();
+  const type = req.get('content-type');
+  const hasBody = req.get('transfer-encoding') !== undefined || Number(req.get('content-length')) > 0;
+  if (type === undefined ? hasBody : type.split(';')[0]!.trim().toLowerCase() !== 'application/json') {
+    res.status(415).json({ error: 'Send JSON: Content-Type application/json' });
+    return;
+  }
+  next();
+};
+
 const wrap =
   (fn: (req: Request, res: Response) => Promise<unknown>): RequestHandler =>
   (req, res, next) =>
@@ -41,7 +56,7 @@ export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
 
   router.use(`${base}/ui`, express.static(uiDir, { index: false, fallthrough: false }));
 
-  router.use(`${base}/api`, express.json({ limit: '64kb' }), (req, res) => {
+  router.use(`${base}/api`, jsonOrNoBody, express.json({ limit: '64kb' }), (req, res) => {
     (async () => {
       const result = await ts.http.handle({ method: req.method, path: req.path, query: req.query, body: req.body, user: await opts.getUser(req) });
       res.status(result.status).json(result.body);
