@@ -19,16 +19,28 @@ export default async function tskitRoutes(app) {
     });
   });
 
-  app.route({
-    method: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
-    url: '/api/*',
-    bodyLimit: 64 * 1024,
-    handler: async (request, reply) => {
-      // The path as sent, below /tskit/api: tskit decodes its parameters itself.
-      const path = new URL(request.url, 'http://localhost').pathname.slice(`${app.prefix}/api`.length);
-      const result = await ts.http.handle({ method: request.method, path, query: request.query, body: request.body, user: request.user && { id: request.user.id } });
-      return reply.code(result.status).send(result.body);
-    },
+  // Fastify parses JSON and text bodies; any other type arrives unparsed rather than as Fastify's
+  // own 415, so ts.http.handle answers it as it does every request not typed JSON.
+  app.register(async (api) => {
+    api.addContentTypeParser('*', { parseAs: 'buffer' }, (request, body, done) => done(null, undefined));
+    api.route({
+      method: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
+      url: '/api/*',
+      bodyLimit: 64 * 1024,
+      handler: async (request, reply) => {
+        // The path as sent, below /tskit/api: tskit decodes its parameters itself.
+        const path = new URL(request.url, 'http://localhost').pathname.slice(`${app.prefix}/api`.length);
+        const result = await ts.http.handle({
+          method: request.method,
+          path,
+          query: request.query,
+          body: request.body,
+          user: request.user && { id: request.user.id },
+          contentType: request.headers['content-type'],
+        });
+        return reply.code(result.status).send(result.body);
+      },
+    });
   });
 
   const root = resolve(uiDir);
