@@ -201,3 +201,9 @@ pnpm test                    # unit tests (vitest)
 pnpm lint                    # type-check
 pnpm audit:packages          # advisories in the library's dependencies only
 ```
+
+`createUiServer` and `serveUi` serve `packages/ui/dist/bundle.js`, which
+`packages/ui/scripts/embed-bundle.js` writes from tsc's output after tsc. A bare `tsc -b` (watch
+mode, an IDE build) leaves it stale, and they serve the components as last embedded; `uiDir` and
+`tskitRouter` read `dist` directly and are current. `pnpm build`, `pnpm lint`, `pnpm test`,
+`pnpm --filter @tskit/ui build` and `node packages/ui/scripts/embed-bundle.js` rewrite it.
