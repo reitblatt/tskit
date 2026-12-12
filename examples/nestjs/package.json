@@ -10,6 +10,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "start": "node --env-file-if-exists=.env dist/main.js",
+    "dev": "tsc -p tsconfig.build.json && (tsc -p tsconfig.build.json --watch --preserveWatchOutput & node --watch-path=dist --env-file-if-exists=.env dist/main.js)",
+    "typecheck": "tsc -p tsconfig.json",
     "provision": "pnpm --filter @tskit-examples/shared provision nestjs",
     "sync": "tskit sync",
     "test:e2e": "playwright test"
