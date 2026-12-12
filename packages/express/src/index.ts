@@ -1,6 +1,6 @@
 import { type AnyTrustSafety, normalizeBasePath, refuseContentType } from '@tskit/core';
 import { uiDir } from '@tskit/ui';
-import express, { type NextFunction, type Request, type RequestHandler, type Response, type Router } from 'express';
+import express, { type ErrorRequestHandler, type NextFunction, type Request, type RequestHandler, type Response, type Router } from 'express';
 
 export type GetUser = (req: Request) => { id: string } | null | undefined | Promise<{ id: string } | null | undefined>;
 
@@ -24,6 +24,18 @@ const requireJson: RequestHandler = (req, res, next) => {
   next();
 };
 
+/** A body parser's error as `{ error }` JSON with its status, as `createFetchHandler` answers it. */
+const bodyError: ErrorRequestHandler = (err: { status?: unknown; expose?: unknown; type?: unknown; message?: unknown }, _req, res, _next) => {
+  const status = typeof err?.status === 'number' ? err.status : 500;
+  if (status >= 500 || err.expose !== true) {
+    console.error('[tskit]', err);
+    res.status(500).json({ error: 'Something went wrong' });
+    return;
+  }
+  const error = err.type === 'entity.parse.failed' ? 'Invalid JSON' : err.type === 'entity.too.large' ? 'Payload too large' : String(err.message);
+  res.status(status).json({ error });
+};
+
 const wrap =
   (fn: (req: Request, res: Response) => Promise<unknown>): RequestHandler =>
   (req, res, next) =>
@@ -34,15 +46,19 @@ const wrap =
  *   POST {base}/webhook        every Coop callback (raw body, signature verified)
  *   {base}/api/*               JSON API for the UI components (`ts.http`)
  *   GET  {base}/ui/elements.js the Web Components bundle
+ * Paths match case-sensitively, and a body the parsers refuse (too large, invalid JSON, an
+ * unsupported content encoding) answers `{ error }` JSON with its status, as `createFetchHandler`.
  */
 export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
   // Normalized as createFetchHandler does, then escaped so Express reads it as literal text.
   const base = normalizeBasePath(opts.basePath).replace(/[{}()[\]+?!:*\\]/g, '\\$&');
-  const router = express.Router();
+  // Case-sensitive, as createFetchHandler matches paths.
+  const router = express.Router({ caseSensitive: true });
 
   router.post(
     `${base}/webhook`,
     express.raw({ type: () => true, limit: '1mb' }),
+    bodyError,
     wrap(async (req, res) => {
       if (!Buffer.isBuffer(req.body)) {
         res.status(500).json({ error: 'raw body unavailable: mount tskitRouter before any body parser' });
@@ -55,7 +71,7 @@ export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
 
   router.use(`${base}/ui`, express.static(uiDir, { index: false, fallthrough: false }));
 
-  router.use(`${base}/api`, requireJson, express.json({ limit: '64kb' }), (req, res) => {
+  router.use(`${base}/api`, requireJson, express.json({ limit: '64kb' }), bodyError, (req: Request, res: Response) => {
     (async () => {
       const result = await ts.http.handle({
         method: req.method,

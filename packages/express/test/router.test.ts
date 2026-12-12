@@ -188,6 +188,35 @@ describe('tskitRouter', () => {
     }
   });
 
+  it("answers the body parsers' errors as JSON with their status", async () => {
+    const send = (path: string, body: BodyInit, headers: Record<string, string> = {}) =>
+      fetch(`${base}${path}`, { method: 'POST', body, headers: { 'content-type': 'application/json', 'x-user': 'u_errors', ...headers } });
+    const gzip = new Uint8Array(await new Response(new Blob(['{}']).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+    for (const [label, res, status, error] of [
+      ['invalid JSON', await send('/tskit/api/reports', '{"a":'), 400, 'Invalid JSON'],
+      ['a top-level primitive', await send('/tskit/api/reports', '"x"'), 400, 'Invalid JSON'],
+      ['past 64 kB', await send('/tskit/api/reports', JSON.stringify({ details: 'x'.repeat(64 * 1024) })), 413, 'Payload too large'],
+      ['an unknown content encoding', await send('/tskit/api/reports', '{}', { 'content-encoding': 'nope' }), 415, 'unsupported content encoding "nope"'],
+      ['a corrupt gzip body', await send('/tskit/api/reports', gzip.slice(0, -4), { 'content-encoding': 'gzip' }), 400, 'unexpected end of file'],
+      ['a webhook past 1 MB', await send('/tskit/webhook', new Uint8Array(1024 * 1024 + 1)), 413, 'Payload too large'],
+    ] as const) {
+      expect(res.status, label).toBe(status);
+      expect(res.headers.get('content-type'), label).toMatch(/^application\/json/);
+      expect(await res.json(), label).toEqual({ error });
+    }
+    expect((await send('/tskit/api/me/notifications/read', gzip, { 'content-encoding': 'gzip' })).status).toBe(200);
+  });
+
+  it('matches paths case-sensitively, as createFetchHandler does', async () => {
+    for (const path of ['/TSKIT/api/me', '/tskit/API/me', '/tskit/api/ME', '/tskit/UI/elements.js']) {
+      const res = await call(path, { user: 'u_case' });
+      expect(res.status, path).toBe(404);
+      expect(res.headers.get('content-type') ?? '', path).not.toMatch(/javascript/);
+    }
+    const body = actionBody({ effect: 'warn', item: { id: 'p_1', typeId: 'T_post' }, moderator: true });
+    expect((await call('/tskit/Webhook', { raw: body, headers: { 'coop-signature': signBody(body) } })).status).toBe(404);
+  });
+
   it('serves the elements bundle', async () => {
     const res = await call('/tskit/ui/elements.js');
     expect(res.status).toBe(200);
