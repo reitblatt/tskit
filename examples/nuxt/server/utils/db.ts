@@ -28,9 +28,9 @@ export function prismaExecutor(db: PrismaClient): SqlExecutor<Tx> {
     dialect: 'postgres',
     multipleConnections: true,
     query: (sql, params, o = {}) => (o.tx ?? db).$queryRawUnsafe<Record<string, unknown>[]>(sql, ...params),
-    // tskit's own transactions: a webhook's ledger write runs effects-free but may wait on locks,
-    // so allow longer than Prisma's 5 s default.
-    transaction: (fn) => db.$transaction(fn, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, maxWait: 10_000, timeout: 60_000 }),
+    // A webhook's dispatch transaction, lock wait included, may run banking and effects for up to
+    // 60 s (`webhooks.dispatchMs`): well past Prisma's 5 s default.
+    transaction: (fn) => db.$transaction(fn, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, maxWait: 10_000, timeout: 90_000 }),
     // A transaction client lacks the root client's connection methods (Prisma.TransactionClient
     // omits $connect, $disconnect, $on, $use and $extends).
     isTransaction: (h): h is Tx => typeof h === 'object' && h !== null && typeof (h as Tx).$queryRawUnsafe === 'function' && !('$connect' in h),
