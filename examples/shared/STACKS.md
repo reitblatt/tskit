@@ -17,7 +17,7 @@ tskit's own poller. Reports and appeals always go through tskit's poller.
 | Next.js (App Router) | Prisma | Postgres | poller (started in `instrumentation.ts`) | Prisma is the usual Next.js ORM; Next has no queue, and `next start` is a long-running server |
 | Hono | Drizzle ORM | SQLite | poller | Hono + Drizzle is the usual lightweight pairing; the SQLite example (single instance: no two-instance test) |
 | SvelteKit | Drizzle ORM (`sv add drizzle`) | Postgres | poller | the official SvelteKit add-on; no queue in SvelteKit |
-| Nuxt | Prisma (`@prisma/nuxt`) | Postgres | poller (Nitro plugin) | the official Prisma module; Nitro's scheduled tasks run per minute at best, too coarse for delivery |
+| Nuxt | Prisma (client in a server util) | Postgres | poller (Nitro plugin) | the Prisma Nuxt module is deprecated, so the client is created directly; Nitro's scheduled tasks run per minute at best, too coarse for delivery |
 | React Router 7 (framework mode) | Drizzle ORM | Postgres | poller | the official `node-postgres` template's stack |
 | Koa | Knex | Postgres | queue: graphile-worker | Koa's long-standing query builder; graphile-worker adds jobs with SQL in the same transaction |
 
