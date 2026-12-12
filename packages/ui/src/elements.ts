@@ -34,11 +34,13 @@ function apiBase(el: Element): string {
   ).replace(/\/$/, '');
 }
 
+/** The API refuses any request but GET without `Content-Type: application/json`, body or not. */
 async function api<T>(el: Element, path: string, init?: { method?: string; body?: unknown }): Promise<T> {
+  const method = init?.method ?? 'GET';
   const res = await fetch(`${apiBase(el)}/api${path}`, {
-    method: init?.method ?? 'GET',
+    method,
     credentials: 'same-origin',
-    headers: init?.body === undefined ? { accept: 'application/json' } : { accept: 'application/json', 'content-type': 'application/json' },
+    headers: method === 'GET' ? { accept: 'application/json' } : { accept: 'application/json', 'content-type': 'application/json' },
     body: init?.body === undefined ? undefined : JSON.stringify(init.body),
   });
   const json = (await res.json().catch(() => ({}))) as T & { error?: string };

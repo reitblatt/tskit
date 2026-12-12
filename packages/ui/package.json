@@ -13,10 +13,21 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./html": {
+      "types": "./dist/html.d.ts",
+      "default": "./dist/html.js"
+    },
+    "./serve": {
+      "types": "./dist/serve.d.ts",
+      "default": "./dist/serve.js"
+    },
     "./elements": {
       "types": "./dist/elements.d.ts",
       "default": "./dist/elements.js"
     }
+  },
+  "scripts": {
+    "build": "tsc -b && node scripts/embed-bundle.js"
   },
   "files": [
     "dist"

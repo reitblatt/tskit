@@ -147,9 +147,12 @@ Labels are matched by text (`getByLabel`), buttons by role and name.
 Mount under `/tskit`:
 
 - `POST /tskit/webhook`: the raw body, before any body parser (section 5).
-- `/tskit/api/*`: JSON. Call `ts.http.handle({ method, path, query, body, user })` with `path`
-  below `/tskit/api` (e.g. `/me/reports`), `body` the parsed JSON, `user` `{ id }` of the session
-  user or null; reply `status` with JSON `body`. Limit bodies to 64 kB.
+- `/tskit/api/*`: JSON. Call `ts.http.handle({ method, path, query, body, user, contentType })`
+  with `path` below `/tskit/api` (e.g. `/me/reports`), `body` the parsed JSON, `user` `{ id }` of
+  the session user or null, `contentType` the request's `Content-Type` header; reply `status` with
+  JSON `body`. Limit bodies to 64 kB. `ts.http.handle` answers 415 to any request but GET and
+  HEAD not typed `application/json`, body or not, so a cross-site page needs a CORS preflight; to
+  leave those bodies unparsed, check `refuseContentType(method, contentType)` first.
 - `GET /tskit/ui/*`: static files from `uiDir` (`@tskit/ui`), `elements.js` and its imports, as
   JavaScript.
 

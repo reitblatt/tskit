@@ -61,16 +61,19 @@ export interface EffectContext {
 export type EffectHandler = (ctx: EffectContext) => unknown;
 
 type MaybePromise<T> = T | Promise<T>;
-/** `tx` is the transaction the library is running in (the app's, or its own): query through it when set. */
-export interface HookOptions {
-  tx?: unknown;
+/**
+ * `tx` is the transaction the library is running in (the app's, or its own): query through it when
+ * set. `Tx` is the storage's transaction type (`Kysely<DB>` for `kyselyStorage(db)`).
+ */
+export interface HookOptions<Tx = unknown> {
+  tx?: Tx;
 }
 /** Options of every method that reads or writes storage or calls an app hook. */
-export interface TxOptions {
+export interface TxOptions<Tx = unknown> {
   /** The app's transaction: the call runs inside it and commits with it. */
-  tx?: unknown;
+  tx?: Tx;
 }
-export type Loader = (id: string, opts: HookOptions) => MaybePromise<EntityData | null | undefined>;
+export type Loader<Tx = unknown> = (id: string, opts: HookOptions<Tx>) => MaybePromise<EntityData | null | undefined>;
 
 /** Barriers for multi-instance tests. */
 export interface TestHooks extends DeliveryTestHooks {
@@ -91,34 +94,35 @@ export type SyncResult =
   /** Coop will never accept this payload (400, 413, 422); `item.rejected` is emitted too. */
   | { status: 'rejected'; error: string };
 
-export interface TrustSafetyOptions<M = undefined> {
+/** `Tx`: the transaction type of `storage`, inferred from it; hooks and `{ tx }` options use it. */
+export interface TrustSafetyOptions<M = undefined, Tx = unknown> {
   config: TrustSafetyConfig;
   /** Defaults to the state file next to the config (`.tskit/state.json`). */
   state?: TrustSafetyState;
   /** Where relative `stateFile` paths resolve. Default: cwd. */
   configDir?: string;
-  storage: Storage;
+  storage: Storage<Tx>;
   effects?: Record<string, EffectHandler>;
   /** Entity data by id, keyed by the config's field names. Ref fields hold app ids. */
-  load: Record<string, Loader>;
+  load: Record<string, Loader<Tx>>;
   relations?: {
     /** Items in a thread, oldest first (comments on a post). Sent as report context. */
-    thread?: (threadRef: EntityRef, entity: string, opts: HookOptions) => MaybePromise<EntityRef[]>;
+    thread?: (threadRef: EntityRef, entity: string, opts: HookOptions<Tx>) => MaybePromise<EntityRef[]>;
     /** A user's recent content. Sent as context when the user is reported. */
-    byCreator?: (userRef: EntityRef, opts: HookOptions) => MaybePromise<EntityRef[]>;
+    byCreator?: (userRef: EntityRef, opts: HookOptions<Tx>) => MaybePromise<EntityRef[]>;
   };
   /** Display name of an entity in user-facing messages, e.g. `user: (u) => '@' + u.username`. */
-  describe?: Record<string, (data: EntityData, opts: HookOptions) => string | undefined>;
+  describe?: Record<string, (data: EntityData, opts: HookOptions<Tx>) => string | undefined>;
   /**
    * Whether a user may report an item: only what they can see. Required, so hidden items can't
    * be probed through the report API (a refused report answers like a missing item).
    */
-  canReport: (input: { reporter: EntityRef; target: EntityRef; data: EntityData }, opts: HookOptions) => MaybePromise<boolean>;
+  canReport: (input: { reporter: EntityRef; target: EntityRef; data: EntityData }, opts: HookOptions<Tx>) => MaybePromise<boolean>;
   /**
    * Whether a signed-in user other than the owner may learn an item's moderation state
    * (`GET /tskit/api/status/:ref`). Default: only the owner.
    */
-  canView?: (input: { viewer: EntityRef; target: EntityRef; data: EntityData }, opts: HookOptions) => MaybePromise<boolean>;
+  canView?: (input: { viewer: EntityRef; target: EntityRef; data: EntityData }, opts: HookOptions<Tx>) => MaybePromise<boolean>;
   /** URL Coop, HMA and moderators fetch a media field from. */
   mediaUrl?: MediaUrlFn;
   media?: (ts: AnyTrustSafety) => M;
@@ -130,7 +134,7 @@ export interface TrustSafetyOptions<M = undefined> {
    * How notices reach users. Default `inboxNotify()`: the `tskit_notifications` inbox,
    * `/me/notifications` and `<ts-notifications>`. `false` sends none (and those routes answer 404).
    */
-  notify?: NotifyHook | false;
+  notify?: NotifyHook<Tx> | false;
   webhooks?: {
     /** Postgres: dispatch transactions at once (each holds a pool connection). Default 4. */
     maxConcurrent?: number;
@@ -260,15 +264,24 @@ function race<R>(p: Promise<R>, signal: AbortSignal): Promise<R> {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- plugins and effects accept any media type
-export type AnyTrustSafety = TrustSafety<any>;
+export type AnyTrustSafety = TrustSafety<any, any>;
 
-export class TrustSafety<M = undefined> {
+/**
+ * tskit for one app. `M` is the media plugin's type; `Tx` the storage's transaction type, which
+ * types hooks and every `{ tx }` option. Annotating a variable, field or parameter as plain
+ * `TrustSafety` (or `TrustSafety<M>`) sets `Tx` to `unknown`, so `{ tx }` then takes anything,
+ * a wrong handle included, without a type error. Keep the type `createTrustSafety` infers
+ * (`const ts = createTrustSafety(…)`, `typeof ts`), or spell it out: `TrustSafety<M, Kysely<DB>>`.
+ */
+export class TrustSafety<M = undefined, Tx = unknown> {
   readonly config: TrustSafetyConfig;
   readonly state: TrustSafetyState;
-  readonly storage: Storage;
+  readonly storage: Storage<Tx>;
   readonly media: M;
   readonly userEntity: string;
   readonly messages: Messages;
+  // The private fields drop `Tx` (hooks take it as a parameter, which would make the class
+  // contravariant in it): `TrustSafety<M, Kysely<DB>>` then still fits `TrustSafety<M>`.
   readonly #o: TrustSafetyOptions<M>;
   readonly #coop: NonNullable<TrustSafetyOptions['coop']>;
   readonly #publicKey: KeyObject;
@@ -281,8 +294,11 @@ export class TrustSafety<M = undefined> {
 
   /**
    * The JSON API the UI components call, framework-free: a framework adapter maps its request to
-   * `{ method, path, query, body, user }` (path below the API mount, e.g. `/me`) and sends back
-   * `{ status, body }` as JSON.
+   * `{ method, path, query, body, user, contentType }` (path below the API mount, e.g. `/me`;
+   * `contentType` the `Content-Type` header) and sends back `{ status, body }` as JSON. It answers
+   * 415 to any request but GET and HEAD not typed `application/json` in a `utf-*` charset, body or
+   * not, so a cross-site page can't call it without a CORS preflight. An adapter that parses bodies
+   * first should skip that for requests it will refuse (see `refuseContentType`).
    */
   readonly http = { handle: (req: HttpRequest): Promise<HttpResponse> => handleHttp(this, req) };
   readonly #r3: R3Guard;
@@ -291,7 +307,7 @@ export class TrustSafety<M = undefined> {
   #readying: Promise<void> | undefined;
   #pruneTimer: NodeJS.Timeout | undefined;
 
-  constructor(opts: TrustSafetyOptions<M>) {
+  constructor(opts: TrustSafetyOptions<M, Tx>) {
     validateConfig(opts.config);
     const legacy = opts as { busyTimeoutMs?: unknown; outbox?: unknown };
     if (legacy.busyTimeoutMs !== undefined) throw new ConfigError('busyTimeoutMs is gone: pass { tx } to ts calls inside your transactions instead');
@@ -311,7 +327,8 @@ export class TrustSafety<M = undefined> {
     if (missing.length) {
       throw new ConfigError(`no effect handler for: ${missing.map(([where, effect]) => `${where} '${effect}'`).join(', ')}`);
     }
-    this.#o = opts;
+    // Sound: the library calls the hooks only with this storage's handles.
+    this.#o = opts as TrustSafetyOptions<M>;
     this.#test = opts.testHooks ?? {};
     this.config = opts.config;
     this.state = opts.state ?? loadState(stateFilePath(opts.config, opts.configDir));
@@ -319,7 +336,7 @@ export class TrustSafety<M = undefined> {
     this.userEntity = userEntityKey(opts.config);
     this.messages = { ...DEFAULT_MESSAGES, ...opts.config.notifications?.messages };
     this.#log = opts.log ?? console;
-    this.#notifyHook = opts.notify === undefined ? inboxNotify() : opts.notify;
+    this.#notifyHook = opts.notify === undefined ? inboxNotify() : (opts.notify as NotifyHook | false);
     if (this.#notifyHook !== false && typeof this.#notifyHook !== 'function') throw new ConfigError('notify must be a function, or false');
     this.#publicKey = createPublicKey(this.state.publicSigningKey);
     this.#entityByTypeId = new Map(Object.entries(this.state.itemTypes).map(([entity, typeId]) => [typeId, entity]));
@@ -387,7 +404,7 @@ export class TrustSafety<M = undefined> {
   async #tx<R>(method: string, tx: unknown, fn: (t: StorageTx) => Promise<R>, isolation?: readonly IsolationLevel[]): Promise<R> {
     this.#assertReady();
     try {
-      return await this.storage.transaction(fn, { join: tx, isolation });
+      return await this.storage.transaction(fn, { join: tx as Tx | undefined, isolation });
     } catch (e) {
       if (e instanceof ConnectionTimeoutError && tx === undefined) {
         throw new ConnectionTimeoutError(`a transaction holds the only database connection: pass { tx } to ts.${method}()`);
@@ -397,18 +414,18 @@ export class TrustSafety<M = undefined> {
   }
 
   /** An app hook. Inside a transaction on a single connection, it must finish within `waitMs`. */
-  #hook<R>(name: string, tx: unknown, call: (opts: HookOptions) => MaybePromise<R>): Promise<R> {
-    if (tx === undefined || this.storage.multipleConnections) return Promise.resolve().then(() => call({ tx }));
+  #hook<R>(name: string, tx: unknown, call: (opts: HookOptions<Tx>) => MaybePromise<R>): Promise<R> {
+    if (tx === undefined || this.storage.multipleConnections) return Promise.resolve().then(() => call({ tx: tx as Tx | undefined }));
     // The hook's handle stops working when its call returns or times out (a hook that outlived its
     // bound must not write into the transaction the library carries on with).
     const scoped = this.storage.scopeHandle?.(tx) ?? { handle: tx, end: () => {} };
-    const p = Promise.resolve().then(() => call({ tx: scoped.handle }));
+    const p = Promise.resolve().then(() => call({ tx: scoped.handle as Tx }));
     const s = this.storage.waitMs / 1000;
     return withTimeout(p, this.storage.waitMs, () => new Error(`hook ${name} did not finish in ${s} s (does it query db instead of tx?)`)).finally(() => scoped.end());
   }
 
   /** The app's transaction handle for `ts.<method>(…, { tx })`: binds `tx` to every method. */
-  in(tx: unknown) {
+  in(tx: Tx) {
     const o = { tx };
     return {
       enqueueSync: (ref: EntityRef) => this.enqueueSync(ref, o),
@@ -454,7 +471,7 @@ export class TrustSafety<M = undefined> {
   }
 
   /** The app's data for `ref`, through its `load` hook. */
-  load(ref: EntityRef, opts: TxOptions = {}): Promise<EntityData | null> {
+  load(ref: EntityRef, opts: TxOptions<Tx> = {}): Promise<EntityData | null> {
     return this.#load(ref, opts.tx);
   }
 
@@ -464,13 +481,13 @@ export class TrustSafety<M = undefined> {
     return (await this.#hook(`load.${ref.entity}`, tx, (o) => loader(ref.id, o))) ?? null;
   }
 
-  async toCoopItem(ref: EntityRef, data?: EntityData | null, opts: TxOptions = {}) {
+  async toCoopItem(ref: EntityRef, data?: EntityData | null, opts: TxOptions<Tx> = {}) {
     const d = data ?? (await this.#load(ref, opts.tx));
     return d ? toCoopItem(this.config, this.state, ref, d, this.#o.mediaUrl) : null;
   }
 
   /** App id of the user an item belongs to (the user themself for user entities). */
-  ownerOf(ref: EntityRef, data?: EntityData | null, opts: TxOptions = {}): Promise<string | null> {
+  ownerOf(ref: EntityRef, data?: EntityData | null, opts: TxOptions<Tx> = {}): Promise<string | null> {
     return this.#ownerOf(ref, data, opts.tx);
   }
 
@@ -564,7 +581,7 @@ export class TrustSafety<M = undefined> {
    * `syncItem`. Pass the app's transaction as `tx` and the mark commits or rolls back with the
    * app's write. Enqueue last in the transaction, in a stable order (design-storage.md §6).
    */
-  async enqueueSync(ref: EntityRef, opts: TxOptions = {}): Promise<void> {
+  async enqueueSync(ref: EntityRef, opts: TxOptions<Tx> = {}): Promise<void> {
     this.#entity(ref);
     const now = (this.#test.now ?? Date.now)();
     if (opts.tx === undefined) {
@@ -593,7 +610,7 @@ export class TrustSafety<M = undefined> {
 
   async report(
     input: { reporter: EntityRef; target: EntityRef; policy: string; details?: string; context?: 'auto' | 'none' },
-    opts: TxOptions = {},
+    opts: TxOptions<Tx> = {},
   ): Promise<ReportRow> {
     const { reporter, target } = input;
     if (reporter.entity !== this.userEntity) throw new TsError('invalid', 'reporter must be a user');
@@ -659,7 +676,7 @@ export class TrustSafety<M = undefined> {
     const items = async (refs: EntityRef[]) => {
       const out = [];
       for (const r of refs) {
-        const item = await this.toCoopItem(r, undefined, { tx });
+        const item = await this.toCoopItem(r, undefined, { tx: tx as Tx });
         if (item) out.push(item);
       }
       return out;
@@ -689,7 +706,7 @@ export class TrustSafety<M = undefined> {
     return context;
   }
 
-  async appeal(input: { user: EntityRef; enforcementId: string; reason: string }, opts: TxOptions = {}): Promise<AppealRow> {
+  async appeal(input: { user: EntityRef; enforcementId: string; reason: string }, opts: TxOptions<Tx> = {}): Promise<AppealRow> {
     return this.#tx(
       'appeal',
       opts.tx,
@@ -714,7 +731,7 @@ export class TrustSafety<M = undefined> {
             appealId: id,
             appealedBy: this.coopItemId(input.user),
             appealedAt: createdAt,
-            actionedItem: (await this.toCoopItem(ref, undefined, { tx: t.handle })) ?? this.coopItemId(ref),
+            actionedItem: (await this.toCoopItem(ref, undefined, { tx: t.handle as Tx })) ?? this.coopItemId(ref),
             actionsTaken: [enforcement.coopActionId],
             appealReason: reason,
             violatingPolicies: enforcement.policies.map((p) => ({ id: p.id })),
@@ -1235,20 +1252,20 @@ export class TrustSafety<M = undefined> {
   }
 
   /** Decisions about a user (their content and their account), newest first. */
-  enforcementsFor(user: EntityRef, opts: TxOptions = {}): Promise<EnforcementView[]> {
+  enforcementsFor(user: EntityRef, opts: TxOptions<Tx> = {}): Promise<EnforcementView[]> {
     return this.#tx('enforcementsFor', opts.tx, async (t) =>
       this.#views(t, (await t.find('enforcements', { subject: user.id }, { orderBy: 'seq', desc: true })).filter((e) => e.effect !== 'dismiss')),
     );
   }
 
-  enforcement(id: string, opts: TxOptions = {}): Promise<EnforcementView | null> {
+  enforcement(id: string, opts: TxOptions<Tx> = {}): Promise<EnforcementView | null> {
     return this.#tx('enforcement', opts.tx, async (t) => {
       const e = await t.get('enforcements', id);
       return e ? this.#enforcementView(t, e) : null;
     });
   }
 
-  status(ref: EntityRef, opts: TxOptions = {}): Promise<StatusView> {
+  status(ref: EntityRef, opts: TxOptions<Tx> = {}): Promise<StatusView> {
     return this.#tx('status', opts.tx, (t) => this.#status(t, ref));
   }
 
@@ -1264,7 +1281,7 @@ export class TrustSafety<M = undefined> {
   }
 
   /** What the UI needs about the signed-in user. */
-  me(user: EntityRef, opts: TxOptions = {}): Promise<AccountView> {
+  me(user: EntityRef, opts: TxOptions<Tx> = {}): Promise<AccountView> {
     return this.#tx('me', opts.tx, async (t) => {
       const status = await this.#status(t, user);
       const suspension = status.enforcements.filter((e) => e.state === 'suspended').at(-1);
@@ -1277,11 +1294,11 @@ export class TrustSafety<M = undefined> {
     });
   }
 
-  isActive(user: EntityRef, opts: TxOptions = {}): Promise<boolean> {
+  isActive(user: EntityRef, opts: TxOptions<Tx> = {}): Promise<boolean> {
     return this.#tx('isActive', opts.tx, async (t) => (await this.#status(t, user)).state !== 'suspended');
   }
 
-  reportsBy(user: EntityRef, opts: TxOptions = {}): Promise<ReportView[]> {
+  reportsBy(user: EntityRef, opts: TxOptions<Tx> = {}): Promise<ReportView[]> {
     return this.#tx('reportsBy', opts.tx, async (t) =>
       (await t.find('reports', { reporter: user.id }, { orderBy: 'createdAt', desc: true })).map((r) => ({
         id: r.id,
@@ -1320,7 +1337,7 @@ export class TrustSafety<M = undefined> {
       subject?: string | null;
       notice?: string | false;
     },
-    opts: TxOptions = {},
+    opts: TxOptions<Tx> = {},
   ): Promise<EnforcementRow> {
     let after: (() => unknown)[] = [];
     const row = await this.#tx(
@@ -1364,7 +1381,7 @@ export class TrustSafety<M = undefined> {
   }
 
   /** Sends `user` a notice of the app's own through the `notify` hook (`cause: 'app'`). */
-  async notify(user: EntityRef, n: { kind: string; message: string; link?: string | null; ref?: string | null }, opts: TxOptions = {}): Promise<void> {
+  async notify(user: EntityRef, n: { kind: string; message: string; link?: string | null; ref?: string | null }, opts: TxOptions<Tx> = {}): Promise<void> {
     let after: (() => unknown)[] = [];
     const notice: Notice = { user, kind: n.kind, message: n.message, link: n.link ?? null, ref: n.ref ?? null, cause: 'app' };
     await this.#tx('notify', opts.tx, (t) => this.#notify(t, notice, (after = []), opts.tx !== undefined));
@@ -1391,8 +1408,8 @@ export class TrustSafety<M = undefined> {
     if (!hook) return;
     const queued: (() => unknown)[] = [];
     const internal: NotifyInternal = { t, created: (row) => queued.push(() => this.#emit('notification.created', { notification: row })) };
-    const ctx: NotifyContext & { [NOTIFY_INTERNAL]: NotifyInternal } = {
-      tx: t.handle,
+    const ctx: NotifyContext<Tx> & { [NOTIFY_INTERNAL]: NotifyInternal } = {
+      tx: t.handle as Tx,
       joined,
       afterCommit: (fn) => {
         if (joined) throw new Error('afterCommit is unavailable inside your transaction: use ctx.tx, or deliver after your own commit');
@@ -1401,7 +1418,7 @@ export class TrustSafety<M = undefined> {
       [NOTIFY_INTERNAL]: internal,
     };
     try {
-      await t.savepoint(() => this.#hook('notify', t.handle, (o) => hook(notice, { ...ctx, tx: o.tx })));
+      await t.savepoint(() => this.#hook('notify', t.handle, (o) => hook(notice, { ...ctx, tx: o.tx as Tx })));
       // Joined: the app's commit is out of sight, so nothing that claims a commit (notification.created) is emitted.
       if (!joined) after.push(...queued);
     } catch (error) {
@@ -1416,7 +1433,7 @@ export class TrustSafety<M = undefined> {
     return isInbox(this.#notifyHook);
   }
 
-  inbox(user: EntityRef, opts: TxOptions = {}) {
+  inbox(user: EntityRef, opts: TxOptions<Tx> = {}) {
     return {
       /** Newest first; `limit` is clamped to 1–100. */
       list: (limit = 100) => {
@@ -1431,7 +1448,7 @@ export class TrustSafety<M = undefined> {
     };
   }
 
-  webhookEvents(limit = 50, opts: TxOptions = {}): Promise<WebhookEventRow[]> {
+  webhookEvents(limit = 50, opts: TxOptions<Tx> = {}): Promise<WebhookEventRow[]> {
     return this.#tx('webhookEvents', opts.tx, (t) => t.find('webhook_events', {}, { orderBy: 'receivedAt', desc: true, limit }));
   }
 
@@ -1448,7 +1465,7 @@ export class TrustSafety<M = undefined> {
   }
 
   /** Whether `viewer` may see `target`'s moderation state: its owner, or whom `canView` allows. */
-  async canView(viewer: EntityRef, target: EntityRef, opts: TxOptions = {}): Promise<'owner' | 'viewer' | false> {
+  async canView(viewer: EntityRef, target: EntityRef, opts: TxOptions<Tx> = {}): Promise<'owner' | 'viewer' | false> {
     const data = await this.#load(target, opts.tx);
     if (!data) return false;
     if ((await this.#ownerOf(target, data, opts.tx)) === viewer.id) return 'owner';
@@ -1483,6 +1500,7 @@ export class TrustSafety<M = undefined> {
   }
 }
 
-export function createTrustSafety<M = undefined>(opts: TrustSafetyOptions<M>): TrustSafety<M> {
+/** `Tx` is inferred from `storage` (`Storage<Tx>`): hooks and `{ tx }` options get its transaction type. */
+export function createTrustSafety<M = undefined, Tx = unknown>(opts: TrustSafetyOptions<M, Tx>): TrustSafety<M, Tx> {
   return new TrustSafety(opts);
 }

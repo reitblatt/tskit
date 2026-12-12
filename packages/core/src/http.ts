@@ -11,11 +11,55 @@ export interface HttpRequest {
   body?: unknown;
   /** The signed-in user, from the app's auth. */
   user?: { id: string } | null;
+  /**
+   * The request's `Content-Type` header, as sent. Every method but GET and HEAD needs
+   * `application/json` in a `utf-*` charset, body or not; anything else is a 415.
+   */
+  contentType?: string | null;
 }
 
 export interface HttpResponse {
   status: number;
   body: unknown;
+}
+
+/**
+ * For a request typed `contentType`: its JSON `charset`, lower-case (`utf-8` if it has none or an
+ * empty one), and the `TextDecoder` encoding for it; or, for any other type or charset, the error
+ * of the 415 to answer. As `express.json()`: only `utf-*` charsets, here the ones `TextDecoder`
+ * knows (`utf-8`, `utf-16`, `utf-16le`, `utf-16be`), and other charsets are refused with its
+ * message. `ts.http.handle` and `createFetchHandler` both check with it.
+ */
+export function jsonContentType(contentType: string | null | undefined): { charset: string; encoding: string } | { error: string } {
+  const [type, ...params] = (contentType ?? '').split(';');
+  if (type!.trim().toLowerCase() !== 'application/json') return { error: 'Send JSON: Content-Type application/json' };
+  let charset = 'utf-8';
+  for (const param of params) {
+    const eq = param.indexOf('=');
+    if (eq < 0 || param.slice(0, eq).trim().toLowerCase() !== 'charset') continue;
+    charset = param.slice(eq + 1).trim().replace(/^"(.*)"$/, '$1').toLowerCase() || 'utf-8';
+    break;
+  }
+  let encoding: string | undefined;
+  try {
+    if (charset.startsWith('utf-')) encoding = new TextDecoder(charset).encoding;
+  } catch {
+    // An unknown label.
+  }
+  return encoding ? { charset, encoding } : { error: `unsupported charset "${charset.toUpperCase()}"` };
+}
+
+/**
+ * The 415 for a request `ts.http.handle` won't take: any method but GET and HEAD not typed JSON. A
+ * cross-site page can send `Content-Type: application/json` only after a CORS preflight, which the
+ * API doesn't grant, so it can't change a signed-in user's state: not with a form, a no-cors
+ * `fetch` or `navigator.sendBeacon`.
+ */
+export function refuseContentType(method: string, contentType: string | null | undefined): HttpResponse | null {
+  const m = method.toUpperCase();
+  if (m === 'GET' || m === 'HEAD') return null;
+  const type = jsonContentType(contentType);
+  return 'error' in type ? { status: 415, body: { error: type.error } } : null;
 }
 
 type Route = { method: string; path: RegExp; auth: boolean; run: (ts: AnyTrustSafety, req: HttpRequest, user: EntityRef, params: string[]) => Promise<HttpResponse> | HttpResponse };
@@ -94,6 +138,8 @@ const ROUTES: Route[] = [
 
 /** `ts.http.handle()`: the route table of the JSON API. */
 export async function handleHttp(ts: AnyTrustSafety, req: HttpRequest): Promise<HttpResponse> {
+  const refused = refuseContentType(req.method, req.contentType);
+  if (refused) return refused;
   const method = req.method.toUpperCase();
   const path = req.path.replace(/\/+$/, '') || '/';
   for (const route of ROUTES) {

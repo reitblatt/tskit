@@ -7,10 +7,10 @@ of what follows.
 
 | Package | What |
 | --- | --- |
-| `@tskit/core` | `defineConfig`, `createTrustSafety`: item sync, reports/appeals, webhooks, ledger, notifications, migrations |
+| `@tskit/core` | `defineConfig`, `createTrustSafety`: item sync, reports/appeals, webhooks, ledger, notifications, migrations; `createFetchHandler` (webhook + JSON API on `Request`/`Response`) |
 | `@tskit/kysely` | `kyselyStorage(db)` for Postgres and SQLite, `nodeSqlite` (`node:sqlite` for Kysely) |
 | `@tskit/express` | `tskitRouter` (webhook + JSON API + UI bundle), `requireActive` |
-| `@tskit/ui` | Web Components (`<ts-report-button>`, `<ts-my-reports>`, `<ts-notifications>`, `<ts-appeal-form>`, …) and SSR helpers |
+| `@tskit/ui` | Web Components (`<ts-report-button>`, `<ts-my-reports>`, `<ts-notifications>`, `<ts-appeal-form>`, …) and SSR helpers (`@tskit/ui/html`, no Node APIs); `createUiServer`/`serveUi` (`@tskit/ui/serve`) and `uiDir` serve the bundle |
 | `@tskit/media` | HMA upload gate, add-to-bank, signed media URLs |
 | `@tskit/cli` | `tskit sync`, `tskit doctor`, `tskit migrations sql`, `tskit migrate`, `tskit webhooks list/replay` |
 | `@tskit/testing` | `Moderator` (decide jobs via GraphQL or Coop's console), image fixtures, browser bootstrap |
@@ -120,6 +120,44 @@ Notices to users go to tskit's inbox (`<ts-notifications>`) by default. To send 
 pass `notify: async (notice, { tx }) => …`: it runs in the decision's transaction, so a row
 written through `tx` commits with the decision.
 
+### Frameworks on `Request`/`Response`
+
+Hono, Next.js route handlers, SvelteKit, React Router and Nitro/Nuxt get the same routes from
+`createFetchHandler` and `createUiServer`. Each resolves to `null` for paths that aren't tskit's:
+
+```js
+import { createFetchHandler } from '@tskit/core';
+import { createUiServer } from '@tskit/ui/serve';
+
+// SvelteKit, for example. getUser's second argument is the handler's: whatever holds the session
+// (SvelteKit's `event`, Hono's `c`, React Router's `context`, Nuxt's `event`).
+const tskit = createFetchHandler(ts, { getUser: (request, event) => event.locals.user && { id: event.locals.user.id } });
+const ui = createUiServer(); // the same `basePath` option as createFetchHandler's, if any
+
+export const handle = async ({ event, resolve }) => (await tskit(event.request, event)) ?? ui(event.request) ?? resolve(event);
+```
+
+- The webhook gets the exact bytes, at most 1 MB; the API takes JSON objects or arrays in UTF-8
+  (the default) or UTF-16, labelled `utf-*` as `express.json()` requires, at most 64 kB, or no
+  body. Both are counted as the body streams, and past the limit the handler stops reading and
+  answers 413. Pass a `Request` whose body stream applies backpressure: h3's `toWebRequest` queues
+  the whole body as it arrives (build one from `Readable.toWeb(req)`).
+- Every API request but GET and HEAD must carry `Content-Type: application/json`, body or not, or
+  it is a 415: a cross-site page can send that header only after a CORS preflight, so a form, a
+  no-cors `fetch` or `navigator.sendBeacon` can't change a signed-in user's state. Adapters pass
+  the header to `ts.http.handle` as `contentType` and core enforces the rule;
+  `createFetchHandler` and Express's `tskitRouter` check it with `refuseContentType` before
+  reading the body.
+- `createFetchHandler`, `createUiServer` and `tskitRouter` take the same `basePath` (default
+  `/tskit`), normalized alike, and throw at creation for one no request path can match.
+  `serveUi(request, { basePath })` is the one-call form of `createUiServer`.
+- `createUiServer` carries the bundle in its own module, so it works where a bundler (Next.js, Vite,
+  Nitro) moves the package, without `serverExternalPackages` or `ssr.external`. `uiDir` (a directory
+  found next to the module) is for static file servers such as `express.static`, in unbundled code.
+- Pages, including browser code, import the HTML helpers from `@tskit/ui/html`.
+- Hooks and `{ tx }` are typed by your storage's transaction type: with `kyselyStorage(db)`, `tx`
+  is a `Kysely<DB>`.
+
 ## 3. Tables
 
 ```bash
@@ -164,4 +202,11 @@ await mod.decide({ entity: 'post', id }, 'remove', { policy: 'spam' });
 pnpm install && pnpm build   # from the repo root
 pnpm test                    # unit tests (vitest)
 pnpm lint                    # type-check
+pnpm audit:packages          # advisories in the library's dependencies only
 ```
+
+`createUiServer` and `serveUi` serve `packages/ui/dist/bundle.js`, which
+`packages/ui/scripts/embed-bundle.js` writes from tsc's output after tsc. A bare `tsc -b` (watch
+mode, an IDE build) leaves it stale, and they serve the components as last embedded; `uiDir` and
+`tskitRouter` read `dist` directly and are current. `pnpm build`, `pnpm lint`, `pnpm test`,
+`pnpm --filter @tskit/ui build` and `node packages/ui/scripts/embed-bundle.js` rewrite it.

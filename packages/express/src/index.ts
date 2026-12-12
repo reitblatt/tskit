@@ -1,15 +1,40 @@
-import type { AnyTrustSafety } from '@tskit/core';
+import { type AnyTrustSafety, normalizeBasePath, refuseContentType } from '@tskit/core';
 import { uiDir } from '@tskit/ui';
-import express, { type NextFunction, type Request, type RequestHandler, type Response, type Router } from 'express';
+import express, { type ErrorRequestHandler, type NextFunction, type Request, type RequestHandler, type Response, type Router } from 'express';
 
 export type GetUser = (req: Request) => { id: string } | null | undefined | Promise<{ id: string } | null | undefined>;
 
 export interface RouterOptions {
-  /** Your auth: who is making this request. Every /tskit/api route authorizes against it. */
+  /** Your auth: who is making this request. Every `{basePath}/api` route authorizes against it. */
   getUser: GetUser;
-  /** Mount point. Default `/tskit`. */
+  /**
+   * Mount point. Default `/tskit`. Normalized as `createFetchHandler` does: a leading slash is
+   * added and trailing ones dropped; a value no request path can match throws here.
+   */
   basePath?: string;
 }
+
+/** `ts.http.handle`'s 415, before `express.json()` reads the body of a request it will refuse. */
+const requireJson: RequestHandler = (req, res, next) => {
+  const refused = refuseContentType(req.method, req.get('content-type'));
+  if (refused) {
+    res.status(refused.status).json(refused.body);
+    return;
+  }
+  next();
+};
+
+/** A body parser's error as `{ error }` JSON with its status, as `createFetchHandler` answers it. */
+const bodyError: ErrorRequestHandler = (err: { status?: unknown; expose?: unknown; type?: unknown; message?: unknown }, _req, res, _next) => {
+  const status = typeof err?.status === 'number' ? err.status : 500;
+  if (status >= 500 || err.expose !== true) {
+    console.error('[tskit]', err);
+    res.status(500).json({ error: 'Something went wrong' });
+    return;
+  }
+  const error = err.type === 'entity.parse.failed' ? 'Invalid JSON' : err.type === 'entity.too.large' ? 'Payload too large' : String(err.message);
+  res.status(status).json({ error });
+};
 
 const wrap =
   (fn: (req: Request, res: Response) => Promise<unknown>): RequestHandler =>
@@ -21,14 +46,19 @@ const wrap =
  *   POST {base}/webhook        every Coop callback (raw body, signature verified)
  *   {base}/api/*               JSON API for the UI components (`ts.http`)
  *   GET  {base}/ui/elements.js the Web Components bundle
+ * Paths match case-sensitively, and a body the parsers refuse (too large, invalid JSON, an
+ * unsupported content encoding) answers `{ error }` JSON with its status, as `createFetchHandler`.
  */
 export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
-  const base = (opts.basePath ?? '/tskit').replace(/\/$/, '');
-  const router = express.Router();
+  // Normalized as createFetchHandler does, then escaped so Express reads it as literal text.
+  const base = normalizeBasePath(opts.basePath).replace(/[{}()[\]+?!:*\\]/g, '\\$&');
+  // Case-sensitive, as createFetchHandler matches paths.
+  const router = express.Router({ caseSensitive: true });
 
   router.post(
     `${base}/webhook`,
     express.raw({ type: () => true, limit: '1mb' }),
+    bodyError,
     wrap(async (req, res) => {
       if (!Buffer.isBuffer(req.body)) {
         res.status(500).json({ error: 'raw body unavailable: mount tskitRouter before any body parser' });
@@ -41,9 +71,16 @@ export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
 
   router.use(`${base}/ui`, express.static(uiDir, { index: false, fallthrough: false }));
 
-  router.use(`${base}/api`, express.json({ limit: '64kb' }), (req, res) => {
+  router.use(`${base}/api`, requireJson, express.json({ limit: '64kb' }), bodyError, (req: Request, res: Response) => {
     (async () => {
-      const result = await ts.http.handle({ method: req.method, path: req.path, query: req.query, body: req.body, user: await opts.getUser(req) });
+      const result = await ts.http.handle({
+        method: req.method,
+        path: req.path,
+        query: req.query,
+        body: req.body,
+        user: await opts.getUser(req),
+        contentType: req.get('content-type'),
+      });
       res.status(result.status).json(result.body);
     })().catch((e) => {
       console.error('[tskit api]', e);

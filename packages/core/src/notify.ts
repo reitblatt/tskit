@@ -13,9 +13,9 @@ export interface Notice {
   cause: 'decision' | 'released' | 'report_resolved' | 'appeal_decided' | 'gate' | 'app';
 }
 
-export interface NotifyContext {
+export interface NotifyContext<Tx = unknown> {
   /** The transaction the decision is written in (the app's, when joined): write or enqueue through it. */
-  tx: unknown;
+  tx: Tx;
   /** True inside the app's transaction (`{ tx }` passed to tskit), whose commit tskit can't see. */
   joined: boolean;
   /**
@@ -32,7 +32,7 @@ export interface NotifyContext {
  * decision commits only if the app's transaction does, and `notify.failed` is emitted when the
  * call returns, whatever the app then does.
  */
-export type NotifyHook = (n: Notice, ctx: NotifyContext) => Promise<void>;
+export type NotifyHook<Tx = unknown> = (n: Notice, ctx: NotifyContext<Tx>) => Promise<void>;
 
 /** What the library hands its own inbox hook beside the public context. */
 export const NOTIFY_INTERNAL = Symbol('tskit.notify');
@@ -45,7 +45,7 @@ export interface NotifyInternal {
 const inboxes = new WeakSet<NotifyHook>();
 
 /** Whether `hook` is tskit's inbox: then `ts.inbox()`'s routes and `<ts-notifications>` are served. */
-export const isInbox = (hook: NotifyHook | false | undefined): boolean => Boolean(hook && inboxes.has(hook));
+export const isInbox = <Tx>(hook: NotifyHook<Tx> | false | undefined): boolean => Boolean(hook && inboxes.has(hook as NotifyHook));
 
 /**
  * The default `notify` hook: writes the notice to `tskit_notifications` in the decision's

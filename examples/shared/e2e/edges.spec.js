@@ -1,5 +1,5 @@
 // Edge cases of the Coop integration: proactive rules, webhook verification and replay, duplicate
-// reports, and content changing or disappearing after a report.
+// reports, content changing or disappearing after a report, and writes to the API not typed JSON.
 import { expect, test } from '@playwright/test';
 
 import {
@@ -12,6 +12,7 @@ import {
   expectPostShows,
   expectReportStatus,
   expectWebhook,
+  images,
   mod,
   newUser,
   post,
@@ -204,4 +205,34 @@ test('race: author deletes a reported comment before the moderator decides; the 
   const debug = await debugItem(request, comment(commentId));
   expect(debug.status).toBe('deleted');
   expect(debug.ledger.enforcements).toEqual([]);
+});
+
+test('api: a write not typed JSON is a 415, so a cross-site request cannot mark notifications read', async ({ browser, baseURL }) => {
+  const { page } = await newUser(browser, 'csrf');
+  // The upload gate blocks a known-bad image and notifies its author at once.
+  await createPost(page, { title: 'Picture', body: 'just a picture', image: images.knownBad() });
+  const unread = async () => (await (await page.request.get('/tskit/api/me/notifications')).json()).unread;
+  const before = await unread();
+  expect(before).toBeGreaterThan(0);
+
+  // What a form, a no-cors fetch or navigator.sendBeacon sends without a CORS preflight. Sent from
+  // the app's own origin, so a framework's own check of cross-site forms (SvelteKit's) lets them
+  // through, and the refusal is tskit's.
+  const url = '/tskit/api/me/notifications/read';
+  const headers = { origin: new URL(baseURL).origin };
+  for (const [label, send] of [
+    ['no body and no content type', () => page.request.post(url, { headers })],
+    ['text/plain', () => page.request.post(url, { data: '{}', headers: { ...headers, 'content-type': 'text/plain' } })],
+    ['a form', () => page.request.post(url, { form: { a: '1' }, headers })],
+  ]) {
+    const res = await send();
+    expect(res.status(), label).toBe(415);
+    expect(await res.json(), label).toEqual({ error: 'Send JSON: Content-Type application/json' });
+  }
+  expect(await unread()).toBe(before);
+
+  // What <ts-notifications mark-read> sends.
+  const ok = await page.request.post(url, { data: {} });
+  expect(ok.status()).toBe(200);
+  expect(await unread()).toBe(0);
 });
