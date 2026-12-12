@@ -25,6 +25,7 @@ async function handle(req: Request) {
     query: Object.fromEntries(url.searchParams),
     body,
     user: user && { id: user.id },
+    contentType: req.headers.get('content-type'),
   });
   return Response.json(result.body ?? null, { status: result.status });
 }
