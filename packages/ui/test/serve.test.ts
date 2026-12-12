@@ -56,6 +56,20 @@ describe('serveUi', () => {
     expect(serveUi('/tskit/ui/elements.js?v=1')!.status).toBe(200);
   });
 
+  it('normalizes basePath and rejects one no path can match', () => {
+    for (const basePath of ['mod', '/mod', 'mod/', '//mod//']) expect(serveUi('/mod/ui/elements.js', { basePath })?.status, basePath).toBe(200);
+    expect(serveUi('/ui/elements.js', { basePath: '/' })!.status).toBe(200);
+    expect(serveUi('/my%20app/ui/elements.js', { basePath: '/my app' })!.status).toBe(200);
+    for (const basePath of ['/a?b', '/a#b', '/a/../b', '/a/./b', '/%2e%2e/b', '/a\\b']) expect(() => serveUi('/a/ui/elements.js', { basePath }), basePath).toThrow(/basePath/);
+  });
+
+  it('reads a string as a pathname only, never as a URL with a host', () => {
+    for (const path of ['//evil.test/tskit/ui/elements.js', '\\\\evil.test/tskit/ui/elements.js', '/\\evil.test/tskit/ui/elements.js', 'http://evil.test/tskit/ui/elements.js']) {
+      expect(serveUi(path), path).toBeNull();
+    }
+    expect(serveUi('tskit/ui/elements.js')!.status).toBe(200);
+  });
+
   it('serves only the bundle: other dist files, encoded traversal and prototype keys are 404', () => {
     const paths = [
       '/tskit/ui/index.js',
@@ -85,6 +99,13 @@ describe('serveUi', () => {
       expect(get(path), path).toBeNull();
     }
     expect(serveUi('/tskit/ui/x/../elements.js')!.status).toBe(200);
+  });
+
+  it('compares If-None-Match weakly: W/ prefixes, lists and *', () => {
+    const etag = get('/tskit/ui/elements.js')!.headers.get('etag')!;
+    const status = (inm: string) => get('/tskit/ui/elements.js', { headers: { 'if-none-match': inm } })!.status;
+    for (const inm of [etag, `W/${etag}`, `"a",W/${etag}`, `"a" , ${etag} ,"b"`, '*', ' * ']) expect(status(inm), inm).toBe(304);
+    for (const inm of ['"a"', `W/"x${etag.slice(1)}`, etag.slice(1, -1), `"a", "b"`, '"*"']) expect(status(inm), inm).toBe(200);
   });
 
   it('answers HEAD without a body, 304 on a matching ETag, 405 for other methods', async () => {
