@@ -266,6 +266,13 @@ function race<R>(p: Promise<R>, signal: AbortSignal): Promise<R> {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- plugins and effects accept any media type
 export type AnyTrustSafety = TrustSafety<any, any>;
 
+/**
+ * tskit for one app. `M` is the media plugin's type; `Tx` the storage's transaction type, which
+ * types hooks and every `{ tx }` option. Annotating a variable, field or parameter as plain
+ * `TrustSafety` (or `TrustSafety<M>`) sets `Tx` to `unknown`, so `{ tx }` then takes anything,
+ * a wrong handle included, without a type error. Keep the type `createTrustSafety` infers
+ * (`const ts = createTrustSafety(…)`, `typeof ts`), or spell it out: `TrustSafety<M, Kysely<DB>>`.
+ */
 export class TrustSafety<M = undefined, Tx = unknown> {
   readonly config: TrustSafetyConfig;
   readonly state: TrustSafetyState;

@@ -124,9 +124,12 @@ function annotations() {
   const sMediaAnnotated: TrustSafety<Media> = sMedia;
   takesMediaTs(sMedia);
 
-  // The inferred type keeps `{ tx }` typed.
+  // The inferred type keeps `{ tx }` typed; the annotations loosen it to `unknown`, as
+  // TrustSafety's doc comment warns.
   // @ts-expect-error: not a transaction of this storage
   void kMedia.status(ref, { tx: client });
+  void kAnnotated.status(ref, { tx: client });
+  void kMediaAnnotated.status(ref, { tx: 'anything' });
   return [kAnnotated, kMediaAnnotated, sAnnotated, sMediaAnnotated];
 }
 
