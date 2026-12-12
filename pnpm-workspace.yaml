@@ -1,3 +1,18 @@
 packages:
   - packages/*
   - examples/*
+allowBuilds:
+  # Nuxt's bundler: it runs from its platform package (an optional dependency),
+  # so its postinstall, which only verifies that binary, isn't needed.
+  esbuild: false
+  # Prisma's CLI downloads its schema engine on first use (generate, migrate), so its postinstall
+  # download isn't needed.
+  '@prisma/engines': false
+  prisma: false
+overrides:
+  # @prisma/config 7.10.1 pins effect 3.20.0 (GHSA-7589-6fvf-x4pw, fixed in 3.22.1).
+  effect: ^3.22.6
+  # nitropack 2.14.0: @vercel/nft's node-pre-gyp pulls tar 7 and archiver's readdir-glob
+  # minimatch 10, both with advisories fixed in the next major only.
+  '@mapbox/node-pre-gyp>tar': ^8.0.2
+  'readdir-glob>minimatch': ^11.0.8
