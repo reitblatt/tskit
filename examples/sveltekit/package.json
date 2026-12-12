@@ -1,0 +1,38 @@
+{
+  "name": "@tskit-examples/sveltekit",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "The tskit reference app on SvelteKit, Drizzle ORM and Postgres, with tskit's poller",
+  "engines": {
+    "node": ">=24"
+  },
+  "imports": {
+    "#lib/*": "./src/lib/*"
+  },
+  "scripts": {
+    "build": "vite build",
+    "start": "node start.js",
+    "dev": "vite dev",
+    "provision": "pnpm --filter @tskit-examples/shared provision sveltekit",
+    "sync": "tskit sync",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@tskit-examples/shared": "workspace:*",
+    "@tskit/core": "workspace:*",
+    "@tskit/media": "workspace:*",
+    "@tskit/ui": "workspace:*",
+    "drizzle-orm": "^0.45.4",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@sveltejs/adapter-node": "^6.0.7",
+    "@sveltejs/kit": "^3.5.2",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@tskit/cli": "workspace:*",
+    "svelte": "^5.60.2",
+    "vite": "^8.4.1"
+  }
+}
