@@ -1,3 +1,15 @@
 packages:
   - packages/*
   - examples/*
+allowBuilds:
+  # Nuxt's esbuild runs from its platform package (an optional dependency); no install script needed.
+  esbuild: false
+  '@prisma/engines': true
+  prisma: true
+overrides:
+  # @prisma/config 7.10.1 pins effect 3.20.0 (GHSA-7589-6fvf-x4pw, fixed in 3.22.1).
+  effect: ^3.22.6
+  # nitropack 2.14.0 (Nuxt): @vercel/nft's node-pre-gyp pulls tar 7 and archiver's readdir-glob
+  # minimatch 10, both with advisories fixed in the next major only.
+  '@mapbox/node-pre-gyp>tar': ^8.0.2
+  'readdir-glob>minimatch': ^11.0.8
