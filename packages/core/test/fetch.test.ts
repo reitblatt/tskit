@@ -209,6 +209,59 @@ describe('createFetchHandler: errors', () => {
   });
 });
 
+describe('createFetchHandler: unreadable bodies', () => {
+  /** A body that sends one chunk, then fails, as when the client goes away mid-upload. */
+  const failing = () =>
+    new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('{"a":'));
+      },
+      pull(c) {
+        c.error(new Error('aborted'));
+      },
+    });
+
+  it('400 without logging an error when the body stream fails mid-read', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { ts, raw } = stub();
+      const handler = createFetchHandler(ts, { getUser: () => null });
+      for (const req of [post('/tskit/webhook', failing()), post('/tskit/api/reports', failing(), { 'content-type': 'application/json' })]) {
+        const res = (await handler(req))!;
+        expect(res.status).toBe(400);
+        expect(await res.json()).toEqual({ error: 'Request body could not be read' });
+      }
+      expect(raw.handleWebhook).not.toHaveBeenCalled();
+      expect(raw.http.handle).not.toHaveBeenCalled();
+      expect(log).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('500 saying so when something read the body first', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { ts, raw } = stub();
+      const handler = createFetchHandler(ts, { getUser: () => null });
+      const used = [post('/tskit/webhook', '{}'), post('/tskit/api/reports', '{}', { 'content-type': 'application/json' })];
+      for (const req of used) await req.text();
+      const locked = post('/tskit/webhook', '{}');
+      locked.body!.getReader();
+      for (const req of [...used, locked]) {
+        const res = (await handler(req))!;
+        expect(res.status).toBe(500);
+        expect(await res.json()).toEqual({ error: 'request body already read: pass createFetchHandler the request before anything reads its body' });
+      }
+      expect(raw.handleWebhook).not.toHaveBeenCalled();
+      expect(raw.http.handle).not.toHaveBeenCalled();
+      expect(log).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
+  });
+});
+
 describe('createFetchHandler with a TrustSafety', async () => {
   const app = await makeApp();
   afterAll(() => app.ts.close());

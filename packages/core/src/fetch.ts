@@ -22,25 +22,44 @@ const WEBHOOK_BODY_LIMIT = 1024 * 1024;
 const API_BODY_LIMIT = 64 * 1024;
 
 const json = (body: unknown, status: number, headers?: Record<string, string>) => Response.json(body ?? null, { status, headers });
-const tooLarge = () => json({ error: 'Payload too large' }, 413);
+
+/** A request the handler refuses with `status`: answered with `message`, not logged. */
+class RequestError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 
 /**
- * The request body's exact bytes, or `null` once it exceeds `limit` (by `content-length`, or
- * counted while it streams, so chunked bodies are bounded too). Past the limit it stops reading
- * and releases the stream unread rather than cancelling it, which could close the connection
- * before the 413 is sent.
+ * The request body's exact bytes. Past `limit` (by `content-length`, or counted while it streams,
+ * so chunked bodies are bounded too) it throws 413: it stops reading and releases the stream unread
+ * rather than cancelling it, which could close the connection before the 413 is sent. A stream
+ * that fails mid-read (the client went away) throws 400.
  */
-async function readBodyLimited(request: Request, limit: number): Promise<Uint8Array | null> {
+async function readBodyLimited(request: Request, limit: number): Promise<Uint8Array> {
+  if (request.bodyUsed || request.body?.locked) {
+    throw new RequestError(500, 'request body already read: pass createFetchHandler the request before anything reads its body');
+  }
   const declared = request.headers.get('content-length');
-  if (declared !== null && Number(declared) > limit) return null;
+  if (declared !== null && Number(declared) > limit) throw new RequestError(413, 'Payload too large');
   if (!request.body) return new Uint8Array(0);
   const chunks: Uint8Array[] = [];
   let size = 0;
   const reader = request.body.getReader();
   try {
-    for (let r = await reader.read(); !r.done; r = await reader.read()) {
+    for (;;) {
+      let r: Awaited<ReturnType<typeof reader.read>>;
+      try {
+        r = await reader.read();
+      } catch {
+        throw new RequestError(400, 'Request body could not be read');
+      }
+      if (r.done) break;
       size += r.value.byteLength;
-      if (size > limit) return null;
+      if (size > limit) throw new RequestError(413, 'Payload too large');
       chunks.push(r.value);
     }
   } finally {
@@ -72,7 +91,6 @@ export function createFetchHandler<C = void>(ts: AnyTrustSafety, opts: FetchHand
   async function webhook(request: Request): Promise<Response> {
     if (request.method.toUpperCase() !== 'POST') return json({ error: 'Method not allowed' }, 405, { allow: 'POST' });
     const rawBody = await readBodyLimited(request, WEBHOOK_BODY_LIMIT);
-    if (!rawBody) return tooLarge();
     const result = await ts.handleWebhook({ rawBody, signature: request.headers.get('coop-signature'), deliveryId: request.headers.get('coop-delivery-id') });
     return json(result.body, result.status);
   }
@@ -81,7 +99,6 @@ export function createFetchHandler<C = void>(ts: AnyTrustSafety, opts: FetchHand
     let body: unknown;
     if (isJson(request.headers.get('content-type'))) {
       const raw = await readBodyLimited(request, API_BODY_LIMIT);
-      if (!raw) return tooLarge();
       if (raw.byteLength) {
         try {
           body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
@@ -109,6 +126,7 @@ export function createFetchHandler<C = void>(ts: AnyTrustSafety, opts: FetchHand
     try {
       return isWebhook ? await webhook(request) : await api(request, url, context);
     } catch (e) {
+      if (e instanceof RequestError) return json({ error: e.message }, e.status);
       console.error('[tskit]', e);
       return json({ error: 'Something went wrong' }, 500);
     }
