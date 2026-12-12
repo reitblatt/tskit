@@ -1,3 +1,10 @@
 packages:
   - packages/*
   - examples/*
+allowBuilds:
+  # Vite's and drizzle-kit's bundler: it runs from its platform package (an optional dependency),
+  # so its postinstall, which only verifies that binary, isn't needed.
+  esbuild: false
+overrides:
+  # drizzle-kit 0.31 -> @esbuild-kit/core-utils pins esbuild ~0.18 (GHSA-67mh-4wv8-2f99, fixed in 0.25.0).
+  '@esbuild-kit/core-utils>esbuild': ^0.25.12
