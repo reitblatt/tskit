@@ -7,10 +7,10 @@ of what follows.
 
 | Package | What |
 | --- | --- |
-| `@tskit/core` | `defineConfig`, `createTrustSafety`: item sync, reports/appeals, webhooks, ledger, notifications, migrations |
+| `@tskit/core` | `defineConfig`, `createTrustSafety`: item sync, reports/appeals, webhooks, ledger, notifications, migrations; `createFetchHandler` (webhook + JSON API on `Request`/`Response`) |
 | `@tskit/kysely` | `kyselyStorage(db)` for Postgres and SQLite, `nodeSqlite` (`node:sqlite` for Kysely) |
 | `@tskit/express` | `tskitRouter` (webhook + JSON API + UI bundle), `requireActive` |
-| `@tskit/ui` | Web Components (`<ts-report-button>`, `<ts-my-reports>`, `<ts-notifications>`, `<ts-appeal-form>`, …) and SSR helpers |
+| `@tskit/ui` | Web Components (`<ts-report-button>`, `<ts-my-reports>`, `<ts-notifications>`, `<ts-appeal-form>`, …) and SSR helpers (`@tskit/ui/html`, no Node APIs); `serveUi` (`@tskit/ui/serve`) and `uiDir` serve the bundle |
 | `@tskit/media` | HMA upload gate, add-to-bank, signed media URLs |
 | `@tskit/cli` | `tskit sync`, `tskit doctor`, `tskit migrations sql`, `tskit migrate`, `tskit webhooks list/replay` |
 | `@tskit/testing` | `Moderator` (decide jobs via GraphQL or Coop's console), image fixtures, browser bootstrap |
@@ -120,6 +120,33 @@ Notices to users go to tskit's inbox (`<ts-notifications>`) by default. To send 
 pass `notify: async (notice, { tx }) => …`: it runs in the decision's transaction, so a row
 written through `tx` commits with the decision.
 
+### Frameworks on `Request`/`Response`
+
+Hono, Next.js route handlers, SvelteKit, React Router and Nitro/Nuxt get the same routes from
+`createFetchHandler` and `serveUi`. Each resolves to `null` for paths that aren't tskit's:
+
+```js
+import { createFetchHandler } from '@tskit/core';
+import { serveUi } from '@tskit/ui/serve';
+
+// SvelteKit, for example. getUser's second argument is the handler's: whatever holds the session
+// (SvelteKit's `event`, Hono's `c`, React Router's `context`, Nuxt's `event`).
+const tskit = createFetchHandler(ts, { getUser: (request, event) => event.locals.user && { id: event.locals.user.id } });
+
+export const handle = async ({ event, resolve }) => (await tskit(event.request, event)) ?? serveUi(event.request) ?? resolve(event);
+```
+
+- The webhook gets the exact bytes, at most 1 MB; the API takes JSON bodies (other content types
+  arrive without one), at most 64 kB. Both are counted as the body streams, and past the limit the
+  handler stops reading and answers 413. Pass a `Request` whose body stream applies backpressure:
+  h3's `toWebRequest` queues the whole body as it arrives (build one from `Readable.toWeb(req)`).
+- `serveUi` carries the bundle in its own module, so it works where a bundler (Next.js, Vite,
+  Nitro) moves the package, without `serverExternalPackages` or `ssr.external`. `uiDir` (a directory
+  found next to the module) is for static file servers such as `express.static`, in unbundled code.
+- Pages, including browser code, import the HTML helpers from `@tskit/ui/html`.
+- Hooks and `{ tx }` are typed by your storage's transaction type: with `kyselyStorage(db)`, `tx`
+  is a `Kysely<DB>`.
+
 ## 3. Tables
 
 ```bash
@@ -164,4 +191,5 @@ await mod.decide({ entity: 'post', id }, 'remove', { policy: 'spam' });
 pnpm install && pnpm build   # from the repo root
 pnpm test                    # unit tests (vitest)
 pnpm lint                    # type-check
+pnpm audit:packages          # advisories in the library's dependencies only
 ```
