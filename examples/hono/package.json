@@ -1,0 +1,30 @@
+{
+  "name": "@tskit-examples/hono",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "The tskit reference app on Hono, Drizzle ORM and SQLite, with tskit's poller",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/server.js",
+    "dev": "node --watch --env-file-if-exists=.env src/server.js",
+    "provision": "pnpm --filter @tskit-examples/shared provision hono",
+    "sync": "tskit sync",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "@tskit-examples/shared": "workspace:*",
+    "@tskit/core": "workspace:*",
+    "@tskit/media": "workspace:*",
+    "@tskit/ui": "workspace:*",
+    "drizzle-orm": "^0.45.4",
+    "hono": "^5.0.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@tskit/cli": "workspace:*"
+  }
+}
