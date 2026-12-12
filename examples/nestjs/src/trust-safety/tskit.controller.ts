@@ -40,6 +40,7 @@ export class TskitController {
         query: req.query,
         body: req.body,
         user: req.user ? { id: req.user.id } : null,
+        contentType: req.get('content-type'),
       });
       res.status(result.status).json(result.body);
     } catch (e) {
