@@ -27,8 +27,8 @@ Build the app the way your framework's docs would.
 New dependencies: the framework, its ORM/query layer, queue and their direct helpers only. Each
 must be MIT, Apache-2.0, BSD or ISC (check the package and its new transitive packages), install
 with `pnpm --filter @tskit-examples/<framework> add`, and `pnpm audit` must show no new advisories.
-`pnpm-workspace.yaml` refuses packages younger than 3 days; a package with an install script needs
-an `allowBuilds` entry: ask in your report rather than adding one you're unsure of.
+A package with an install script needs an `allowBuilds` entry in
+`pnpm-workspace.yaml`: ask in your report rather than adding one you're unsure of.
 
 The owner has also accepted, for transitive packages of the examples only (never `packages/`):
 BlueOak-1.0.0, CC0-1.0, CC-BY-4.0, EPL-2.0, Unlicense, MPL-2.0 and Python-2.0, and LGPL-3.0 for
