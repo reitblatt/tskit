@@ -5,6 +5,8 @@ allowBuilds:
   # Nuxt's, Vite's and drizzle-kit's bundler: it runs from its platform package (an optional
   # dependency), so its postinstall, which only verifies that binary, isn't needed.
   esbuild: false
+  # Optional native speed-up for msgpackr (BullMQ, examples/nestjs); its pure-JS fallback is used.
+  msgpackr-extract: false
   '@prisma/engines': true
   prisma: true
 overrides:
