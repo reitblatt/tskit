@@ -299,7 +299,7 @@ What a framework adapter implements, besides `getUser`:
 | JSON API | `ts.http.handle({ method, path, query, body, user }) → { status, body }` (route table moved from express into core) | one catch-all route | one catch-all route |
 | UI bundle | `uiDir` (static files) | `express.static` | the framework's static serving |
 | Suspension gate | `ts.isActive(user)` + an `except` path list | `requireActive` | a middleware of ~10 lines |
-| Storage | `SqlExecutor` (r5 §2.2), or `kyselyStorage` | n/a | only `@tskit/kysely` ships now. Next: Knex (covers Knex, Objection and Lucid; check that Lucid's transaction exposes its Knex transaction), then Drizzle; Prisma deferred |
+| Storage | `SqlExecutor` (r5 §2.2), or `kyselyStorage` | n/a | only `@tskit/kysely` ships now. Next: Knex (covers Knex, Objection and Lucid; Lucid's transaction exposes its Knex transaction as `trx.knexClient`), then Drizzle; Prisma deferred |
 
 The transaction handle is needed only for `enqueueSync`, `report`, `appeal` and `recordEnforcement` called inside the app's transaction, and is whatever the storage adapter's `isTransaction` recognizes. An app on its own queue never passes a transaction to tskit for item syncs.
 
@@ -331,34 +331,38 @@ await db.transaction().execute(async (tx) => {
 
 Saved ⇒ reaches Coop: yes, for about 16 hours of retries; then the dead-letter queue. Concurrent syncs of one item: none. On a `stately` queue only one job per key can be in `retry`; a second job that fails meanwhile goes straight to `failed`, and to the dead-letter queue, which is harmless because the retrying job loads the current version; dead-letter entries are therefore partly noise, and `doctor` (`items.last_error`) is the place to look for items that keep failing. tskit's poller runs in the worker for reports and appeals.
 
-**B. AdonisJS + Lucid + @adonisjs/queue on Redis.**
+**B. AdonisJS + Lucid + @adonisjs/queue, database driver (`examples/adonisjs`).**
 
 ```ts
 // app/jobs/sync_to_coop.ts
-import { Job, exponentialBackoff } from '@adonisjs/queue';
-import type { JobOptions } from '@adonisjs/queue/types';
+import { exponentialBackoff, Job } from '@adonisjs/queue';
+import { knex } from '@adonisjs/queue/drivers/knex_adapter';
 export default class SyncToCoop extends Job<{ entity: string; id: string }> {
-  static options: JobOptions = { maxRetries: 100, retry: { backoff: exponentialBackoff({ baseDelay: '1s', maxDelay: '10m' }) } };
-  async execute() { await ts.syncItem(ts.ref(this.payload.entity, this.payload.id)); }
+  static options: JobOptions = { name: 'SyncToCoop', maxRetries: 100, retry: { backoff: exponentialBackoff({ baseDelay: '1s', maxDelay: '10m' }) } };
+  async execute() {
+    const ts = await app.container.make('tskit');
+    await ts.syncItem(ts.ref(this.payload.entity, this.payload.id));
+  }
 }
+// the job is a row in the app's transaction: Lucid exposes its Knex transaction as trx.knexClient
+export const syncToCoop = (trx, ref) => SyncToCoop.dispatch({ entity: ref.entity, id: ref.id }).with(knex(trx.knexClient));
 
-// app/models/post.ts: the app's existing write hook
-@afterSave()
-static async syncToCoop(post: Post) {
-  const send = () => SyncToCoop.dispatch({ entity: 'post', id: post.id });
-  // never before commit: the job would load the old row. Lucid swallows errors from commit hooks, so log them.
-  if (post.$trx) post.$trx.after('commit', () => send().catch((e) => logger.error(e, 'tskit sync enqueue failed')));
-  else await send();
-}
+// every write path:
+await db.transaction(async (trx) => {
+  await Post.query({ client: trx }).where('id', id).update(edit);
+  await syncToCoop(trx, ts.ref('post', id));
+});
 
-// start/routes.ts: webhook (request.raw()) + API catch-all over ts.http, ~40 lines of adapter (§9)
-router.any('/tskit/*', tskitAdonis(ts, { getUser: (ctx) => ctx.auth.user }));
-
-// start/tskit.ts: only the queue worker runs tskit's poller (reports, appeals); timers start in ready()
-export const ts = createTrustSafety({ …, delivery: { intervalMs: process.env.TSKIT_WORKER ? 1000 : false } });
+// app/services/lucid_storage.ts: sqlStorage over Lucid (~30 lines): db.rawQuery / trx.rawQuery with
+// `placeholders: 'question'` (Knex binds `?`), db.transaction(fn, { isolationLevel: 'read committed' })
+// providers/trust_safety_provider.ts: a `tskit` container binding; start() runs ts.ready() and the
+// queue worker, shutdown() stops both before Lucid closes its pool
+// app/controllers/tskit_controller.ts: webhook from request.raw(), API catch-all, ui files (~45 lines)
 ```
 
-Saved ⇒ reaches Coop: no, as for the app's other Redis jobs (default `maxRetries` is 0, so it must be set). For the guarantee, the write runs in a Lucid transaction and the hook calls `ts.enqueueSync(ref, { tx: post.$trx })` instead; tskit's poller delivers. A save outside a transaction has already autocommitted when `afterSave` runs, so either path keeps a crash window there. AdonisJS doesn't document dispatching inside a Lucid transaction with its database driver (@boringnode/queue documents adapters built on an app transaction); not relied on here. No `.dedup()`: it skips while a job is active. Needs the Knex storage adapter (next in order, §9) and an Adonis HTTP adapter (unwritten).
+Saved ⇒ reaches Coop: yes, as in A: `config/queue.ts` uses `drivers.database()` (Lucid's connection), and the dispatch through a Knex adapter built on the app's transaction commits or rolls back with the write; retries for about 16 hours. Concurrent syncs of one item: possible (no `.dedup()`: it skips a dispatch while a job for the item is active, and that job may have loaded the item before the write); the next sync corrects a stale send. tskit's poller runs in the worker for reports and appeals.
+
+Chosen over Redis and a model hook: the database driver is one of `@adonisjs/queue`'s two configure choices and needs no Redis; with Redis the dispatch can only follow the commit (`$trx.after('commit')`), which loses a sync on a crash. Explicit `syncToCoop` calls rather than `@afterSave`: Lucid's hooks don't fire for query-builder updates (effects, edits), and would sync the post the upload gate inserts as `held` before HMA has looked at it.
 
 **C. Express + Kysely on SQLite, no queue.**
 
@@ -380,7 +384,7 @@ Saved ⇒ reaches Coop: yes. Concurrent syncs of one item: none. Serverless: `de
 | | Storage | Item delivery code | Transaction passed to tskit | HTTP | Notices |
 | --- | --- | --- | --- | --- | --- |
 | A | ships | two queues + worker + one `send` per write path | no | ships | inbox, or `notify` |
-| B | Knex adapter (next) | job class + one model hook | no (or yes, with the fallback) | ~40-line adapter | inbox, or `notify` |
+| B | `sqlStorage` over Lucid in the app (~30 lines) | job class + one dispatch per write path | no | ~45-line controller | inbox, or `notify` |
 | C | ships | one `enqueueSync` per write path | yes | ships | inbox |
 
 ## 11. Removed since revision 5, and why
