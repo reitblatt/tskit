@@ -165,3 +165,54 @@ describe('tskitRouter', () => {
     expect(await res.text()).toContain("customElements.define");
   });
 });
+
+describe('tskitRouter basePath', () => {
+  /** A server with only tskitRouter on `basePath`; `get(path)` resolves to the status. */
+  async function mount(basePath: string) {
+    const web = express();
+    web.use(tskitRouter(app.ts, { getUser: () => ({ id: 'u_base' }), basePath }));
+    const s = web.listen(0);
+    await new Promise((r) => s.once('listening', r));
+    const url = `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
+    return {
+      get: async (path: string) => (await fetch(`${url}${path}`)).status,
+      close: () => new Promise((r) => s.close(r)),
+    };
+  }
+
+  it('normalizes basePath as createFetchHandler does', async () => {
+    for (const [basePath, mounted] of [
+      ['mod', '/mod'],
+      ['/mod', '/mod'],
+      ['mod/', '/mod'],
+      ['//mod//', '/mod'],
+      ['/', ''],
+      ['/my app/ü', '/my%20app/%C3%BC'],
+      // Express route syntax is plain text in basePath.
+      ['/a:b/(c)/d*', '/a:b/(c)/d*'],
+    ]) {
+      const m = await mount(basePath!);
+      try {
+        expect(await m.get(`${mounted}/api/me`), basePath).toBe(200);
+        expect(await m.get(`${mounted}/api/me/`), basePath).toBe(200);
+        expect(await m.get(`${mounted}/ui/elements.js`), basePath).toBe(200);
+        if (mounted) expect(await m.get('/api/me'), basePath).toBe(404);
+      } finally {
+        await m.close();
+      }
+    }
+    const m = await mount('/a:b');
+    try {
+      expect(await m.get('/a/api/me')).toBe(404);
+      expect(await m.get('/x/api/me')).toBe(404);
+    } finally {
+      await m.close();
+    }
+  });
+
+  it('throws at creation for a basePath no request path can match', () => {
+    for (const basePath of ['/a?b', '/a#b', '/a/../b', '/a/./b', '/%2e%2e/b', '/a\\b']) {
+      expect(() => tskitRouter(app.ts, { getUser: () => null, basePath }), basePath).toThrow(/basePath/);
+    }
+  });
+});

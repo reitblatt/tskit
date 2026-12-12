@@ -11,7 +11,10 @@ export interface FetchHandlerOptions<C = void> {
    * session lives there rather than in the request.
    */
   getUser: (request: Request, context: C) => MaybePromise<FetchUser>;
-  /** Mount point. Default `/tskit`. */
+  /**
+   * Mount point. Default `/tskit`. A leading slash is added and trailing ones dropped
+   * (`normalizeBasePath`); a value no request path can match throws here.
+   */
   basePath?: string;
 }
 
@@ -118,9 +121,11 @@ async function readJsonBody(request: Request): Promise<unknown> {
 
 /**
  * `basePath` as a request's `url.pathname` spells it: one leading slash, no trailing one,
- * percent-encoded. Throws for a base no request path can match (`?`, `#`, dot segments, `\`).
+ * percent-encoded; `''` for the root. Throws for a base no request path can match (`?`, `#`, dot
+ * segments, `\`). Every adapter normalizes its `basePath` option with it (`serveUi` with an
+ * identical copy, since `@tskit/ui` doesn't depend on `@tskit/core`).
  */
-function mountPath(basePath = '/tskit'): string {
+export function normalizeBasePath(basePath = '/tskit'): string {
   const trimmed = basePath.replace(/^\/+|\/+$/g, '');
   if (!trimmed) return '';
   const url = new URL(`http://x/${trimmed}`);
@@ -140,7 +145,7 @@ function mountPath(basePath = '/tskit'): string {
  * slash. Serve the UI bundle with `serveUi` from `@tskit/ui/serve`.
  */
 export function createFetchHandler<C = void>(ts: AnyTrustSafety, opts: FetchHandlerOptions<C>): FetchHandler<C> {
-  const base = mountPath(opts.basePath);
+  const base = normalizeBasePath(opts.basePath);
   const webhookPath = `${base}/webhook`;
   const apiPath = `${base}/api`;
 

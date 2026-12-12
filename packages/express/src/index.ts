@@ -1,13 +1,16 @@
-import type { AnyTrustSafety } from '@tskit/core';
+import { type AnyTrustSafety, normalizeBasePath } from '@tskit/core';
 import { uiDir } from '@tskit/ui';
 import express, { type NextFunction, type Request, type RequestHandler, type Response, type Router } from 'express';
 
 export type GetUser = (req: Request) => { id: string } | null | undefined | Promise<{ id: string } | null | undefined>;
 
 export interface RouterOptions {
-  /** Your auth: who is making this request. Every /tskit/api route authorizes against it. */
+  /** Your auth: who is making this request. Every `{basePath}/api` route authorizes against it. */
   getUser: GetUser;
-  /** Mount point. Default `/tskit`. */
+  /**
+   * Mount point. Default `/tskit`. Normalized as `createFetchHandler` does: a leading slash is
+   * added and trailing ones dropped; a value no request path can match throws here.
+   */
   basePath?: string;
 }
 
@@ -38,7 +41,8 @@ const wrap =
  *   GET  {base}/ui/elements.js the Web Components bundle
  */
 export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
-  const base = (opts.basePath ?? '/tskit').replace(/\/$/, '');
+  // Normalized as createFetchHandler does, then escaped so Express reads it as literal text.
+  const base = normalizeBasePath(opts.basePath).replace(/[{}()[\]+?!:*\\]/g, '\\$&');
   const router = express.Router();
 
   router.post(
