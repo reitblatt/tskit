@@ -16,7 +16,10 @@ export interface MediaSigner {
   /** `${baseUrl}/media/<id><ext>?exp=…&sig=…`. Coop infers the media kind from the extension. */
   url(id: string, ext?: string): string;
   verify(id: string, exp: unknown, sig: unknown): boolean;
-  /** Checks a request path + query (e.g. Express `req.params.file` and `req.query`); returns the id if valid. */
+  /**
+   * Checks a request's file name and query (e.g. Express `req.params.file` and `req.query`); returns the id if valid.
+   * `file` is the decoded path segment, as routers pass route params.
+   */
   verifyRequest(file: string, query: { exp?: unknown; sig?: unknown }): string | null;
 }
 
@@ -52,7 +55,7 @@ export function createMediaSigner(opts: MediaSignerOptions): MediaSigner {
     },
     verify,
     verifyRequest(file, query) {
-      const id = decodeURIComponent(file).replace(/\.[A-Za-z0-9]+$/, '');
+      const id = file.replace(/\.[A-Za-z0-9]+$/, '');
       return verify(id, query.exp, query.sig) ? id : null;
     },
   };

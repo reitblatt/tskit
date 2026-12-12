@@ -268,6 +268,18 @@ describe('media signer', () => {
     now += 60_001;
     expect(signer.verifyRequest('ph_1.png', q)).toBeNull();
   });
+
+  it('takes the route-decoded file name: ids with % verify, and a lone % is rejected, not thrown', () => {
+    const signer = createMediaSigner({ secret: SECRET, baseUrl: 'http://x' });
+    for (const id of ['ph_%41', 'ph 1/%', '100%']) {
+      const url = new URL(signer.url(id, 'png'));
+      const file = decodeURIComponent(url.pathname.slice('/media/'.length));
+      expect(signer.verifyRequest(file, Object.fromEntries(url.searchParams))).toBe(id);
+    }
+    const q = Object.fromEntries(new URL(signer.url('ph_1', 'png')).searchParams);
+    expect(signer.verifyRequest('%', q)).toBeNull();
+    expect(signer.verifyRequest('ph_%.png', q)).toBeNull();
+  });
 });
 
 describe('HmaClient.hashUrl', () => {
