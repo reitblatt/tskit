@@ -53,6 +53,7 @@ export function tskitRoutes(ts, { userOf }) {
         query: ctx.query,
         body: ctx.request.body,
         user: user ? { id: user.id } : null,
+        contentType: ctx.get('content-type'),
       }),
     );
   });
