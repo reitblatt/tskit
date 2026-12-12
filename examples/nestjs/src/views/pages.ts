@@ -13,6 +13,7 @@ import {
   NotFoundException,
   PayloadTooLargeException,
 } from '@nestjs/common';
+import type { AccountView } from '@tskit/core';
 import type { Request, Response } from 'express';
 import { from, mergeMap } from 'rxjs';
 
@@ -48,10 +49,25 @@ export const redirectTo = (path: string, flash?: string) => ({
 /** Renders pages in the layout: the signed-in user, their unread count and suspension, the flash. */
 @Injectable()
 export class PageRenderer {
+  private readonly accounts = new WeakMap<Request, Promise<AccountView | null>>();
+
   constructor(@Inject(TRUST_SAFETY) private readonly ts: TrustSafety) {}
 
+  /**
+   * The signed-in user's account state, read once per request: the page body (the post form) and
+   * the layout (the suspension banner) must agree even when a decision lands mid-request.
+   */
+  me(req: Request): Promise<AccountView | null> {
+    let me = this.accounts.get(req);
+    if (!me) {
+      me = req.user ? this.ts.me(this.ts.ref('user', req.user.id)) : Promise.resolve(null);
+      this.accounts.set(req, me);
+    }
+    return me;
+  }
+
   async render(req: Request, { title, body }: Page) {
-    const me = req.user ? await this.ts.me(this.ts.ref('user', req.user.id)) : null;
+    const me = await this.me(req);
     const flash = typeof req.query.flash === 'string' ? req.query.flash : undefined;
     return layout({ title, user: req.user, me, flash, body });
   }

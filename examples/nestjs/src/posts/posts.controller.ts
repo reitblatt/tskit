@@ -1,15 +1,14 @@
-import { Body, Controller, Get, Inject, NotFoundException, Param, Post as HttpPost, Redirect, Res, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
+import { Body, Controller, Get, NotFoundException, Param, Post as HttpPost, Redirect, Req, Res, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { MAX_IMAGE_BYTES, POST_CREATED, sniffImage } from '@tskit-examples/shared/app';
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
 
 import { ActiveUserGuard, SignedInGuard } from '../auth/guards.js';
 import { CurrentUser } from '../auth/session.js';
 import type { Post } from '../entities/post.entity.js';
 import type { User } from '../entities/user.entity.js';
 import { MediaStore } from '../trust-safety/media-store.service.js';
-import { TRUST_SAFETY, type TrustSafety } from '../trust-safety/trust-safety.token.js';
-import { page, PageException, redirectTo } from '../views/pages.js';
+import { page, PageException, PageRenderer, redirectTo } from '../views/pages.js';
 import * as V from '../views/views.js';
 import { PostsService } from './posts.service.js';
 
@@ -24,14 +23,15 @@ export class PostsController {
   constructor(
     private readonly posts: PostsService,
     private readonly media: MediaStore,
-    @Inject(TRUST_SAFETY) private readonly ts: TrustSafety,
+    private readonly renderer: PageRenderer,
   ) {}
 
-  private isActive = async (user?: User) => Boolean(user && (await this.ts.isActive(this.ts.ref('user', user.id))));
+  /** Whether the signed-in user may post and comment (the same answer the layout's banner uses). */
+  private isActive = async (req: Request) => Boolean((await this.renderer.me(req))?.active);
 
   @Get()
-  async home(@CurrentUser() user?: User) {
-    return page('Home', V.home({ user, active: await this.isActive(user), posts: await this.posts.feed() }));
+  async home(@Req() req: Request, @CurrentUser() user?: User) {
+    return page('Home', V.home({ user, active: await this.isActive(req), posts: await this.posts.feed() }));
   }
 
   @HttpPost('posts')
@@ -50,11 +50,11 @@ export class PostsController {
   }
 
   @Get('posts/:id')
-  async show(@Param('id') id: string, @CurrentUser() user?: User) {
+  async show(@Param('id') id: string, @Req() req: Request, @CurrentUser() user?: User) {
     const post = await this.posts.get(id);
     if (!visible(post, user)) throw new PageException(404, 'Not found', V.notAvailable());
     const comments = await this.posts.comments(post.id);
-    return page(post.title, V.postPage({ user, active: await this.isActive(user), post, comments }));
+    return page(post.title, V.postPage({ user, active: await this.isActive(req), post, comments }));
   }
 
   @Get('posts/:id/image')
