@@ -41,6 +41,7 @@ export default class TskitController {
       // JSON only, as in the other examples: a cross-site HTML form can send urlencoded or multipart.
       body: request.is(['application/json']) ? request.body() : undefined,
       user: auth.user ? { id: auth.user.id } : null,
+      contentType: request.header('content-type'),
     })
     return response.status(result.status).json(result.body)
   }
