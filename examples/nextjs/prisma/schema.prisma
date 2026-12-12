@@ -1,0 +1,62 @@
+// The app's tables. tskit's live in the `tskit` schema (src/lib/tskit.ts), which Prisma Migrate
+// leaves alone.
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id           String    @id
+  username     String    @unique
+  passwordHash String    @map("password_hash")
+  bio          String    @default("")
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  /// Set by the suspend effect, cleared by unsuspend.
+  suspendedAt  DateTime? @map("suspended_at") @db.Timestamptz(3)
+  posts        Post[]
+  comments     Comment[]
+
+  @@map("users")
+}
+
+model Post {
+  id        String    @id
+  authorId  String    @map("author_id")
+  author    User      @relation(fields: [authorId], references: [id])
+  title     String
+  body      String
+  /// Under DATA_DIR/media; null without an image or once deleted.
+  imageFile String?   @map("image_file")
+  imageMime String?   @map("image_mime")
+  /// published | held (author only) | blocked (upload gate) | removed | deleted (by its author)
+  status    String
+  /// The upload gate's result.
+  gate      Json?
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  editedAt  DateTime? @map("edited_at") @db.Timestamptz(3)
+  comments  Comment[]
+
+  @@index([status, createdAt])
+  @@index([authorId, createdAt])
+  @@map("posts")
+}
+
+model Comment {
+  id        String   @id
+  postId    String   @map("post_id")
+  post      Post     @relation(fields: [postId], references: [id])
+  authorId  String   @map("author_id")
+  author    User     @relation(fields: [authorId], references: [id])
+  body      String
+  /// published | removed | deleted
+  status    String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([postId, createdAt])
+  @@index([authorId, createdAt])
+  @@map("comments")
+}
