@@ -1,3 +1,22 @@
 packages:
   - packages/*
   - examples/*
+allowBuilds:
+  # Nuxt's, Vite's and drizzle-kit's bundler: it runs from its platform package (an optional
+  # dependency), so its postinstall, which only verifies that binary, isn't needed.
+  esbuild: false
+  # Optional native speed-up for msgpackr (BullMQ, examples/nestjs); its pure-JS fallback is used.
+  msgpackr-extract: false
+  # The native binary comes from its optional platform package; its postinstall only checks for it.
+  '@swc/core': false
+  '@prisma/engines': true
+  prisma: true
+overrides:
+  # @prisma/config 7.10.1 pins effect 3.20.0 (GHSA-7589-6fvf-x4pw, fixed in 3.22.1).
+  effect: ^3.22.6
+  # nitropack 2.14.0 (Nuxt): @vercel/nft's node-pre-gyp pulls tar 7 and archiver's readdir-glob
+  # minimatch 10, both with advisories fixed in the next major only.
+  '@mapbox/node-pre-gyp>tar': ^8.0.2
+  'readdir-glob>minimatch': ^11.0.8
+  # drizzle-kit 0.31 -> @esbuild-kit/core-utils pins esbuild ~0.18 (GHSA-67mh-4wv8-2f99, fixed in 0.25.0).
+  '@esbuild-kit/core-utils>esbuild': ^0.25.12

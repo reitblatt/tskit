@@ -1,0 +1,66 @@
+@layout({ title: post.title })
+  @let(own = post.authorId === user?.id)
+  @if(post.status === 'deleted')
+    <div class="card removed" data-testid="post-deleted">[deleted by author]</div>
+  @elseif(post.status === 'removed' && !own)
+    <div class="card removed" data-testid="post-removed">{{{ ui.moderationNoticeHtml({ ref: 'post:' + post.id, state: 'removed', owner: false }, { appealHref: '/account' }) }}}</div>
+  @else
+    <article class="card {{ post.status === 'removed' ? 'removed' : '' }}" data-testid="post" data-id="{{ post.id }}" data-status="{{ post.status }}">
+      @if(post.status === 'removed')
+        <div data-testid="post-removed-own">{{{ ui.moderationNoticeHtml({ ref: 'post:' + post.id, state: 'removed', owner: true }, { appealHref: '/account' }) }}}</div>
+      @elseif(own && post.status !== 'published')
+        {{{ ui.uploadStatusHtml({ ref: 'post:' + post.id, state: post.status, owner: true }) }}}
+      @end
+      <h1 style="margin:0">{{ post.title }}</h1>
+      <div class="muted small">by <a href="/users/{{ post.author.username }}">{{ '@' + post.author.username }}</a> · {{ when(post.createdAt) }}{{ post.editedAt ? ' · edited' : '' }}</div>
+      @if(post.imageFile)
+        <img src="/posts/{{ post.id }}/image" alt="" data-testid="post-image">
+      @end
+      <p data-testid="post-body">{{ post.body }}</p>
+      @if(user)
+        <div class="actions">
+          @if(own)
+            @if(post.status === 'published')
+              <a href="/posts/{{ post.id }}/edit">Edit</a>
+            @end
+            <form class="inline" method="post" action="/posts/{{ post.id }}/delete"><button class="link">Delete</button></form>
+          @elseif(post.status === 'published')
+            {{{ ui.reportButtonHtml('post:' + post.id) }}}
+          @end
+        </div>
+      @end
+    </article>
+  @end
+  <h3>Comments</h3>
+  @each(c in comments)
+    @let(mine = c.authorId === user?.id)
+    @if(c.status === 'deleted')
+      <div class="card removed" id="{{ c.id }}" data-testid="comment-deleted">[deleted]</div>
+    @elseif(c.status === 'removed' && !mine)
+      <div class="card removed" id="{{ c.id }}" data-testid="comment-removed">{{{ ui.moderationNoticeHtml({ ref: 'comment:' + c.id, state: 'removed', owner: false }, { appealHref: '/account' }) }}}</div>
+    @else
+      <div class="card {{ c.status === 'removed' ? 'removed' : '' }}" id="{{ c.id }}" data-testid="comment" data-id="{{ c.id }}">
+        @if(c.status === 'removed')
+          {{{ ui.moderationNoticeHtml({ ref: 'comment:' + c.id, state: 'removed', owner: true }, { appealHref: '/account' }) }}}
+        @end
+        <div class="muted small"><a href="/users/{{ c.author.username }}">{{ '@' + c.author.username }}</a> · {{ when(c.createdAt) }}</div>
+        <div data-testid="comment-body">{{ c.body }}</div>
+        @if(user)
+          <div class="actions">
+            @if(mine)
+              <form class="inline" method="post" action="/comments/{{ c.id }}/delete"><button class="link">Delete</button></form>
+            @else
+              {{{ ui.reportButtonHtml('comment:' + c.id) }}}
+            @end
+          </div>
+        @end
+      </div>
+    @end
+  @end
+  @if(user && active && post.status === 'published')
+    <form method="post" action="/posts/{{ post.id }}/comments">
+      <label>Add a comment <textarea name="body" required maxlength="2000"></textarea></label>
+      <p><button data-testid="submit-comment">Comment</button></p>
+    </form>
+  @end
+@end

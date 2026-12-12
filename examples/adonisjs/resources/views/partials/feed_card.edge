@@ -1,0 +1,8 @@
+<article class="card" data-testid="feed-post" data-id="{{ post.id }}">
+  <h2 style="margin:0"><a href="/posts/{{ post.id }}">{{ post.title }}</a></h2>
+  <div class="muted small">by <a href="/users/{{ post.author.username }}">{{ '@' + post.author.username }}</a> · {{ when(post.createdAt) }}{{ post.editedAt ? ' · edited' : '' }}</div>
+  @if(post.imageFile)
+    <img src="/posts/{{ post.id }}/image" alt="" data-testid="post-image">
+  @end
+  <p>{{ post.body.length > 200 ? post.body.slice(0, 200) + '…' : post.body }}</p>
+</article>

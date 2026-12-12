@@ -1,0 +1,8 @@
+@layout({ title: 'Edit' })
+  <h1>Edit post</h1>
+  <form method="post" action="/posts/{{ post.id }}/edit">
+    <label>Title <input type="text" name="title" required value="{{ post.title }}"></label>
+    <label>Body <textarea name="body" required>{{ post.body }}</textarea></label>
+    <p><button>Save</button></p>
+  </form>
+@end

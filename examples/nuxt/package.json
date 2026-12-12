@@ -1,0 +1,34 @@
+{
+  "name": "@tskit-examples/nuxt",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "The tskit reference app on Nuxt 4, Prisma and Postgres, with tskit's poller in a Nitro plugin",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "prisma generate && nuxt build",
+    "start": "prisma migrate deploy && PORT=${PORT:-4170} node --env-file-if-exists=.env .output/server/index.mjs",
+    "dev": "prisma generate && prisma migrate deploy && nuxt dev --port ${PORT:-4170}",
+    "provision": "pnpm --filter @tskit-examples/shared provision nuxt",
+    "sync": "tskit sync",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@prisma/adapter-pg": "^7.10.1",
+    "@prisma/client": "^7.10.1",
+    "@tskit-examples/shared": "workspace:*",
+    "@tskit/core": "workspace:*",
+    "@tskit/media": "workspace:*",
+    "@tskit/ui": "workspace:*",
+    "nuxt": "^4.7.1",
+    "prisma": "^7.10.1",
+    "vue": "^3.5.47",
+    "vue-router": "^5.7.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@tskit/cli": "workspace:*"
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "name": "@tskit-examples/express",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "The tskit reference app on Express 5, Kysely, Postgres and pg-boss",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/server.js",
+    "dev": "node --watch --env-file-if-exists=.env src/server.js",
+    "provision": "pnpm --filter @tskit-examples/shared provision express",
+    "sync": "tskit sync",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@tskit-examples/shared": "workspace:*",
+    "@tskit/core": "workspace:*",
+    "@tskit/express": "workspace:*",
+    "@tskit/kysely": "workspace:*",
+    "@tskit/media": "workspace:*",
+    "@tskit/ui": "workspace:*",
+    "express": "^5.3.0",
+    "kysely": "^0.29.9",
+    "multer": "^2.5.0",
+    "pg": "^8.23.1",
+    "pg-boss": "12.41.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@tskit/cli": "workspace:*"
+  }
+}

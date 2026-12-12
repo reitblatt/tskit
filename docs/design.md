@@ -4,10 +4,10 @@ Status: accepted for Phase 3 (decisions in section 8). Working name `tskit`, pac
 
 Inputs: two apps built independently and directly against Coop and HMA, with no shared code:
 
-- `examples/forum` (App A): user reporting of posts, comments and users; decisions, appeals, a proactive text rule. 11/11 E2E passing.
-- `examples/photos` (App B): pre-publish HMA gate, Coop image rules, quarantine, review, ban-to-bank, strikes, reports, appeals. 11/11 E2E passing.
+- Forum (App A): user reporting of posts, comments and users; decisions, appeals, a proactive text rule. 11/11 E2E passing.
+- Photos (App B): pre-publish HMA gate, Coop image rules, quarantine, review, ban-to-bank, strikes, reports, appeals. 11/11 E2E passing.
 
-Each has an `INTEGRATION_LOG.md` (tagged entries, written while building) and a `FINDINGS.md`. Both suites were re-run green by the orchestrating session on 2026-12-08.
+Each has an integration log (tagged entries, written while building) and a findings summary in `findings/`. Both suites were re-run green by the orchestrating session on 2026-12-08.
 
 ## 1. What the two apps tell us
 
@@ -293,7 +293,7 @@ Both agents evaluated Osprey and declined it. It's a Kafka/Druid stream rules en
 
 ## 5. Gaps in the ROOST tools
 
-These were found independently by both apps unless marked. Ranked by how much they limit the library. Evidence is in the two `FINDINGS.md` files (forum `C*`, photos `G*`).
+These were found independently by both apps unless marked. Ranked by how much they limit the library. Evidence is in `findings/forum-findings.md` (`C*`) and `findings/photos-findings.md` (`G*`).
 
 | # | Tool | Gap | Library workaround | Proper fix (upstream) |
 | --- | --- | --- | --- | --- |
@@ -346,7 +346,7 @@ Kept:
 
 Expected: roughly 1,100 → under 250 lines.
 
-Result: done. T&S code went from ~1,090 lines (`setup-coop.js` + `coopGraphql.js` 364, `coopClient.js` + `outbox.js` + `hma.js` + `webhookVerify.js` + `moderation.js` 481, `media.js` + `config.js` 95, ~75 in `server.js`, ~22 in `views.js`, ~49 of T&S tables and columns in `db.js`) to ~224 (`tskit.config.js` 116, `src/trust-safety.js` 53, ~38 lines of `server.js`, ~16 of `views.js`, one `gate` column). Test plumbing went from ~132 to ~39 lines. `tskit sync` adopted the existing org with the same ids and adopted the existing bank seeds instead of re-adding them. All 11 E2E scenarios pass through the library, twice in a row, with moderator decisions still made in Coop's review console. Details and what is still app-side: `examples/photos/FINDINGS.md` §8.
+Result: done. T&S code went from ~1,090 lines (`setup-coop.js` + `coopGraphql.js` 364, `coopClient.js` + `outbox.js` + `hma.js` + `webhookVerify.js` + `moderation.js` 481, `media.js` + `config.js` 95, ~75 in `server.js`, ~22 in `views.js`, ~49 of T&S tables and columns in `db.js`) to ~224 (`tskit.config.js` 116, `src/trust-safety.js` 53, ~38 lines of `server.js`, ~16 of `views.js`, one `gate` column). Test plumbing went from ~132 to ~39 lines. `tskit sync` adopted the existing org with the same ids and adopted the existing bank seeds instead of re-adding them. All 11 E2E scenarios pass through the library, twice in a row, with moderator decisions still made in Coop's review console. Details and what is still app-side: `findings/photos-findings.md` §7.
 
 **Done means:**
 
@@ -411,9 +411,8 @@ Result: done. T&S code went from ~1,090 lines (`setup-coop.js` + `coopGraphql.js
 | @types/express | 5.0.6 | root dev | MIT |
 | express | ^5.0.0 (5.3.0 in dev) | peer of `@tskit/express` | MIT |
 | @playwright/test | ^1.50.0 (1.65.2 in dev) | peer of `@tskit/testing` | Apache-2.0 |
-| multer | ^2.5.0 (2.5.0) | `examples/photos` (upload parsing) | MIT |
-| jpeg-js | ^0.4.4 (0.4.4) | `examples/photos` (JPEG fixtures and sample images, `scripts/images.js`) | BSD-3-Clause |
-| pngjs | ^7.0.0 (7.0.0) | `examples/photos` (PNG fixtures and sample images, `scripts/images.js`) | MIT |
+| multer | ^2.5.0 (2.5.0) | `examples/express` (upload parsing) | MIT |
+| jpeg-js | ^0.4.4 (0.4.4) | `examples/shared` (JPEG test fixtures, `images.js`) | BSD-3-Clause |
 
 Library runtime code otherwise uses Node built-ins only (`node:sqlite`, `node:crypto`, `node:zlib`, `fetch`).
 
