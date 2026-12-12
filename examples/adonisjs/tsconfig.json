@@ -1,0 +1,9 @@
+{
+  "extends": "@adonisjs/tsconfig/tsconfig.app.json",
+  "compilerOptions": {
+    "rootDir": "./",
+    "outDir": "./build",
+    "allowJs": true
+  },
+  "exclude": ["${configDir}/playwright.config.js", "${configDir}/node_modules/**", "${configDir}/build/**", "${configDir}/test-results/**", "${configDir}/playwright-report/**", "${configDir}/.data/**"]
+}

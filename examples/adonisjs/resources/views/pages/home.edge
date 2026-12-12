@@ -1,0 +1,17 @@
+@layout({ title: 'Home' })
+  @if(user && active)
+    <form class="card" method="post" action="/posts" enctype="multipart/form-data" data-testid="new-post-form">
+      <label>Title <input type="text" name="title" required maxlength="140"></label>
+      <label>Body <textarea name="body" required maxlength="5000"></textarea></label>
+      <label>Image (optional) <input type="file" name="image" accept="image/png,image/jpeg,image/gif,image/webp"></label>
+      <p><button data-testid="submit-post">Post</button></p>
+    </form>
+  @elseif(user)
+    <p class="banner" data-testid="posting-suspended">Your account is suspended: you cannot post.</p>
+  @end
+  @each(post in posts)
+    @include('partials/feed_card')
+  @else
+    <p class="muted">No posts yet.</p>
+  @end
+@end

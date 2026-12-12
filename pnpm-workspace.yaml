@@ -7,6 +7,8 @@ allowBuilds:
   esbuild: false
   # Optional native speed-up for msgpackr (BullMQ, examples/nestjs); its pure-JS fallback is used.
   msgpackr-extract: false
+  # The native binary comes from its optional platform package; its postinstall only checks for it.
+  '@swc/core': false
   '@prisma/engines': true
   prisma: true
 overrides:

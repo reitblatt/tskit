@@ -1,0 +1,17 @@
+@layout({ title: '@' + profileUser.username })
+  <h1>{{ '@' + profileUser.username }}</h1>
+  @if(profileUser.suspendedAt)
+    <p class="banner" data-testid="profile-suspended">This account is suspended.</p>
+  @end
+  <p>{{ profileUser.bio }}</p>
+  <p class="muted small">Joined {{ when(profileUser.createdAt) }}</p>
+  @if(user && user.id !== profileUser.id)
+    <div>{{{ ui.reportButtonHtml('user:' + profileUser.id, { heading: 'Report @' + profileUser.username }) }}}</div>
+  @end
+  <h3>Posts</h3>
+  @each(post in posts)
+    @include('partials/feed_card')
+  @else
+    <p class="muted">None.</p>
+  @end
+@end

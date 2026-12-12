@@ -1,0 +1,56 @@
+{{-- Every page. The data-testids are the contract the shared E2E suite relies on (examples/shared/SPEC.md). --}}
+@let(me = user ? await loadMe() : null)
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{{ title }} · tskit example</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {{{ ui.uiScript() }}}
+  <style>
+    body{font:15px/1.5 system-ui,sans-serif;max-width:760px;margin:0 auto;padding:0 16px;color:#1d2430}
+    header{display:flex;gap:16px;align-items:center;border-bottom:1px solid #dde;padding:10px 0;margin-bottom:16px}
+    header .brand{font-weight:700;margin-right:auto;text-decoration:none;color:inherit}
+    a{color:#2557a7} .muted{color:#667} .small{font-size:13px}
+    .card{border:1px solid #dde;border-radius:8px;padding:12px 14px;margin:10px 0}
+    .card img{max-width:100%;border-radius:4px;display:block}
+    .removed{background:#fafafa;color:#888;font-style:italic}
+    .banner{background:#fff4e5;border:1px solid #f0c27b;border-radius:8px;padding:10px 14px;margin:10px 0}
+    .flash{background:#e8f4ea;border:1px solid #9cc8a5;border-radius:8px;padding:8px 12px}
+    form.inline{display:inline} button.link{background:none;border:none;color:#2557a7;padding:0;cursor:pointer;font:inherit}
+    input[type=text],input[type=password],textarea{width:100%;box-sizing:border-box;padding:6px;font:inherit}
+    textarea{min-height:70px} label{display:block;margin:8px 0 2px}
+    .badge{background:#c33;color:#fff;border-radius:10px;padding:0 7px;font-size:12px}
+    .actions{font-size:13px;display:flex;gap:12px;margin-top:6px;align-items:baseline}
+  </style>
+</head>
+<body>
+<header>
+  <a class="brand" href="/">tskit example</a>
+  @if(user)
+    <a href="/notifications" data-testid="nav-notifications">Notifications
+      @if(me.unread)
+        <span class="badge" data-testid="unread-count">{{ me.unread }}</span>
+      @end
+    </a>
+    <a href="/me">My posts</a>
+    <a href="/reports">My reports</a>
+    <a href="/account">Account</a>
+    <a href="/users/{{ user.username }}" data-testid="whoami">{{ '@' + user.username }}</a>
+    @if(!me.active)
+      <b data-testid="suspended-badge">(suspended)</b>
+    @end
+    <form class="inline" method="post" action="/logout"><button class="link">Log out</button></form>
+  @else
+    <a href="/login">Log in</a> <a href="/signup">Sign up</a>
+  @end
+</header>
+@if(user)
+  {{{ ui.suspendedBannerHtml(me, { appealHref: '/account' }) }}}
+@end
+@if(flash)
+  <p class="flash" data-testid="flash">{{ flash }}</p>
+@end
+{{{ await $slots.main() }}}
+</body>
+</html>
