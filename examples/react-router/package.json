@@ -1,0 +1,47 @@
+{
+  "name": "@tskit-examples/react-router",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "The tskit reference app on React Router 7 (framework mode), Drizzle ORM and Postgres (node-postgres), with tskit's poller",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "react-router build",
+    "start": "NODE_ENV=production node --env-file-if-exists=.env server.js",
+    "dev": "NODE_ENV=development node --env-file-if-exists=.env server.js",
+    "typecheck": "react-router typegen && tsc",
+    "db:generate": "drizzle-kit generate",
+    "provision": "pnpm --filter @tskit-examples/shared provision react-router",
+    "sync": "tskit sync",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@react-router/express": "7.18.7",
+    "@react-router/node": "7.18.7",
+    "@tskit-examples/shared": "workspace:*",
+    "@tskit/core": "workspace:*",
+    "@tskit/media": "workspace:*",
+    "@tskit/ui": "workspace:*",
+    "drizzle-orm": "^0.45.4",
+    "express": "^5.3.0",
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router": "7.18.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@react-router/dev": "7.18.7",
+    "@tskit/cli": "workspace:*",
+    "@types/express": "^5.0.6",
+    "@types/node": "^24.19.4",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "drizzle-kit": "^0.31.11",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.1"
+  }
+}

@@ -2,7 +2,8 @@ packages:
   - packages/*
   - examples/*
 allowBuilds:
-  # Nuxt's esbuild runs from its platform package (an optional dependency); no install script needed.
+  # Nuxt's, Vite's and drizzle-kit's bundler: it runs from its platform package (an optional
+  # dependency), so its postinstall, which only verifies that binary, isn't needed.
   esbuild: false
   '@prisma/engines': true
   prisma: true
@@ -13,3 +14,5 @@ overrides:
   # minimatch 10, both with advisories fixed in the next major only.
   '@mapbox/node-pre-gyp>tar': ^8.0.2
   'readdir-glob>minimatch': ^11.0.8
+  # drizzle-kit 0.31 -> @esbuild-kit/core-utils pins esbuild ~0.18 (GHSA-67mh-4wv8-2f99, fixed in 0.25.0).
+  '@esbuild-kit/core-utils>esbuild': ^0.25.12
