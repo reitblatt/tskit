@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { normalizeBasePath as coreNormalizeBasePath } from '@tskit/core';
 import { createUiServer, serveUi } from '@tskit/ui/serve';
 
-import { collectBundle } from '../scripts/embed-bundle.js';
+import { collectBundle, writeBundle } from '../scripts/embed-bundle.js';
 import { normalizeBasePath } from '../src/base-path.js';
 
 // vitest.setup.ts builds dist before any test runs.
@@ -173,13 +173,13 @@ describe('serveUi without the embedded bundle', () => {
 });
 
 describe('embed-bundle.js', () => {
-  let dir: string | undefined;
+  const dirs: string[] = [];
   afterEach(() => {
-    if (dir) rmSync(dir, { recursive: true, force: true });
-    dir = undefined;
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
   const fixture = (files: Record<string, string>) => {
-    dir = mkdtempSync(join(tmpdir(), 'tskit-embed-'));
+    const dir = mkdtempSync(join(tmpdir(), 'tskit-embed-'));
+    dirs.push(dir);
     for (const [name, body] of Object.entries(files)) {
       mkdirSync(join(dir, name, '..'), { recursive: true });
       writeFileSync(join(dir, name), body);
@@ -214,6 +214,34 @@ describe('embed-bundle.js', () => {
     expect(files['elements.js'].body).not.toContain('sourceMappingURL');
   });
 
+  it('writes bundle.js whole, through a temporary file it leaves nowhere', async () => {
+    const root = fixture({ 'elements.js': "import './a.js';", 'a.js': '', 'bundle.js': 'old' });
+    writeBundle(root);
+    expect(readdirSync(root).sort()).toEqual(['a.js', 'bundle.js', 'elements.js']);
+    const { default: files } = (await import(/* @vite-ignore */ new URL('bundle.js', root).href)) as { default: Record<string, unknown> };
+    expect(Object.keys(files).sort()).toEqual(['a.js', 'elements.js']);
+  });
+
+  it('replaces bundle.js by a rename rather than writing into the old file', () => {
+    const root = fixture({ 'elements.js': '', 'old.js': 'old' });
+    // Writing in place would follow the link into old.js; a rename replaces the link itself.
+    symlinkSync('old.js', new URL('bundle.js', root));
+    writeBundle(root);
+    expect(lstatSync(new URL('bundle.js', root)).isFile()).toBe(true);
+    expect(readFileSync(new URL('old.js', root), 'utf8')).toBe('old');
+  });
+
+  it('keeps the old bundle.js, and no temporary file, when writing fails', () => {
+    const root = fixture({ 'elements.js': "import 'lit';", 'bundle.js': 'old' });
+    expect(() => writeBundle(root)).toThrow(/may import only relative modules/);
+    expect(readdirSync(root).sort()).toEqual(['bundle.js', 'elements.js']);
+    expect(readFileSync(new URL('bundle.js', root), 'utf8')).toBe('old');
+    // The rename fails: bundle.js is a directory.
+    const blocked = fixture({ 'elements.js': '', 'bundle.js/x': '' });
+    expect(() => writeBundle(blocked)).toThrow();
+    expect(readdirSync(blocked).sort()).toEqual(['bundle.js', 'elements.js']);
+  });
+
   it('refuses imports the browser could not load from the bundle', () => {
     for (const [source, message] of [
       ["import 'lit';", /may import only relative modules/],
@@ -223,7 +251,6 @@ describe('embed-bundle.js', () => {
       ["const m = (n) => import(n);", /computed specifier/],
     ] as const) {
       expect(() => collectBundle(fixture({ 'elements.js': source })), source).toThrow(message);
-      rmSync(dir!, { recursive: true, force: true });
     }
   });
 });
