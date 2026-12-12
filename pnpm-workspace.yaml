@@ -1,3 +1,7 @@
 packages:
   - packages/*
   - examples/*
+
+allowBuilds:
+  # Optional native speed-up for msgpackr (BullMQ, examples/nestjs); its pure-JS fallback is used.
+  msgpackr-extract: false
