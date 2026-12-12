@@ -1,0 +1,57 @@
+{
+  "name": "@tskit-examples/adonisjs",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "The tskit reference app on AdonisJS 7, Lucid, Postgres and @adonisjs/queue",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "node ace build",
+    "start": "export ENV_PATH=..; node build/bin/console.js db:create && node build/bin/console.js migration:run --force --compact-output --no-schema-generate && node build/bin/server.js",
+    "dev": "node ace db:create && node ace migration:run --compact-output && node ace serve --watch",
+    "provision": "pnpm --filter @tskit-examples/shared provision adonisjs",
+    "sync": "tskit sync",
+    "typecheck": "tsc --noEmit",
+    "test:e2e": "playwright test"
+  },
+  "imports": {
+    "#controllers/*": "./app/controllers/*.js",
+    "#exceptions/*": "./app/exceptions/*.js",
+    "#jobs/*": "./app/jobs/*.js",
+    "#middleware/*": "./app/middleware/*.js",
+    "#models/*": "./app/models/*.js",
+    "#services/*": "./app/services/*.js",
+    "#providers/*": "./providers/*.js",
+    "#database/*": "./database/*.js",
+    "#start/*": "./start/*.js",
+    "#config/*": "./config/*.js"
+  },
+  "dependencies": {
+    "@adonisjs/auth": "^10.1.1",
+    "@adonisjs/core": "^7.7.2",
+    "@adonisjs/lucid": "^22.5.1",
+    "@adonisjs/queue": "^0.7.0",
+    "@adonisjs/session": "^8.4.0",
+    "@tskit-examples/shared": "workspace:*",
+    "@tskit/core": "workspace:*",
+    "@tskit/media": "workspace:*",
+    "@tskit/ui": "workspace:*",
+    "edge.js": "^6.5.2",
+    "knex": "^3.3.0",
+    "luxon": "^3.7.2",
+    "pg": "^8.23.1",
+    "reflect-metadata": "^0.2.2"
+  },
+  "devDependencies": {
+    "@adonisjs/assembler": "^8.6.2",
+    "@adonisjs/tsconfig": "^2.0.0",
+    "@playwright/test": "^1.65.2",
+    "@poppinss/ts-exec": "^1.5.2",
+    "@tskit/cli": "workspace:*",
+    "@types/luxon": "^3.7.6",
+    "@types/node": "^24.19.4",
+    "typescript": "^6.0.3"
+  }
+}

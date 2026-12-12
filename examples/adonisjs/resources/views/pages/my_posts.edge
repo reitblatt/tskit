@@ -1,0 +1,18 @@
+@layout({ title: 'My posts' })
+  <h1>My posts</h1>
+  @each(p in posts)
+    <div class="card" data-testid="my-post" data-id="{{ p.id }}" data-status="{{ p.status }}">
+      <a href="/posts/{{ p.id }}">{{ p.title }}</a>
+      @if(p.imageFile)
+        <img src="/posts/{{ p.id }}/image" alt="" data-testid="post-image">
+      @end
+      {{{ ui.uploadStatusHtml({ ref: 'post:' + p.id, state: p.status, owner: true }) }}}
+      @if(decisions.get(p.id))
+        {{{ ui.elementHtml('ts-appeal-form', { enforcement: decisions.get(p.id).id }) }}}
+      @end
+      <form method="post" action="/posts/{{ p.id }}/delete"><button data-testid="delete">Delete</button></form>
+    </div>
+  @else
+    <p class="muted">You have not posted anything yet.</p>
+  @end
+@end
