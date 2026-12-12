@@ -3,6 +3,7 @@
 // (syncToCoop) in the same transaction as the write, so Coop's rules see it and moderators see the
 // latest version. New posts are a route handler (app/posts/route.ts): multipart with the upload gate.
 import { newId, validSignup } from '@tskit-examples/shared/app';
+import { revalidatePath } from 'next/cache';
 import { forbidden, notFound, redirect } from 'next/navigation';
 
 import { prisma } from '@/lib/db';
@@ -97,6 +98,8 @@ export async function addComment(postId: string, form: FormData) {
     await tx.comment.create({ data: { id, postId, authorId: user.id, body, status: 'published' } });
     await syncToCoop(tx, commentRef(id));
   });
+  // Only the hash differs from the page the form is on: the router would scroll without refetching it.
+  revalidatePath(`/posts/${postId}`);
   redirect(`/posts/${postId}#${id}`);
 }
 
