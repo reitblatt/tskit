@@ -10,7 +10,7 @@ of what follows.
 | `@tskit/core` | `defineConfig`, `createTrustSafety`: item sync, reports/appeals, webhooks, ledger, notifications, migrations; `createFetchHandler` (webhook + JSON API on `Request`/`Response`) |
 | `@tskit/kysely` | `kyselyStorage(db)` for Postgres and SQLite, `nodeSqlite` (`node:sqlite` for Kysely) |
 | `@tskit/express` | `tskitRouter` (webhook + JSON API + UI bundle), `requireActive` |
-| `@tskit/ui` | Web Components (`<ts-report-button>`, `<ts-my-reports>`, `<ts-notifications>`, `<ts-appeal-form>`, …) and SSR helpers (`@tskit/ui/html`, no Node APIs); `serveUi` (`@tskit/ui/serve`) and `uiDir` serve the bundle |
+| `@tskit/ui` | Web Components (`<ts-report-button>`, `<ts-my-reports>`, `<ts-notifications>`, `<ts-appeal-form>`, …) and SSR helpers (`@tskit/ui/html`, no Node APIs); `createUiServer`/`serveUi` (`@tskit/ui/serve`) and `uiDir` serve the bundle |
 | `@tskit/media` | HMA upload gate, add-to-bank, signed media URLs |
 | `@tskit/cli` | `tskit sync`, `tskit doctor`, `tskit migrations sql`, `tskit migrate`, `tskit webhooks list/replay` |
 | `@tskit/testing` | `Moderator` (decide jobs via GraphQL or Coop's console), image fixtures, browser bootstrap |
@@ -123,28 +123,32 @@ written through `tx` commits with the decision.
 ### Frameworks on `Request`/`Response`
 
 Hono, Next.js route handlers, SvelteKit, React Router and Nitro/Nuxt get the same routes from
-`createFetchHandler` and `serveUi`. Each resolves to `null` for paths that aren't tskit's:
+`createFetchHandler` and `createUiServer`. Each resolves to `null` for paths that aren't tskit's:
 
 ```js
 import { createFetchHandler } from '@tskit/core';
-import { serveUi } from '@tskit/ui/serve';
+import { createUiServer } from '@tskit/ui/serve';
 
 // SvelteKit, for example. getUser's second argument is the handler's: whatever holds the session
 // (SvelteKit's `event`, Hono's `c`, React Router's `context`, Nuxt's `event`).
 const tskit = createFetchHandler(ts, { getUser: (request, event) => event.locals.user && { id: event.locals.user.id } });
+const ui = createUiServer(); // the same `basePath` option as createFetchHandler's, if any
 
-export const handle = async ({ event, resolve }) => (await tskit(event.request, event)) ?? serveUi(event.request) ?? resolve(event);
+export const handle = async ({ event, resolve }) => (await tskit(event.request, event)) ?? ui(event.request) ?? resolve(event);
 ```
 
 - The webhook gets the exact bytes, at most 1 MB; the API takes UTF-8 JSON objects or arrays, at
-  most 64 kB, or no body. Every API request but GET and HEAD must carry `Content-Type:
-  application/json`, body or not, or it is a 415: a cross-site page can send that header only
-  after a CORS preflight, so a form, a no-cors `fetch` or `navigator.sendBeacon` can't change a
-  signed-in user's state. Express's `tskitRouter` applies the same rule.
-  Both are counted as the body streams, and past the limit the handler stops reading and answers
-  413. Pass a `Request` whose body stream applies backpressure: h3's `toWebRequest` queues the
-  whole body as it arrives (build one from `Readable.toWeb(req)`).
-- `serveUi` carries the bundle in its own module, so it works where a bundler (Next.js, Vite,
+  most 64 kB, or no body. Both are counted as the body streams, and past the limit the handler
+  stops reading and answers 413. Pass a `Request` whose body stream applies backpressure: h3's
+  `toWebRequest` queues the whole body as it arrives (build one from `Readable.toWeb(req)`).
+- Every API request but GET and HEAD must carry `Content-Type: application/json`, body or not, or
+  it is a 415: a cross-site page can send that header only after a CORS preflight, so a form, a
+  no-cors `fetch` or `navigator.sendBeacon` can't change a signed-in user's state. Express's
+  `tskitRouter` applies the same rule.
+- `createFetchHandler`, `createUiServer` and `tskitRouter` take the same `basePath` (default
+  `/tskit`), normalized alike, and throw at creation for one no request path can match.
+  `serveUi(request, { basePath })` is the one-call form of `createUiServer`.
+- `createUiServer` carries the bundle in its own module, so it works where a bundler (Next.js, Vite,
   Nitro) moves the package, without `serverExternalPackages` or `ssr.external`. `uiDir` (a directory
   found next to the module) is for static file servers such as `express.static`, in unbundled code.
 - Pages, including browser code, import the HTML helpers from `@tskit/ui/html`.

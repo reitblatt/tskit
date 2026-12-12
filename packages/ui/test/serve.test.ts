@@ -6,9 +6,11 @@ import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { serveUi } from '@tskit/ui/serve';
+import { normalizeBasePath as coreNormalizeBasePath } from '@tskit/core';
+import { createUiServer, serveUi } from '@tskit/ui/serve';
 
 import { collectBundle } from '../scripts/embed-bundle.js';
+import { normalizeBasePath } from '../src/base-path.js';
 
 // vitest.setup.ts builds dist before any test runs.
 const dist = new URL('../dist/', import.meta.url);
@@ -61,6 +63,15 @@ describe('serveUi', () => {
     expect(serveUi('/ui/elements.js', { basePath: '/' })!.status).toBe(200);
     expect(serveUi('/my%20app/ui/elements.js', { basePath: '/my app' })!.status).toBe(200);
     for (const basePath of ['/a?b', '/a#b', '/a/../b', '/a/./b', '/%2e%2e/b', '/a\\b']) expect(() => serveUi('/a/ui/elements.js', { basePath }), basePath).toThrow(/basePath/);
+  });
+
+  it('keeps each basePath apart when called with several', () => {
+    for (let i = 0; i < 2; i++) {
+      expect(serveUi('/a/ui/elements.js', { basePath: '/a' })!.status).toBe(200);
+      expect(serveUi('/a/ui/elements.js', { basePath: '/b' })).toBeNull();
+      expect(serveUi('/b/ui/elements.js', { basePath: '/b' })!.status).toBe(200);
+      expect(serveUi('/a/ui/elements.js')).toBeNull();
+    }
   });
 
   it('reads a string as a pathname only, never as a URL with a host', () => {
@@ -119,6 +130,30 @@ describe('serveUi', () => {
     const post = get('/tskit/ui/elements.js', { method: 'POST' })!;
     expect(post.status).toBe(405);
     expect(post.headers.get('allow')).toBe('GET, HEAD');
+  });
+});
+
+describe('createUiServer', () => {
+  it('normalizes basePath once and throws at creation for one no path can match', () => {
+    const server = createUiServer({ basePath: 'mod/' });
+    expect(server('/mod/ui/elements.js')!.status).toBe(200);
+    expect(server(new Request('http://app.test/mod/ui/markup.js'))!.status).toBe(200);
+    expect(server('/tskit/ui/elements.js')).toBeNull();
+    expect(createUiServer()('/tskit/ui/elements.js')!.status).toBe(200);
+    for (const basePath of ['/a?b', '/a#b', '/a/../b', '/a/./b', '/%2e%2e/b', '/a\\b']) expect(() => createUiServer({ basePath }), basePath).toThrow(/basePath/);
+  });
+
+  it("normalizes basePath exactly as @tskit/core's normalizeBasePath does", () => {
+    const outcome = (f: (b?: string) => string, b?: string) => {
+      try {
+        return f(b);
+      } catch (e) {
+        return `throws ${(e as Error).message}`;
+      }
+    };
+    const inputs = [undefined, '', '/', '//', 'mod', '/mod', 'mod/', '//mod//', '/a/b/', '/my app/ü', '/a%2Fb', '/a:b/(c)/d*', '/a?b', '/a#b', '/a/../b', '/a/./b', '/%2e%2e/b', '/.', '/a\\b', '/a//b', ' /a '];
+    for (const b of inputs) expect(outcome(normalizeBasePath, b), String(b)).toBe(outcome(coreNormalizeBasePath, b));
+    expect(normalizeBasePath.toString()).toBe(coreNormalizeBasePath.toString());
   });
 });
 

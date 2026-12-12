@@ -122,7 +122,7 @@ async function readJsonBody(request: Request): Promise<unknown> {
 /**
  * `basePath` as a request's `url.pathname` spells it: one leading slash, no trailing one,
  * percent-encoded; `''` for the root. Throws for a base no request path can match (`?`, `#`, dot
- * segments, `\`). Every adapter normalizes its `basePath` option with it (`serveUi` with an
+ * segments, `\`). Every adapter normalizes its `basePath` option with it (`createUiServer` with an
  * identical copy, since `@tskit/ui` doesn't depend on `@tskit/core`).
  */
 export function normalizeBasePath(basePath = '/tskit'): string {
@@ -142,7 +142,7 @@ export function normalizeBasePath(basePath = '/tskit'): string {
  *   POST {basePath}/webhook   every Coop callback (exact raw bytes, at most 1 MB)
  *   {basePath}/api/*          JSON API for the UI components (`ts.http`); JSON bodies, at most 64 kB
  * Any other path resolves to `null`. Paths match case-sensitively, with or without a trailing
- * slash. Serve the UI bundle with `serveUi` from `@tskit/ui/serve`.
+ * slash. Serve the UI bundle with `createUiServer` from `@tskit/ui/serve`.
  */
 export function createFetchHandler<C = void>(ts: AnyTrustSafety, opts: FetchHandlerOptions<C>): FetchHandler<C> {
   const base = normalizeBasePath(opts.basePath);
