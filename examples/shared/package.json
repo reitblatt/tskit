@@ -1,0 +1,36 @@
+{
+  "name": "@tskit-examples/shared",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "The reference app's shared contract for the framework examples: tskit config, app helpers, Playwright suite, provisioning",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    "./frameworks": "./frameworks.js",
+    "./tskit-config": "./tskit-config.js",
+    "./app": "./app.js",
+    "./debug": "./debug.js",
+    "./images": "./images.js",
+    "./playwright": "./playwright.js"
+  },
+  "bin": {
+    "tskit-example-provision": "./scripts/provision.js",
+    "tskit-example-reset": "./scripts/reset.js",
+    "tskit-example-wait-for": "./scripts/wait-for.js"
+  },
+  "scripts": {
+    "provision": "node scripts/provision.js"
+  },
+  "dependencies": {
+    "@tskit/core": "workspace:*",
+    "@tskit/testing": "workspace:*",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@tskit/cli": "workspace:*",
+    "jpeg-js": "^0.4.4"
+  }
+}
