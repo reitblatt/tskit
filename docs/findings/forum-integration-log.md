@@ -1,5 +1,9 @@
 # Integration log: Forum (App A) <-> ROOST Coop
 
+Record of the forum app (App A) built directly against Coop, before tskit existed; tskit's design
+(`../design.md`) starts from it. Paths refer to that app's code. The example apps
+are `examples/<framework>`, specified in `examples/shared/SPEC.md`.
+
 Written as I go. Tags: `[glue]` code I had to write that a library would own,
 `[pain]` friction, `[gap:coop]` / `[gap:docs]` gaps in ROOST tools/docs,
 `[decision]` a choice I made, `[time]` notable time sink. Effort is rough
@@ -299,4 +303,4 @@ wall-clock for me (an agent that reads code fast; a human would be slower).
 - Total wall-clock ≈ 7–8 h agent time; rough split: Coop orientation/code
   reading 1 h, config provisioning 1 h, app + glue 2.5 h, E2E (incl. browser
   environment and job-lock issues) 2 h, probes/log/findings 1 h.
-- Final suite: 11/11 E2E tests pass, twice in a row (see `FINDINGS.md` §7).
+- Final suite: 11/11 E2E tests pass, twice in a row (see `forum-findings.md` §6).

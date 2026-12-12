@@ -1,5 +1,9 @@
 # Integration log: photos example (App B)
 
+Record of the photo-sharing app (App B) built directly against Coop and HMA, before tskit
+existed; tskit's design (`../design.md`) starts from it. Paths refer to that app's code. The
+example apps are `examples/<framework>`, specified in `examples/shared/SPEC.md`.
+
 Running log, written while building. Each entry is tagged and has a rough effort estimate.
 Tags: `[decision]` design choice, `[glue]` code I had to write that a library could own,
 `[pain]` friction, `[gap:coop]` / `[gap:hma]` missing or wrong in the ROOST tool itself,
@@ -338,4 +342,4 @@ of scope (can't restart shared services). PDQ handled the "slightly altered copy
 - Total effort: roughly 9-10 h equivalent; biggest sinks were Coop configuration discovery (1.1,
   2.1), the silent HMA media-fetch failure (2.8), the rootless browser setup (4.1) and the review
   console's job selection behaviour in tests (4.3).
-- `FINDINGS.md` was written by the orchestrating session from the subagent's hand-off report (the subagent tool refused report files).
+- `photos-findings.md` was written by the orchestrating session from the subagent's hand-off report (the subagent tool refused report files).

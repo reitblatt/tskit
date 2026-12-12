@@ -2,7 +2,7 @@
 
 Trust & safety for an Express app on [ROOST Coop](https://github.com/roostorg/coop):
 users report content, moderators decide in Coop's review console, and the decision
-comes back to your app as an effect you write. `examples/forum` is the full version
+comes back to your app as an effect you write. `examples/express` is the full version
 of what follows.
 
 | Package | What |

@@ -1,6 +1,10 @@
 # Findings: Forum (App A) integrated directly with Coop
 
-Source material: `INTEGRATION_LOG.md` (written as I went). This file is the summary.
+Record of the forum app (App A) built directly against Coop, before tskit existed; tskit's design
+(`../design.md`) starts from it. Paths refer to that app's code. The example apps
+are `examples/<framework>`, specified in `examples/shared/SPEC.md`.
+
+Source material: `forum-integration-log.md` (written as I went). This file is the summary.
 
 ## 1. What I built
 
@@ -41,21 +45,7 @@ Working end to end (all covered by E2E tests against real Coop):
 - signed webhook verification, duplicate/replay suppression, durable
   outbound delivery.
 
-## 2. How to run
-
-See `README.md`. Short version:
-
-```bash
-pnpm install --ignore-workspace
-# once: create-org-and-user.js in ~/coop/server, fill .env from .env.example
-pnpm setup:coop                 # idempotent Coop provisioning -> .data/coop.json
-pnpm start                      # http://localhost:4100
-./scripts/install-browser.sh && pnpm test:e2e
-```
-
-Coop org used: **Forum Example**, admin `forum-admin@example.com`.
-
-## 3. Integration surface (what a library would replace)
+## 2. Integration surface (what a library would replace)
 
 LOC are file line counts; for mixed files, the T&S share is my estimate.
 
@@ -79,7 +69,7 @@ LOC are file line counts; for mixed files, the T&S share is my estimate.
 Roughly **1,300 lines** of integration code, setup and test helpers, for a forum
 whose own features are ~400 lines.
 
-## 4. Pain points, ranked
+## 3. Pain points, ranked
 
 1. **No durable webhook delivery and no way to reconcile** (`[gap:coop]`, log §0, §9).
    Measured: an HTTP 500 from the app got exactly one delivery attempt. A
@@ -112,7 +102,7 @@ whose own features are ~400 lines.
 8. **ID hygiene**: Coop keeps item history forever, so app ids must never be
    reused (local DB resets with autoincrement ids would merge histories).
 
-## 5. ROOST tool gaps (with evidence)
+## 4. ROOST tool gaps (with evidence)
 
 | # | Gap | Evidence |
 | --- | --- | --- |
@@ -137,7 +127,7 @@ Osprey: evaluated (shallow clone), not used. It is a stream rules engine
 Coop's own rule engine covers this app's proactive needs on the same items
 moderators review. See log §10.
 
-## 6. What I'd want from a library
+## 5. What I'd want from a library
 
 **Config as code.** One file declaring entities (field mapping to Coop item
 types), report reasons (→ policies), enforcement actions (→ Coop actions with
@@ -185,7 +175,7 @@ keys; C6 richer payloads (decision/job id, policies and reason on every action
 of a decision, reason on appeals, reporters and report ids on ignore); C7 open
 a job by item for reviewers and tests.
 
-## 7. Test results
+## 6. Test results
 
 `pnpm test:e2e`: 11 tests, real app + real Coop API/worker + Coop review
 console in Chromium. Moderator decisions are made by clicking through Coop's

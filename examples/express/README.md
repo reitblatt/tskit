@@ -22,6 +22,10 @@ checks the setup.
 Each process runs the pg-boss sync worker and tskit's poller (reports, appeals) unless
 `RUN_WORKER=0`: run web processes that way beside one worker process.
 
+pg-boss (MIT) is a dependency of this example only. It also brings `@opentelemetry/api` into the
+workspace lockfile, which vitest then resolves as its optional peer; the `@tskit` packages depend on
+neither.
+
 ## Test
 
 ```bash

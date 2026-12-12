@@ -70,86 +70,6 @@ importers:
         specifier: workspace:*
         version: link:../../packages/cli
 
-  examples/forum:
-    dependencies:
-      '@tskit/core':
-        specifier: workspace:*
-        version: link:../../packages/core
-      '@tskit/express':
-        specifier: workspace:*
-        version: link:../../packages/express
-      '@tskit/kysely':
-        specifier: workspace:*
-        version: link:../../packages/kysely
-      '@tskit/ui':
-        specifier: workspace:*
-        version: link:../../packages/ui
-      express:
-        specifier: ^5.3.0
-        version: 5.3.0
-      kysely:
-        specifier: ^0.29.9
-        version: 0.29.9
-      pg:
-        specifier: ^8.23.1
-        version: 8.23.1
-      pg-boss:
-        specifier: 12.41.0
-        version: 12.41.0(@opentelemetry/api@1.10.0)
-    devDependencies:
-      '@playwright/test':
-        specifier: ^1.65.2
-        version: 1.65.2
-      '@tskit/cli':
-        specifier: workspace:*
-        version: link:../../packages/cli
-      '@tskit/testing':
-        specifier: workspace:*
-        version: link:../../packages/testing
-
-  examples/photos:
-    dependencies:
-      '@tskit/core':
-        specifier: workspace:*
-        version: link:../../packages/core
-      '@tskit/express':
-        specifier: workspace:*
-        version: link:../../packages/express
-      '@tskit/kysely':
-        specifier: workspace:*
-        version: link:../../packages/kysely
-      '@tskit/media':
-        specifier: workspace:*
-        version: link:../../packages/media
-      '@tskit/ui':
-        specifier: workspace:*
-        version: link:../../packages/ui
-      express:
-        specifier: ^5.3.0
-        version: 5.3.0
-      jpeg-js:
-        specifier: ^0.4.4
-        version: 0.4.4
-      kysely:
-        specifier: ^0.29.9
-        version: 0.29.9
-      multer:
-        specifier: ^2.5.0
-        version: 2.5.0
-      pngjs:
-        specifier: ^7.0.0
-        version: 7.0.0
-    devDependencies:
-      '@playwright/test':
-        specifier: ^1.65.2
-        version: 1.65.2
-      '@tskit/cli':
-        specifier: workspace:*
-        version: link:../../packages/cli
-      '@tskit/testing':
-        specifier: workspace:*
-        version: link:../../packages/testing
-
   examples/shared:
     dependencies:
       '@tskit/core':
@@ -829,10 +749,6 @@ packages:
     resolution: {integrity: sha512-Bfg9lfUnqknFzjWrvz2GMckl656TWYwDHiR+T8MQK1V+Sp1D+ODuxpcsnMQ31BYH+LBiKs6kXRMInesqO8F41w==}
     engines: {node: '>=20'}
     hasBin: true
-
-  pngjs@7.0.0:
-    resolution: {integrity: sha512-LKWqWJRhstyYo9pGvgor/ivk2w94eSjE3RGVuzLGlr3NmD8bf7RcYGze1mNdEHRP6TRP6rMuDHk5t44hnTRyow==}
-    engines: {node: '>=14.19.0'}
 
   postcss@8.5.34:
     resolution: {integrity: sha512-P1Qzj0XXZjMda74C7qiVnBG90UKNbyNUAOeQRBW8X63RsIMV57gevRqjnkELdwtZ/S2/uQFksJhmwuN8xShLPw==}
@@ -1580,8 +1496,6 @@ snapshots:
   playwright@1.65.2:
     dependencies:
       playwright-core: 1.65.2
-
-  pngjs@7.0.0: {}
 
   postcss@8.5.34:
     dependencies:

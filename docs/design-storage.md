@@ -307,7 +307,7 @@ The transaction handle is needed only for `enqueueSync`, `report`, `appeal` and 
 
 Loaders, effects, `canReport` and `tskit.config.js` are the same in every stack. What differs:
 
-**A. Express + Kysely on Postgres + pg-boss (the forum example).**
+**A. Express + Kysely on Postgres + pg-boss (`examples/express`).**
 
 ```ts
 import { fromKysely } from 'pg-boss';
@@ -360,7 +360,7 @@ export const ts = createTrustSafety({ …, delivery: { intervalMs: process.env.T
 
 Saved ⇒ reaches Coop: no, as for the app's other Redis jobs (default `maxRetries` is 0, so it must be set). For the guarantee, the write runs in a Lucid transaction and the hook calls `ts.enqueueSync(ref, { tx: post.$trx })` instead; tskit's poller delivers. A save outside a transaction has already autocommitted when `afterSave` runs, so either path keeps a crash window there. AdonisJS doesn't document dispatching inside a Lucid transaction with its database driver (@boringnode/queue documents adapters built on an app transaction); not relied on here. No `.dedup()`: it skips while a job is active. Needs the Knex storage adapter (next in order, §9) and an Adonis HTTP adapter (unwritten).
 
-**C. Express + Kysely on SQLite, no queue (the photos example).**
+**C. Express + Kysely on SQLite, no queue.**
 
 ```ts
 const ts = createTrustSafety({ config, storage: kyselyStorage(db), load, effects, canReport });   // notify defaults to the inbox
@@ -428,10 +428,10 @@ Saved ⇒ reaches Coop: yes. Concurrent syncs of one item: none. Serverless: `de
 - `ts.http.handle`: routes by method and path, maps library refusals to their status and code, and answers 404 on the notification routes unless notices go to the inbox.
 - E2E: forum on Postgres with pg-boss (12/12, with the two-process scenario) and photos on SQLite (11/11), with and without the R1 Coop prototype.
 
-Dependencies: unchanged from r5 §9 (kysely, pg, @types/pg), plus pg-boss 12.41.0 (MIT; its new transitive packages are MIT, `type-fest` MIT or CC0-1.0, `temporal-spec` and `@opentelemetry/api` Apache-2.0) in `examples/forum` only. No library package depends on a queue. With pg-boss in the workspace, the lockfile also resolves vitest's optional `@opentelemetry/api` peer (the same 1.10.0); the library's own dependencies are unchanged.
+Dependencies: unchanged from r5 §9 (kysely, pg, @types/pg), plus pg-boss 12.41.0 (MIT; its new transitive packages are MIT, `type-fest` MIT or CC0-1.0, `temporal-spec` and `@opentelemetry/api` Apache-2.0) in `examples/express` only. No library package depends on a queue. With pg-boss in the workspace, the lockfile also resolves vitest's optional `@opentelemetry/api` peer (the same 1.10.0); the library's own dependencies are unchanged.
 
 ## 14. Open questions
 
-None. Resolved since: **pg-boss in the forum example** was approved as an example-only dependency; the forum runs stack A end to end, its first process running the sync worker and tskit's poller (`FORUM_WORKER=0` makes a web-only process, as the E2E's second instance is).
+None. Resolved since: **pg-boss in the Express example** was approved as an example-only dependency; `examples/express` runs stack A end to end, its first process running the sync worker and tskit's poller (`RUN_WORKER=0` makes a web-only process, as the E2E's second instance is).
 
 Settled in review round 1 of this revision: only `@tskit/kysely` ships now (Knex, then Drizzle); effect-made versions degrade, narrowed by `unversioned`; `notify` defaults to `inboxNotify()`; the re-check after send stays declined unless Coop documents per-item processing order for `/items/async`.

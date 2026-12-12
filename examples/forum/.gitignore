@@ -1,7 +1,0 @@
-node_modules/
-.env
-.data/
-test-results/
-playwright-report/
-.playwright-libs/
-.tskit/

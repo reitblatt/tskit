@@ -1,6 +1,10 @@
 # Findings: Snapshare (App B) integrated directly with Coop and HMA
 
-Source material: `INTEGRATION_LOG.md` (written as the app was built). This file is the summary.
+Record of the photo-sharing app (App B) built directly against Coop and HMA, before tskit
+existed; tskit's design (`../design.md`) starts from it. Paths refer to that app's code. The
+example apps are `examples/<framework>`, specified in `examples/shared/SPEC.md`.
+
+Source material: `photos-integration-log.md` (written as the app was built). This file is the summary.
 
 ## 1. What I built
 
@@ -21,22 +25,7 @@ Flow:
 
 Classification: no image classifier is used, and none is faked in the app (see G1).
 
-## 2. How to run
-
-```bash
-pnpm install --ignore-workspace
-cp .env.example .env              # fill in API key and admin password
-pnpm setup:coop
-bash scripts/install-browser-libs.sh
-pnpm start
-pnpm test:e2e
-```
-
-Local-dev requirements: `MEDIA_BASE_URL=http://172.18.0.1:4200` (HMA runs in Docker and cannot fetch `localhost` URLs), and the app listens on all interfaces so HMA can reach it.
-
-Coop org: **Photos Example**, admin `photos-admin@example.com`.
-
-## 3. Integration surface a library would replace
+## 2. Integration surface a library would replace
 
 About 1,100 of roughly 1,840 lines are T&S integration; the photo app itself is about 350.
 
@@ -53,7 +42,7 @@ About 1,100 of roughly 1,840 lines are T&S integration; the photo app itself is 
 | T&S tables in `db.js` + status UI in `views.js` | ~45 + ~40 | moderation status, events, notifications, appeals | storage adapter + UI components |
 | Coop/HMA parts of `tests/e2e/helpers.js` | ~90 | wait for job, clear queues, drive review console, synthetic images | test kit |
 
-## 4. Pain points, ranked
+## 3. Pain points, ranked
 
 1. **Configuring Coop programmatically** (~3 h). GraphQL-only, needs a session cookie from a human account's password; rule-condition JSON is undocumented and the signal id is itself a JSON string; union/interface fragments everywhere; no upsert.
 2. **No synchronous answer for images.** Forced a second integration directly with HMA, and a decision about what to do when HMA is down.
@@ -63,7 +52,7 @@ About 1,100 of roughly 1,840 lines are T&S integration; the photo app itself is 
 6. **Appeals bookkeeping.** To file an appeal the app must store Coop's action ids and policies from earlier webhooks. The appeal decision doesn't say what to undo.
 7. **Testing the moderator loop.** No deep link to a job in the console; Skip hides a job from that reviewer for a while; no "nothing matched" signal; banned images take up to 3 minutes to be matchable; Chromium needed 17 missing libraries plus fonts, installed without root.
 
-## 5. ROOST-tool gaps (with evidence)
+## 4. ROOST-tool gaps (with evidence)
 
 | # | Tool | Gap | Evidence |
 | --- | --- | --- | --- |
@@ -81,7 +70,7 @@ About 1,100 of roughly 1,840 lines are T&S integration; the photo app itself is 
 | G12 | HMA | Banked content takes up to ~3 min to match | Index rebuild every 120 s, cache refresh 60 s (`omm_config.py`); no forced rebuild |
 | G13 | HMA (local dev) | In Docker it can't reach `localhost` media URLs; nothing checks this | |
 
-## 6. What I'd want from a library
+## 5. What I'd want from a library
 
 - **Server:** `createTrustSafety({ coop, media, store })` and `defineContent('photo', { image, caption, owner })`; a synchronous gate `check()` returning allow / hold / block; durable `submit`; `report`; `appeal` that remembers action ids itself; `withdraw`.
 - **Webhooks:** one handler that verifies signatures and merges the three formats into one typed event (`eventId`, `itemId`, decision, human or rule, policy, reason); deduplicates; lets human decisions win over automated ones; calls `on('remove' | 'hold' | 'approve' | 'ban' | 'suspend' | 'appeal.accepted', ...)`; runs a reconciliation poll (needs a new Coop API).
@@ -93,7 +82,7 @@ About 1,100 of roughly 1,840 lines are T&S integration; the photo app itself is 
 
 Osprey: evaluated, not used. It needs about 10 containers (Kafka, Druid, Zookeeper…), has no perceptual hashing and no Coop link. Worth revisiting for behavioural abuse patterns such as upload bursts from new accounts.
 
-## 7. Test results
+## 6. Test results
 
 `pnpm test:e2e`: 11 of 11 passing (2.5 min), real app + real Coop API/worker/review console + real HMA. Moderator decisions are made by clicking in Coop's review console; GraphQL is used only to wait for job creation and clear queues before moderator tests.
 
@@ -115,9 +104,9 @@ Running 11 tests using 1 worker
 
 Measured latency: HMA sync lookup p50 29 ms / p95 76 ms; upload → Coop rule webhook p50 141 ms, max ~2.9 s; moderator Submit → app webhook < 1 s; ban → re-upload blocked ~1–2 min (up to ~3 min by HMA config).
 
-## 8. Migration to tskit
+## 7. Migration to tskit
 
-Snapshare now runs on `@tskit/*` (`packages/`). `tskit sync` adopted the org the old setup script
+`tskit sync` adopted the org the old setup script
 had built: every item type, policy, bank, action, queue and rule matched by name with the same
 ids; the plan only added a `deleted` field (the `isDeleted` role) to Photo and pointed the action,
 ignore and appeal callbacks at `/tskit/webhook`. Both seed images were already in HMA and were
