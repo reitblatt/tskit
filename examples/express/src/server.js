@@ -96,8 +96,11 @@ app.use(express.urlencoded({ extended: false }));
 app.use(async (req, res, next) => {
   try {
     req.user = await sessionUser(req);
+    // One read of the account per request, so the page's banner and its controls agree.
+    let me;
+    req.me = () => (me ??= req.user ? ts.me(userRef(req.user.id)) : Promise.resolve(null));
     res.page = async (title, body, status = 200) => {
-      const me = req.user ? await ts.me(userRef(req.user.id)) : null;
+      const me = await req.me();
       res.status(status).type('html').send(V.layout({ title, user: req.user, me, flash: req.query.flash, body }));
     };
     next();
@@ -111,7 +114,7 @@ const activeUser = [
   requireUser,
   requireActive(ts, { getUser: (req) => req.user, onBlocked: (req, res) => res.page('Suspended', '<p>Your account is suspended.</p>', 403) }),
 ];
-const isActive = async (user) => Boolean(user && (await ts.isActive(userRef(user.id))));
+const isActive = async (req) => Boolean((await req.me())?.active);
 const back = (res, path, flash) => res.redirect(`${path}${flash ? `${path.includes('?') ? '&' : '?'}flash=${encodeURIComponent(flash)}` : ''}`);
 const notFound = (res, body = '<p>Not found.</p>') => res.page('Not found', body, 404);
 
@@ -148,7 +151,7 @@ const visible = (post, user) => Boolean(post) && (post.author_id === user?.id ||
 
 app.get('/', async (req, res) => {
   const posts = await postsWithAuthor().where('posts.status', '=', 'published').orderBy('posts.created_at', 'desc').limit(50).execute();
-  await res.page('Home', V.home({ user: req.user, active: await isActive(req.user), posts }));
+  await res.page('Home', V.home({ user: req.user, active: await isActive(req), posts }));
 });
 
 // Every new, edited or deleted post, comment and user is queued for Coop (syncToCoop) in the same
@@ -197,7 +200,7 @@ app.get('/posts/:id', async (req, res) => {
     .where('post_id', '=', post.id)
     .orderBy('comments.created_at')
     .execute();
-  await res.page(post.title, V.postPage({ user: req.user, active: await isActive(req.user), post, comments }));
+  await res.page(post.title, V.postPage({ user: req.user, active: await isActive(req), post, comments }));
 });
 
 app.get('/posts/:id/image', async (req, res) => {
