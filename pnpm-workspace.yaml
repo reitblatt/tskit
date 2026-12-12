@@ -1,3 +1,6 @@
 packages:
   - packages/*
   - examples/*
+allowBuilds:
+  # The native binary comes from its optional platform package; its postinstall only checks for it.
+  "@swc/core": false
