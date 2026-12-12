@@ -7,7 +7,7 @@ import { createMediaSigner } from '@tskit/media';
 import express from 'express';
 import multer from 'multer';
 
-import { newId, now, openDb, tx } from './db.js';
+import { newId, now, openDb } from './db.js';
 import { extOf, makeTrustSafety } from './trust-safety.js';
 import * as V from './views.js';
 
@@ -24,7 +24,7 @@ for (const name of ['SESSION_SECRET', 'MEDIA_URL_SECRET']) {
 }
 const SESSION_SECRET = process.env.SESSION_SECRET;
 
-const db = openDb(DATA_DIR);
+const db = await openDb(DATA_DIR);
 const mediaDir = path.join(DATA_DIR, 'media');
 fs.mkdirSync(mediaDir, { recursive: true });
 const media = {
@@ -42,8 +42,12 @@ try {
   console.error(`${e.message}\nRun \`pnpm sync --yes\` first and set COOP_API_KEY (see .env.example).`);
   process.exit(1);
 }
+// The tskit tables: an app with its own migration tool applies `tskit migrations sql` instead.
+await ts.storage.migrate();
+await ts.ready();
 const photoRef = (id) => ts.ref('photo', id);
-const getPhoto = (id) => db.prepare('SELECT * FROM photos WHERE id = ?').get(id);
+const getPhoto = (id) => db.selectFrom('photos').selectAll().where('id', '=', id).executeTakeFirst();
+const photoWithOwner = () => db.selectFrom('photos as p').innerJoin('users as u', 'u.id', 'p.owner_id').selectAll('p').select('u.username');
 
 const app = express();
 app.disable('x-powered-by');
@@ -55,30 +59,30 @@ const safeEqual = (a, b) => {
   const y = Buffer.from(b);
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 };
-function currentUser(req) {
+async function currentUser(req) {
   const raw = (req.headers.cookie ?? '').split(/;\s*/).find((c) => c.startsWith('sid='))?.slice(4);
   if (!raw) return null;
   const v = decodeURIComponent(raw);
   const id = v.slice(0, v.lastIndexOf('.'));
   if (!safeEqual(sign(id), v)) return null;
-  return db.prepare('SELECT * FROM users WHERE id = ?').get(id) ?? null;
+  return (await db.selectFrom('users').selectAll().where('id', '=', id).executeTakeFirst()) ?? null;
 }
 
 // Coop's webhooks need the raw body: the router goes before any body parser.
 app.use(tskitRouter(ts, { getUser: currentUser }));
 
 // Signed URLs for Coop, HMA and moderators: they bypass visibility rules until they expire.
-app.get('/media/:file', (req, res) => {
-  const p = getPhoto(signer.verifyRequest(req.params.file, req.query) ?? '');
+app.get('/media/:file', async (req, res) => {
+  const p = await getPhoto(signer.verifyRequest(req.params.file, req.query) ?? '');
   if (!p?.file) return res.status(p === undefined ? 403 : 404).end();
   res.type(p.mime).set('cache-control', 'private, no-store').send(media.read(p.file));
 });
 
 app.use(express.urlencoded({ extended: false }));
-app.use((req, res, next) => {
-  req.user = currentUser(req);
-  res.page = (title, body, status = 200) => {
-    const me = req.user && ts.me(ts.ref('user', req.user.id));
+app.use(async (req, res, next) => {
+  req.user = await currentUser(req);
+  res.page = async (title, body, status = 200) => {
+    const me = req.user && (await ts.me(ts.ref('user', req.user.id)));
     res.status(status).type('html').send(V.layout({ title, user: req.user, me, body, flash: req.query.msg }));
   };
   next();
@@ -90,30 +94,29 @@ const checkPw = (pw, stored) => safeEqual(hashPw(pw, stored.split(':')[0]), stor
 const login = (res, user) => res.set('set-cookie', `sid=${encodeURIComponent(sign(user.id))}; Path=/; HttpOnly; SameSite=Lax`);
 
 app.get('/signup', (req, res) => res.page('Sign up', V.authForm('signup')));
-app.post('/signup', (req, res) => {
+app.post('/signup', async (req, res) => {
   const { username, password } = req.body;
   if (!username || !password) return res.redirect('/signup?msg=Missing+fields');
-  if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) return res.redirect('/signup?msg=Username+taken');
+  if (await db.selectFrom('users').select('id').where('username', '=', username).executeTakeFirst()) return res.redirect('/signup?msg=Username+taken');
   const user = { id: newId('u'), username, created_at: now() };
-  tx(db, () => {
-    db.prepare('INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)').run(user.id, username, hashPw(password), user.created_at);
-    ts.submit(ts.ref('user', user.id));
+  await db.transaction().execute(async (tx) => {
+    await tx.insertInto('users').values({ ...user, password_hash: hashPw(password) }).execute();
+    await ts.enqueueSync(ts.ref('user', user.id), { tx });
   });
   login(res, user).redirect('/');
 });
 app.get('/login', (req, res) => res.page('Log in', V.authForm('login')));
-app.post('/login', (req, res) => {
-  const user = db.prepare('SELECT * FROM users WHERE username = ?').get(req.body.username ?? '');
+app.post('/login', async (req, res) => {
+  const user = await db.selectFrom('users').selectAll().where('username', '=', req.body.username ?? '').executeTakeFirst();
   if (!user || !checkPw(req.body.password ?? '', user.password_hash)) return res.redirect('/login?msg=Wrong+username+or+password');
   login(res, user).redirect('/');
 });
 app.post('/logout', (req, res) => res.set('set-cookie', 'sid=; Path=/; Max-Age=0').redirect('/'));
 
 // ------------------------------------------------------------------ pages
-app.get('/', (req, res) => {
-  const photos = db.prepare(`SELECT p.*, u.username FROM photos p JOIN users u ON u.id = p.owner_id
-    WHERE p.status = 'published' AND u.status = 'active' ORDER BY p.created_at DESC LIMIT 60`).all();
-  res.page('Feed', V.feed(photos));
+app.get('/', async (req, res) => {
+  const photos = await photoWithOwner().where('p.status', '=', 'published').where('u.status', '=', 'active').orderBy('p.created_at', 'desc').limit(60).execute();
+  await res.page('Feed', V.feed(photos));
 });
 
 app.get('/upload', needUser, active, (req, res) => res.page('Upload', V.uploadForm()));
@@ -130,23 +133,28 @@ app.post('/upload', needUser, active, upload.single('image'), async (req, res) =
   const file = `${id}.${extOf(mime)}`;
   media.write(file, req.file.buffer);
   // Unpublished until the gate has looked at it.
-  db.prepare(`INSERT INTO photos (id, owner_id, file, mime, caption, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'held', ?, ?)`)
-    .run(id, req.user.id, file, mime, (req.body.caption ?? '').slice(0, 500), now(), now());
+  await db
+    .insertInto('photos')
+    .values({ id, owner_id: req.user.id, file, mime, caption: (req.body.caption ?? '').slice(0, 500), status: 'held', created_at: now(), updated_at: now() })
+    .execute();
+  // Outside a transaction: the HMA lookup can take seconds, and a SQLite transaction holds the
+  // only connection. A hold or block is recorded in a library transaction of its own.
   const gate = await ts.media.check({ bytes: req.file.buffer, ref: photoRef(id), filename: file });
   const status = { allow: 'published', hold: 'held', block: 'blocked' }[gate.verdict];
   // Blocked uploads go to Coop too: its rules add the strike and keep the record.
-  tx(db, () => {
-    db.prepare('UPDATE photos SET status = ?, gate = ?, updated_at = ? WHERE id = ?').run(status, JSON.stringify({ ...gate, matches: undefined }), now(), id);
-    ts.submit(photoRef(id));
+  await db.transaction().execute(async (tx) => {
+    await tx.updateTable('photos').set({ status, gate: JSON.stringify({ ...gate, matches: undefined }), updated_at: now() }).where('id', '=', id).execute();
+    await ts.enqueueSync(photoRef(id), { tx });
   });
   res.redirect(`/me?msg=${encodeURIComponent(UPLOAD_MSG[status])}`);
 });
 
-app.get('/me', needUser, (req, res) => {
-  const photos = db.prepare(`SELECT * FROM photos WHERE owner_id = ? AND status != 'deleted' ORDER BY created_at DESC`).all(req.user.id);
+app.get('/me', needUser, async (req, res) => {
+  const photos = await db.selectFrom('photos').selectAll().where('owner_id', '=', req.user.id).where('status', '!=', 'deleted').orderBy('created_at', 'desc').execute();
   // The decision each photo's owner can appeal, or has appealed.
-  const decisions = new Map(photos.map((p) => [p.id, ts.status(photoRef(p.id)).enforcements.find((e) => e.canAppeal || e.appeal)]));
-  res.page('My photos', V.myPhotos(photos, decisions));
+  const decisions = new Map();
+  for (const p of photos) decisions.set(p.id, (await ts.status(photoRef(p.id))).enforcements.find((e) => e.canAppeal || e.appeal));
+  await res.page('My photos', V.myPhotos(photos, decisions));
 });
 app.get('/notifications', needUser, (req, res) => res.page('Notifications', V.notifications()));
 
@@ -155,23 +163,23 @@ function visibleTo(p, user) {
   if (user && user.id === p.owner_id) return p.status !== 'deleted' && Boolean(p.file);
   return p.status === 'published';
 }
-app.get('/p/:id', (req, res) => {
-  const p = db.prepare('SELECT p.*, u.username FROM photos p JOIN users u ON u.id = p.owner_id WHERE p.id = ?').get(req.params.id);
+app.get('/p/:id', async (req, res) => {
+  const p = await photoWithOwner().where('p.id', '=', req.params.id).executeTakeFirst();
   const canSee = visibleTo(p, req.user);
-  res.page('Photo', V.photoPage(p ?? {}, { user: req.user, canSee }), canSee ? 200 : 404);
+  await res.page('Photo', V.photoPage(p ?? {}, { user: req.user, canSee }), canSee ? 200 : 404);
 });
-app.get('/p/:id/image', (req, res) => {
-  const p = getPhoto(req.params.id);
+app.get('/p/:id/image', async (req, res) => {
+  const p = await getPhoto(req.params.id);
   if (!visibleTo(p, req.user)) return res.status(404).end();
   res.type(p.mime).set('cache-control', 'private, no-store').send(media.read(p.file));
 });
-app.post('/p/:id/delete', needUser, (req, res) => {
-  const p = getPhoto(req.params.id);
+app.post('/p/:id/delete', needUser, async (req, res) => {
+  const p = await getPhoto(req.params.id);
   if (p && p.owner_id === req.user.id && p.status !== 'deleted') {
     if (p.file) media.delete(p.file);
-    tx(db, () => {
-      db.prepare(`UPDATE photos SET status = 'deleted', file = NULL, updated_at = ? WHERE id = ?`).run(now(), p.id);
-      ts.submit(photoRef(p.id));
+    await db.transaction().execute(async (tx) => {
+      await tx.updateTable('photos').set({ status: 'deleted', file: null, updated_at: now() }).where('id', '=', p.id).execute();
+      await ts.enqueueSync(photoRef(p.id), { tx });
     });
   }
   res.redirect('/me?msg=Deleted');
@@ -179,17 +187,18 @@ app.post('/p/:id/delete', needUser, (req, res) => {
 
 // Test introspection: the app's photo row, the gate result, and what Coop sent about it. Off by default.
 if (process.env.ENABLE_DEBUG_ROUTES === '1') {
-  app.get('/debug/photos/:id', (req, res) => {
-    const p = getPhoto(req.params.id);
+  app.get('/debug/photos/:id', async (req, res) => {
+    const p = await getPhoto(req.params.id);
     if (!p) return res.status(404).json({});
-    const webhooks = ts.storage.find('tskit_webhook_events', { ref: `photo:${p.id}` }, { orderBy: 'receivedAt' });
+    const webhooks = await ts.storage.find('webhook_events', { ref: `photo:${p.id}` }, { orderBy: 'receivedAt' });
     res.json({
       id: p.id,
       status: p.status,
+      owner: p.owner_id,
       gate: JSON.parse(p.gate ?? 'null'),
-      ledger: ts.status(photoRef(p.id)),
+      ledger: await ts.status(photoRef(p.id)),
       // HMA content `bank:` actions added for this photo, also after an appeal reversed them.
-      banked: ts.storage.find('tskit_enforcements', { ref: `photo:${p.id}` }).flatMap((e) => (e.banked ? [{ ...e.banked, reversed: Boolean(e.reversedAt) }] : [])),
+      banked: (await ts.storage.find('enforcements', { ref: `photo:${p.id}` })).flatMap((e) => (e.banked ? [{ ...e.banked, reversed: Boolean(e.reversedAt) }] : [])),
       // `rules`: the Coop rules that triggered an action, by name.
       webhooks: webhooks.map(({ kind, outcome, error, body }) => ({ kind, outcome, error, rules: (JSON.parse(body).rules ?? []).map((r) => r.name) })),
     });
@@ -206,4 +215,12 @@ function sniffImage(b) {
   return null;
 }
 
-app.listen(PORT, () => console.log(`photos app on ${APP_URL} (Coop org ${ts.state.orgName ?? ts.state.orgId})`));
+const server = app.listen(PORT, () => console.log(`photos app on ${APP_URL} (Coop org ${ts.state.orgName ?? ts.state.orgId})`));
+
+// Finish in-flight sends to Coop before exiting; claims of sends cut short expire on their own.
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.once(signal, () => {
+    server.close();
+    ts.close().finally(() => process.exit(0));
+  });
+}

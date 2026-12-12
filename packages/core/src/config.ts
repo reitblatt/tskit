@@ -32,6 +32,11 @@ export interface EntityConfig {
    * the author; `'ignore'` drops it.
    */
   whenDeleted?: 'record' | 'ignore';
+  /**
+   * Fields an effect writes that aren't news to a moderator (e.g. `['suspended']`): a change to
+   * only these doesn't make a new version of the item for an Ignore (R3, design-storage.md §8).
+   */
+  unversioned?: string[];
 }
 
 export interface PolicyConfig {
@@ -239,6 +244,7 @@ export function validateConfig(config: TrustSafetyConfig): void {
       if (f.type === 'ref' && !entityKeys.has(f.ref!)) problems.push(`entities.${key}.fields.${f.name}: unknown entity '${f.ref}'`);
     }
     if (entity.whenDeleted === 'ignore' && !entity.roles?.isDeleted) problems.push(`entities.${key}.whenDeleted: needs an isDeleted role`);
+    for (const field of entity.unversioned ?? []) if (!fields.has(field)) problems.push(`entities.${key}.unversioned: unknown field '${field}'`);
     for (const [role, field] of Object.entries(entity.roles ?? {})) {
       const f = fields.get(field!);
       if (!f) problems.push(`entities.${key}.roles.${role}: unknown field '${field}'`);

@@ -34,7 +34,7 @@ Each has an `INTEGRATION_LOG.md` (tagged entries, written while building) and a 
 - The app stores nothing it can't recompute except what Coop forces it to (action ids for appeals).
 - Coop item id = app id, made globally unique (never reuse ids across DB resets: Coop keeps history forever).
 - The user is a Coop item of the org's default User type, submitted on signup; content links to it through a `creatorId` RELATED_ITEM field.
-- Every create/edit/delete is submitted to `/items/async` through an outbox; reports and appeals too.
+- Every create/edit/delete is submitted to `/items/async` through an outbox; reports and appeals too. (The library instead syncs items from the app's own queue or a built-in fallback: design-storage.md §3.)
 - Decisions dispatch on a stable effect name, not a Coop action id. Photos put it in `callbackUrlBody.effect`, which Coop echoes in `custom`. That is better than forum's per-URL routing, because **the signature doesn't cover the URL** (forum §9).
 - Effects are idempotent state transitions. Dedupe is a best effort keyed on a body hash.
 - A missing signature is a hard failure. Coop sends unsigned requests if signing fails.
@@ -56,7 +56,7 @@ A developer with an Express app and a running Coop should be able to:
 
 1. Declare entities, policies, enforcement actions, rules, banks and queues in one config file, and run `tskit sync` to provision Coop (and seed HMA banks) idempotently.
 2. Mount one middleware that receives every Coop callback, verifies it, dedupes it, normalizes it and calls their effect handlers.
-3. Call `ts.submit(ref)`, `ts.report(...)`, `ts.appeal(...)` and `ts.media.check(bytes)` without thinking about payload formats, retries or Coop ids.
+3. Call `ts.syncItem(ref)` (or `ts.enqueueSync(ref, { tx })`), `ts.report(...)`, `ts.appeal(...)` and `ts.media.check(bytes)` without thinking about payload formats, retries or Coop ids.
 4. Drop in report, appeal, notice and status UI that talks to endpoints the middleware mounts, using their existing auth.
 5. Write E2E tests that act as a moderator in one line, and check their local setup with `tskit doctor`.
 
@@ -67,7 +67,7 @@ Non-goals for v1: a review UI (Coop's console is the review UI); our own rules e
 ```
  app (Express)                                 @tskit                                        ROOST
  ─────────────                                 ──────                                        ─────
- routes ── ts.submit/report/appeal ──▶ core: mapping ─▶ outbox (storage adapter) ──REST──▶ Coop /items/async, /report, /report/appeal
+ routes ── ts.syncItem/report/appeal ─▶ core: mapping ─▶ delivery (app queue or poller) ─REST─▶ Coop /items/async, /report, /report/appeal
  upload ── ts.media.check(bytes) ────▶ media: HMA gate (own banks only) ────────────HTTP──▶ HMA /m/lookup
                                                                                            │
  effects ◀── handlers ◀── core: normalize ◀ dedupe ◀ verify ◀── express: /tskit/webhook ◀──┘ Coop action / ignore / appeal callbacks
@@ -84,7 +84,7 @@ All TypeScript, ESM, Node ≥ 24, pnpm workspace under `packages/`.
 
 | Package | Contents | Depends on |
 | --- | --- | --- |
-| `@tskit/core` | config types + `defineConfig`; `createTrustSafety`; entity mapping; Coop REST client; outbox; webhook verify/normalize/dedupe; enforcement ledger; reports/appeals state; event bus; storage adapter interface + `node:sqlite` and memory adapters | none (Node built-ins) |
+| `@tskit/core` | config types + `defineConfig`; `createTrustSafety`; entity mapping; Coop REST client; item sync and delivery of reports and appeals; webhook verify/normalize/dedupe; enforcement ledger; reports/appeals state; event bus; storage adapter interface + `node:sqlite` and memory adapters | none (Node built-ins) |
 | `@tskit/media` | HMA client (lookup scoped to configured banks, add-to-bank, index status); `check()` gate; signed media URL helper | core |
 | `@tskit/express` | `tskitRouter(ts, { getUser })`: webhook endpoint (raw body), JSON API for components, static UI bundle; `requireActive(ts, …)` middleware | core, ui, express (peer) |
 | `@tskit/ui` | framework-free Web Components (`<ts-report-button>`, `<ts-appeal-form>`, `<ts-moderation-notice>`, `<ts-notifications>`, `<ts-my-reports>`, `<ts-upload-status>`) + SSR HTML helpers | none |
@@ -142,7 +142,7 @@ export default defineConfig({
 
 ```ts
 const ts = createTrustSafety({
-  config, storage: sqliteStorage(db),               // library-owned tables, see 3.6
+  config, storage: kyselyStorage(db),               // library-owned tables, see design-storage.md §2
   effects: {                                        // app-owned state changes; must be idempotent
     remove:    async ({ ref }) => db.hide(ref.id),
     restore:   async ({ ref }) => db.unhide(ref.id),
@@ -150,7 +150,7 @@ const ts = createTrustSafety({
     unsuspend: async ({ ref }) => db.unsuspend(ref.id),
     hold:      async ({ ref }) => db.setStatus(ref.id, 'held'),
   },
-  load: {                                           // how to turn a ref into entity data (for submit/report/context)
+  load: {                                           // how to turn a ref into entity data (for item sync/report/context)
     post: (id) => db.getPost(id), photo: (id) => db.getPhoto(id), user: (id) => db.getUser(id),
   },
   relations: { thread: (postRef) => [...], byCreator: (userRef) => [...] },   // report context
@@ -162,7 +162,7 @@ const ts = createTrustSafety({
 });
 
 ts.ref('post', id)                                  // typed entity reference
-ts.submit(ts.ref('post', id))                       // create/edit/delete → outbox → /items/async; synchronous, see 3.6
+await ts.enqueueSync(ts.ref('post', id), { tx })    // create/edit/delete → /items/async, or ts.syncItem(ref) from the app's queue; see design-storage.md §3
 await ts.report({ reporter: ts.ref('user', uid), target: ts.ref('comment', cid), policy: 'spam', details,
                   context: 'auto' })                // thread/parent/author history from entity roles
 await ts.appeal({ user: ts.ref('user', uid), enforcementId, reason })   // ids/policies come from the ledger
@@ -174,13 +174,13 @@ ts.me(userRef)                                      // { active, suspension, unr
 ts.isActive(userRef)                                // false while suspended
 ts.on('decision.applied' | 'report.resolved' | 'appeal.decided' | 'webhook.rejected' | 'webhook.refused', handler)
 ts.inbox(userRef).list()                            // built-in notifications (optional)
-await ts.prune()                                    // drop old stored webhooks and delivered outbox rows (also hourly)
+await ts.prune()                                    // drop old stored webhooks (also hourly)
 ```
 
 Defaults the two apps had to hand-roll:
 
 - **Ids.** `ts.ref` namespaces Coop item ids with an optional `idPrefix` (e.g. `dev-<random>`), so resetting a dev DB never inherits old Coop history.
-- **Outbox.** Delivery is transactional when the storage adapter shares the app's DB. Backoff runs 1s, 5s, 30s, 2m and 10m. Retryable errors are 429, 5xx and network failures; other 4xx responses are parked with the error visible to `tskit doctor`.
+- **Delivery.** Items reach Coop through `ts.syncItem(ref)` from the app's queue, or `ts.enqueueSync(ref, { tx })` and the poller; reports and appeals through the poller. Backoff runs 1s, 5s, 30s, 2m and 10m, then repeats 10m. Payloads Coop will never accept are parked; everything else retries (design-storage.md §3.1), with errors visible to `tskit doctor`.
 - **Report context.** It comes from roles: `threadId` gives the thread, `parentId` gives the parent, and `creatorId` gives the author's recent items, only for CONTENT kinds because Coop drops others.
 - **Strike-triggered actions.** These name the content item, not the user, so the effect's `ref` is resolved from `creator` when the action is configured `on: ['user']`. An action with `target: 'creator'` (e.g. "Suspend uploader" offered on photo jobs) always acts on the content's creator.
 - **Deleted items.** A decision on an item whose `isDeleted` role is set is applied and recorded like any other (it can still count against the author), unless the entity says `whenDeleted: 'ignore'`.
@@ -206,9 +206,9 @@ Defaults the two apps had to hand-roll:
      - A rule's body (`by: 'rule'`: its `rules` array names the rules that fired) is refused unless the item was submitted to Coop again since the reversal: rules fire once per submitted version, so a replayed rule removal can't undo an accepted appeal, however late.
      - Any other body is applied again: a moderator's (it carries `actorEmail`), a REST `/actions` call made with an API key (no `actorEmail`, `submitAction.ts`), and a strike threshold's (`userStrikeService.ts` publishes with no actor, no rules and no policies). Coop's payloads can't tell the last two apart, so both are `by: 'strikes'`. Coop's body has no job or decision id, so making the same decision on an unchanged item again (remove, appeal accepted, new report, remove) sends a byte-identical body, and refusing it would leave Coop and the app disagreeing. A strike threshold's body carries the growing `userStrikeCount`, so it rarely repeats byte for byte. The cost: a replayed body of these kinds re-applies a decision that was reversed since. Signed bodies stay replayable for as long as they are stored (`retention`, 7 days) and for as long as whoever captured one keeps it; only Coop's delivery ids or signed timestamps close this (R3).
    - Appeal bodies are idempotent through the ledger: a decided appeal stays decided.
-   - Ignore bodies are processed every time. Two jobs on an unchanged item produce byte-identical bodies, and each must resolve its own reports. Coop's Ignore body carries the item data the job was about, as Coop stored it. `ts.submit()` sends every value in the form Coop stores it (Coop's field coercion, `fieldTypeHandlers.ts`: datetimes as `toISOString()` with no offset meaning UTC, numbers from numeric strings, Coop's boolean-like strings (other strings are sent unchanged for Coop to reject), numeric ids as strings, trimmed emails and IPs, blank optional values as missing), so the two can be compared. Every schema field is compared, a field missing on one side included; datetimes as instants; media by URL without its query, since Coop returns media as `{ url, hashes, matchedBanks }` and media URLs are re-signed, while `url` fields keep theirs. The `isDeleted` role field is left out: the owner deleting the item doesn't change what the moderator judged. Versions an effect submitted (`ts.submit()` called while an effect handler runs, e.g. the forum's suspension setting `suspended`) never count as newer: they record the library's own decisions, not content a moderator hasn't seen. An Ignore can still be about one (a report on a suspended user). When it isn't the item's latest version Coop may have, the moderator ignored an older version, or the body is replayed after an edit. Then only what is about that version or older is lifted and resolved: holds placed and reports made before the next version was submitted, and gate holds placed before that version itself was submitted (the gate checks a version before the app submits it, so a gate hold belongs to the version submitted after it; when the Ignore's version is no longer stored, gate holds stay). No moderator dismiss is recorded (rules on the current version still act), and the body is reported as refused. A replay on an unchanged item can still resolve open reports and lift holds; closing that needs a signed timestamp from Coop (R3). Stored bodies and signatures are pruned after 7 days (`retention`) to limit what can be replayed.
+   - Ignore bodies are processed every time. Two jobs on an unchanged item produce byte-identical bodies, and each must resolve its own reports. Coop's Ignore body carries the item data the job was about, as Coop stored it. Item syncs send every value in the form Coop stores it (Coop's field coercion, `fieldTypeHandlers.ts`: datetimes as `toISOString()` with no offset meaning UTC, numbers from numeric strings, Coop's boolean-like strings (other strings are sent unchanged for Coop to reject), numeric ids as strings, trimmed emails and IPs, blank optional values as missing), so the two can be compared. Every schema field is compared, a field missing on one side included; datetimes as instants; media by URL without its query, since Coop returns media as `{ url, hashes, matchedBanks }` and media URLs are re-signed, while `url` fields keep theirs. The `isDeleted` role field is left out: the owner deleting the item doesn't change what the moderator judged. Which versions count as newer, and what an Ignore that isn't about the latest version lifts and resolves, is specified in [design-storage.md §8](design-storage.md#8-r3-without-the-outbox): one recorded version per item, with documented degradations. A stale Ignore lifts and resolves only what predates the latest version sent. No moderator dismiss is recorded (rules on the current version still act), and the body is reported as refused. A replay on an unchanged item can still resolve open reports and lift holds; closing that needs a signed timestamp from Coop (R3). Stored bodies and signatures are pruned after 7 days (`retention`) to limit what can be replayed.
    - A refused body (a reversed rule decision, a rule hit a moderator decision stands against) is still answered 200, and emits `webhook.refused` and a log warning, so operators can see it. So does an Ignore for an older version, which is only partly applied; it is reported once its writes succeed, so a retried attempt doesn't report it twice.
-5. **Ordering guard.** Coop sends no timestamps, so "newer" is judged against the item's versions: the library records when it sent each version (outbox rows) and when each decision was recorded (a monotonic sequence). An event with `by: 'rule'` is ignored while an active (not reversed) moderator decision on the item, including a dismiss, is newer than the item's latest version Coop may have (delivered, or handed to Coop at least once: `/items/async` answers after queueing, and Coop's rules can call back before the answer arrives; not a version Coop rejected, i.e. parked on a non-retryable error before running out of attempts): the rule hit is about a version a moderator has already ruled on. A rule hit after the item was submitted again (an edit) applies. A rule hit about an older version that arrives after a newer one was sent can't be told apart and applies; rules fire within seconds of a submission, so the window is small. Ledger state machine: `published | held | removed | blocked | deleted`.
+5. **Ordering guard.** Coop sends no timestamps, so "newer" is judged against the item's versions: the library records the last version it sent per item ([design-storage.md §8](design-storage.md#8-r3-without-the-outbox)) and when each decision was recorded (a monotonic sequence). An event with `by: 'rule'` is ignored while an active (not reversed) moderator decision on the item, including a dismiss, is newer than the item's latest version Coop may have (recorded before each send, since Coop's rules can call back before `/items/async` answers): the rule hit is about a version a moderator has already ruled on. A rule hit after the item was submitted again (an edit) applies. A rule hit about an older version that arrives after a newer one was sent can't be told apart and applies; rules fire within seconds of a submission, so the window is small. Ledger state machine: `published | held | removed | blocked | deleted`.
 6. **Dispatch.**
    - Call `effects[effect]`. A `then` chain runs `ban → bank image in HMA → remove`; the ledger keeps the HMA content id.
    - Write the ledger.
@@ -238,6 +238,8 @@ Identity works like Clerk's "bring your own auth" mode: the middleware takes `ge
 
 ### 3.6 Storage
 
+> Superseded by [Design revision: storage and integration](design-storage.md) (revision 6): async adapters (Kysely first, `node:sqlite` through Kysely); items reach Coop through `ts.syncItem(ref)` called from the app's own queue or outbox, or through the built-in `ts.enqueueSync(ref, { tx })` fallback, instead of a library outbox; reports and appeals carry their own delivery state; notifications go through an app `notify` hook (the inbox is optional); webhook handling is correct across instances. The synchronous contract below describes the prototype.
+
 The library owns its tables through an adapter interface:
 
 - `tskit_outbox`
@@ -247,7 +249,7 @@ The library owns its tables through an adapter interface:
 - `tskit_appeals`
 - `tskit_notifications`
 
-The prototype ships `node:sqlite` and in-memory adapters, and Postgres is the obvious next one. The interface is synchronous (`insert/update/get/find/deleteBefore/transaction`), so a library write can join a transaction the app already has open on the same `node:sqlite` connection. The contract:
+The prototype's storage, as below, is replaced by the async storage of design-storage.md §2–§3. The prototype ships `node:sqlite` and in-memory adapters, and Postgres is the obvious next one. The interface is synchronous (`insert/update/get/find/deleteBefore/transaction`), so a library write can join a transaction the app already has open on the same `node:sqlite` connection. The contract:
 
 - `ts.submit()` is synchronous and is the one call meant to write into the app's transaction: inside `BEGIN … COMMIT` its outbox row commits or rolls back with the app's own write. Every failure (unknown entity, item that doesn't load, unmappable field, storage error) throws from `submit()` itself, so it rolls the transaction back instead of leaving a rejected promise. It needs `data` or a synchronous loader; an async loader is refused with an error.
 - The outbox reads rows, and marks them delivered, only while no app transaction is open (`storage.busy()`). A row is therefore sent after the transaction commits, whether or not the caller awaited anything, and never sent if it rolls back.
@@ -261,8 +263,8 @@ A Postgres adapter needs an async variant of the interface. Apps keep their own 
   - Coop and HMA are reachable, and the API key works.
   - The state file matches Coop: no drift, default queues exist, the ignore and appeal callbacks are set, and the signing key is current.
   - The webhook endpoint is up and rejects unsigned requests, from the host doctor runs on. Doctor can't sign a request as Coop, so it can't prove Coop reaches the URL by sending one. With `--db` it reports the newest delivery from Coop that the app stored, which proves it did; without one it says it couldn't check. `tskit webhooks replay` copies are signed too but carry no `Coop-Delivery-Id`, so a delivery with one is Coop's. Without delivery ids it takes a body's first stored arrival, which misreports a replay as Coop's once pruning removed the original. It warns when `webhookUrl` is `localhost` and Coop runs elsewhere.
-  - Media URLs are fetchable from HMA's container: it asks HMA to hash a media URL (`GET /h/hash?url=`), so HMA fetches it from where it runs. The URL is `--media-url`, or the newest media URL in the app's outbox (`--db`). This is the silent failure that cost photos 30 minutes.
-  - No outbox items are parked, and no stored webhook delivery failed in the app.
+  - Media URLs are fetchable from HMA's container: it asks HMA to hash a media URL (`GET /h/hash?url=`), so HMA fetches it from where it runs. The URL is `--media-url`; tskit stores no item data, so the database can't supply one. This is the silent failure that cost photos 30 minutes.
+  - With `--db`: no item sync is rejected or failing (`tskit_items.rejected_at`, `last_error`), no report or appeal is failed or backing off, and no stored webhook delivery failed in the app (design-storage.md §3).
 - **`@tskit/testing`**:
   - `moderator.decide(ref, effect | 'dismiss', { policy, reason })`. It finds the job with `getExistingJobsForItem`, locks it, and submits through GraphQL by default or through the UI (`{ via: 'console', page }`).
   - `moderator.decideAppeal(...)`, `waitForJob(ref)`, `waitForBankIndex(bank, bytes)`, `resetQueues()`.
@@ -274,8 +276,8 @@ A Postgres adapter needs an async variant of the interface. Apps keep their own 
 
 | Library feature | ROOST API used | Notes |
 | --- | --- | --- |
-| `submit` | Coop `POST /api/v1/items/async` | delete = resubmit with `isDeleted` role (no withdraw API) |
-| `report` | Coop `POST /api/v1/report` | no idempotency key; outbox may duplicate on timeout |
+| `syncItem` / `enqueueSync` | Coop `POST /api/v1/items/async` | delete = resubmit with `isDeleted` role (no withdraw API) |
+| `report` | Coop `POST /api/v1/report` | no idempotency key; a retry after a timeout may duplicate |
 | `appeal` | Coop `POST /api/v1/report/appeal` | `actionsTaken` and `violatingPolicies` from the ledger |
 | webhooks | Coop action callbacks, `ignoreCallbackUrl`, appeal callback | all three pointed at one URL; dispatch by body |
 | `media.check` | HMA `POST /m/lookup` with `banks=` | direct: Coop has no sync image path (G2) |
@@ -297,15 +299,16 @@ These were found independently by both apps unless marked. Ranked by how much th
 | --- | --- | --- | --- | --- |
 | R1 | Coop | **Webhook delivery isn't durable.** Each action webhook is sent exactly once: `publishAction` catches its own non-2xx error and returns `false` (`ActionPublisher.ts:732-751` on main), so the `withRetries` wrapper (`:234`) never retries; 4xx never retried; ignore callback sent once; no delivery log or redelivery; no API-key-readable decision history. Both apps lost decisions when down briefly. | Can't be worked around: replay only covers deliveries that arrived. Document; `doctor` warns. Prototype fix on local Coop branch `reitblatt/durable-action-webhooks` (BullMQ retries over 24 h, `Coop-Delivery-Id`); both E2E suites pass with and without it. | Durable queue with backoff over hours, delivery log, redeliver API, `GET /decisions?since=` for reconciliation |
 | R2 | Coop | **Config and the signing key need a human session.** GraphQL only; the API key is rejected | `sync` takes an admin email and password from env | Service tokens or API-key scopes for config; REST endpoint for the public key |
-| R3 | Coop | **Webhook semantics:** no delivery or decision id, no timestamp in the signature, signature doesn't cover the URL, unsigned if signing fails, three payload shapes, related-item actions lose policy and reason, appeal callback lacks reason, ignore callback lacks reporters | normalize; `Coop-Delivery-Id` dedupe where the prototype sends it (matched with the body hash, since the header isn't signed); ledger-based replay refusal for rule bodies; version-based ordering guard and Ignore version check; reject unsigned. Residual: a replayed moderator body re-applies a decision reversed since (3.4), for as long as the body is kept. Also accepted pending R3: a row parked on a 4xx after earlier retryable failures stops counting as a version Coop has; the effect mark (AsyncLocalStorage) leaks into timers and queues an effect starts; a report rule's repeat on an unchanged item after an accepted appeal is refused (rules fire once per report, not per version); whitespace-only blank differences can make a genuine Ignore look stale | Versioned single event envelope with `eventId`, `decisionId`, `timestamp`, signed `t=` scheme |
+| R3 | Coop | **Webhook semantics:** no delivery or decision id, no timestamp in the signature, signature doesn't cover the URL, unsigned if signing fails, three payload shapes, related-item actions lose policy and reason, appeal callback lacks reason, ignore callback lacks reporters | normalize; `Coop-Delivery-Id` dedupe where the prototype sends it (matched with the body hash, since the header isn't signed); ledger-based replay refusal for rule bodies; version-based ordering guard and Ignore version check; reject unsigned. Residual: a replayed moderator body re-applies a decision reversed since (3.4), for as long as the body is kept. Also accepted pending R3 (design-storage.md §8): versions an effect wrote count as newer for an Ignore unless their fields are `unversioned`; a stale Ignore's scope is everything before the latest version sent; a version Coop rejected counts as sent; an item with no sync row reads as current; a version is dated by its sync, not its write, so an Ignore between an edit and its sync is a full dismiss; a report rule's repeat on an unchanged item after an accepted appeal is refused (rules fire once per report, not per version); whitespace-only blank differences can make a genuine Ignore look stale | Versioned single event envelope with `eventId`, `decisionId`, `timestamp`, signed `t=` scheme |
 | R4 | Coop | No pluggable image classifier: `CUSTOM` signal is a stub (`CustomSignal.ts`) | none (rely on HMA + rules + review) | HTTP custom signal (URL, auth header, score/label response) |
 | R5 | Coop | No synchronous image path (sync endpoint doesn't hash; async has no completion event) | direct HMA gate | sync hashing, or an "evaluation complete" callback |
 | R6 | Coop | No add-to-bank from a decision | `ban` effect calls HMA | built-in "add to bank" action type |
-| R7 | Coop | No idempotency key on `/report` or `/items/async`; 201 before enqueue, enqueue errors swallowed (forum) | outbox; `doctor` checks queues exist | `Idempotency-Key`; enqueue before 2xx |
+| R7 | Coop | No idempotency key on `/report` or `/items/async`; 201 before enqueue, enqueue errors swallowed; a concurrent report on an item can be dropped from its review job (forum) | retrying delivery from the report and appeal rows (design-storage.md §4); a decision on the item resolves all its accepted reports; `doctor` checks queues exist | `Idempotency-Key`; enqueue before 2xx; atomic job find-or-create per item |
 | R8 | Coop | No withdraw/delete; no deep link or "job for item" in the console; first queue silently becomes default; default User type lacks display role | resubmit with `isDeleted`; test kit locks by item; `sync` creates queues in order and sets user roles | `DELETE /items/:id` closes jobs; job-by-item URL; explicit default flag |
 | R9 | HMA | No auth; lookups unscoped unless `banks=` given (Coop passes it for CLIP lookups, but its PDQ matcher, `hmaService/index.ts:1245`, queries all banks and filters afterwards) | always pass `banks=` | auth + tenant scoping (or only reach HMA through Coop) |
 | R10 | HMA | Bank additions take up to ~3 min to match; no forced rebuild; Docker HMA can't fetch `localhost` media | `waitForBankIndex`; `doctor` media check; `mediaBaseUrl` | index refresh endpoint / incremental index |
 | R11 | Coop docs | 201 vs 204 for report; `t=,v1=` signature format that isn't sent; retries overstated; `data.images` vs any IMAGE field; no docs for field roles, rule JSON, GraphQL config | n/a | doc fixes |
+| R12 | Coop | Concurrent strikes for one user can all miss a strike threshold, so its suspend never fires (photos) | none | apply strikes and check thresholds atomically per user |
 
 I recommend R1–R3 as upstream Coop issues first: they are what makes a "drop-in" library possible rather than heroic. Draft issue texts can be prepared for mark to file (agents don't file issues).
 
@@ -323,7 +326,7 @@ Kept:
 
 - `tskit.config.js`, which is what `config-spec.js` was.
 - Effect handlers: hide/unhide, suspend/unsuspend, warn.
-- `ts.submit` calls on create, edit and delete.
+- `ts.enqueueSync` (or the app's own job calling `ts.syncItem`) on create, edit and delete.
 - `<ts-report-button>`, `<ts-appeal-form>`, `<ts-notifications>` and `<ts-my-reports>` in templates.
 
 Expected: roughly 1,300 → under 250 lines of T&S code.
@@ -381,7 +384,7 @@ Result: done. T&S code went from ~1,090 lines (`setup-coop.js` + `coopGraphql.js
 | An Ignore whose item data isn't the latest submitted version only dismisses what came before that version | a delayed or replayed Ignore otherwise lifted holds a rule placed on the edited item and recorded a dismiss that blocked rules on it (3.4) |
 | Ignore lifts gate holds, not gate blocks | a block is a known-bad match that no report job reviewed; dismissing a report about the item shouldn't publish it. An accepted appeal still lifts both |
 | Undo, `then` and `media.gate.release` names must have an effect handler (checked by `createTrustSafety`) | they only exist to be run; a typo made "appeal accepted; reversed" restore nothing |
-| Stored webhook deliveries and delivered outbox rows are pruned after 7 days (`retention`) | unbounded growth, and every stored body is a replayable signed request; 7 days outlasts Coop's 24 h of retries for delivery-id dedupe |
+| Stored webhook deliveries are pruned after 7 days (`retention`) | unbounded growth, and every stored body is a replayable signed request; 7 days outlasts Coop's 24 h of retries for delivery-id dedupe |
 | `createMediaSigner` requires a secret of 32+ characters; photos refuses to start without `SESSION_SECRET` and `MEDIA_URL_SECRET` | a missing env var meant a known default secret, letting anyone forge sessions or mint media URLs |
 | Rules in the config cover `containsAny` and `matchesBank` only; other Coop signals (classifiers with keys, more operators) are configured in Coop's rule builder | `tskit sync` adopts by name and leaves rules it doesn't declare alone, so both coexist; the condition JSON for classifier signals depends on which integrations the org has keys for, which the two apps didn't use (G1/R4). Adding a `when.signal` form is a follow-up |
 | Web Components are tested through both apps' E2E suites in a real browser, not unit tests | a DOM unit test needs a new dependency (jsdom or happy-dom); the markup they render is unit-tested (`markup.ts`) |

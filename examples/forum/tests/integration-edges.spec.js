@@ -75,7 +75,7 @@ test('webhooks: a replayed signed decision is a duplicate, and cannot re-apply i
   await expect(reader.page.getByTestId('post-body')).toBeVisible();
 });
 
-test('two reporters, one Coop job: one decision resolves both reports', async ({ browser }) => {
+test('two reporters: one moderator decision on the post resolves both reports', async ({ browser }) => {
   const author = await newForumUser(browser, 'ranter');
   const r1 = await newForumUser(browser, 'r1');
   const r2 = await newForumUser(browser, 'r2');
@@ -88,18 +88,25 @@ test('two reporters, one Coop job: one decision resolves both reports', async ({
     await submitReport(r.page, `post:${postId}`, { reason });
   }
 
-  // Wait until both reports are in Coop: the reports merge into one job.
+  // Coop accepted both reports...
+  for (const r of [r1, r2]) {
+    const status = async () => (await (await r.page.request.get('/tskit/api/me/reports')).json()).reports.find((x) => x.target === `post:${postId}`)?.status;
+    await expect.poll(status, { timeout: 30_000 }).toBe('submitted');
+  }
+  // ...and the post is in review. Coop can drop a report that races another on the same item
+  // from the item's job (upstream-issues R07), so only one report is certain to show there.
   const post = { entity: 'post', id: postId };
-  await expect.poll(async () => (await mod.jobsFor(post)).length, { timeout: 30_000 }).toBe(1);
+  const reportsInCoop = async () => (await mod.jobsFor(post)).flatMap((j) => j.job.payload.reportHistory ?? []).length;
+  await expect.poll(reportsInCoop, { timeout: 30_000 }).toBeGreaterThan(0);
+
+  // tskit resolves every accepted report on the post when a moderator decides about it.
   const page = await consolePage(browser);
-  await expect(async () => {
-    await mod.open(page, post);
-    await expect(page.getByText('This Post has been reported 2 times')).toBeVisible({ timeout: 2000 });
-  }).toPass({ timeout: 30_000 });
+  await mod.open(page, post);
   await mod.submitInConsole(page, { decision: 'Remove content', policy: 'Hate speech', reason: 'Dehumanizing' });
 
   await expectNotification(r1.page, 'took action for violating Hate speech');
   await expectNotification(r2.page, 'took action for violating Hate speech');
+  await expectReportStatus(r1.page, `post:${postId}`, 'Action taken');
   await expectReportStatus(r2.page, `post:${postId}`, 'Action taken');
 });
 
@@ -122,14 +129,18 @@ test('author edits a reported post: moderator reviews the reported version; remo
   await expect(author.page.getByTestId('post-body')).toHaveText(edited);
 
   const page = await consolePage(browser);
-  await mod.open(page, post);
-  // Coop's job keeps the snapshot sent with the report.
-  await expect(page.getByText(original).first()).toBeVisible();
-  // ...while "Additional Items From This User" shows the latest version we
-  // re-submitted via /items/async, so the reviewer can see both.
-  const text = await page.locator('body').innerText();
-  expect(text.indexOf('Reported Post')).toBeLessThan(text.indexOf(original));
-  expect(text.indexOf('Additional Items From This User')).toBeLessThan(text.indexOf(edited));
+  // The edit reaches Coop asynchronously (queue, then Coop's item worker): reopen until it shows.
+  await expect(async () => {
+    await mod.open(page, post);
+    // Coop's job keeps the snapshot sent with the report...
+    await expect(page.getByText(original).first()).toBeVisible({ timeout: 2000 });
+    // ...while "Additional Items From This User" shows the latest version we
+    // re-submitted via /items/async, so the reviewer can see both.
+    const text = await page.locator('body').innerText();
+    expect(text.indexOf('Reported Post')).toBeLessThan(text.indexOf(original));
+    expect(text.indexOf('Additional Items From This User')).toBeGreaterThan(-1);
+    expect(text.indexOf('Additional Items From This User')).toBeLessThan(text.indexOf(edited));
+  }).toPass({ timeout: 30_000 });
   await mod.submitInConsole(page, { decision: 'Remove content', policy: 'Other', reason: 'Phishing attempt' });
 
   await expectNotification(reporter.page, 'took action');

@@ -1,0 +1,29 @@
+{
+  "name": "@tskit/kysely",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "description": "Kysely storage adapter for tskit (Postgres and SQLite)",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@tskit/core": "workspace:*"
+  },
+  "peerDependencies": {
+    "kysely": "^0.29.9"
+  },
+  "devDependencies": {
+    "kysely": "^0.29.9"
+  }
+}

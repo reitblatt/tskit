@@ -2,7 +2,7 @@
 // and comparing it with what the app sent.
 import { describe, expect, it } from 'vitest';
 
-import { coopDateTime, defineConfig, sameItemVersion, toCoopItem } from '@tskit/core';
+import { coopDateTime, defineConfig, type EntityConfig, type EntityData, toCoopItem, versionHash } from '@tskit/core';
 
 const config = defineConfig({
   coop: { url: 'http://coop.test' },
@@ -68,7 +68,9 @@ describe('toCoopItem sends values in the form Coop stores them', () => {
   });
 });
 
-describe('sameItemVersion', () => {
+const same = (entity: EntityConfig, a: EntityData, b: EntityData) => versionHash(entity, a) === versionHash(entity, b);
+
+describe('versionHash', () => {
   const sent = send({
     at: '2026-12-01 10:00:00',
     count: 3,
@@ -91,27 +93,39 @@ describe('sameItemVersion', () => {
   };
 
   it("matches Coop's stored copy, media re-signed", () => {
-    expect(sameItemVersion(thing, sent, coop)).toBe(true);
+    expect(same(thing, sent, coop)).toBe(true);
   });
 
   it('compares datetimes as instants for rows sent before values were normalized', () => {
-    expect(sameItemVersion(thing, { ...sent, at: '2026-12-01T12:00:00+02:00' }, coop)).toBe(true);
-    expect(sameItemVersion(thing, sent, { ...coop, at: '2026-12-01T10:00:01.000Z' })).toBe(false);
+    expect(same(thing, { ...sent, at: '2026-12-01T12:00:00+02:00' }, coop)).toBe(true);
+    expect(same(thing, sent, { ...coop, at: '2026-12-01T10:00:01.000Z' })).toBe(false);
   });
 
   it('a field cleared in the newer version is a difference', () => {
     const { title: _title, ...cleared } = sent;
-    expect(sameItemVersion(thing, cleared, coop)).toBe(false);
+    expect(same(thing, cleared, coop)).toBe(false);
     const { title: _t, ...coopWithout } = coop;
-    expect(sameItemVersion(thing, sent, coopWithout)).toBe(false);
+    expect(same(thing, sent, coopWithout)).toBe(false);
   });
 
   it('a url field compares its query; only media fields ignore it', () => {
-    expect(sameItemVersion(thing, sent, { ...coop, link: 'https://example.com/a?id=2' })).toBe(false);
-    expect(sameItemVersion(thing, sent, { ...coop, picture: { url: 'http://app.test/media/t2.png?sig=a&exp=1' } })).toBe(false);
+    expect(same(thing, sent, { ...coop, link: 'https://example.com/a?id=2' })).toBe(false);
+    expect(same(thing, sent, { ...coop, picture: { url: 'http://app.test/media/t2.png?sig=a&exp=1' } })).toBe(false);
   });
 
-  it('ignores the fields it is told to', () => {
-    expect(sameItemVersion(thing, sent, { ...coop, flag: false }, new Set(['flag']))).toBe(true);
+  it('leaves out the isDeleted role and the unversioned fields', () => {
+    const lenient = { ...thing, roles: { isDeleted: 'flag' }, unversioned: ['count'] };
+    expect(same(thing, sent, { ...coop, flag: false })).toBe(false);
+    expect(same(lenient, sent, { ...coop, flag: false, count: 4 })).toBe(true);
+    expect(same(lenient, sent, { ...coop, title: 'edited' })).toBe(false);
+  });
+
+  it('an entity with a ref field and a mediaUrl-mapped media field: the Ignore for the sent version matches, an edited one does not', () => {
+    const mediaUrl = (ref: { id: string }, field: string, value: unknown) => `https://cdn.test/${ref.id}/${field}/${String(value)}?sig=${Math.random()}`;
+    const sentData = toCoopItem(config, state, { entity: 'thing', id: 't1' }, { picture: 'key-1', owner: 'u1', title: 'hello' }, mediaUrl).data;
+    const ignore = { picture: { url: 'https://cdn.test/t1/picture/key-1?sig=other', hashes: {}, matchedBanks: [] }, owner: { id: 'u1', typeId: 'T_user' }, title: 'hello' };
+    expect(same(thing, sentData, ignore)).toBe(true);
+    expect(same(thing, sentData, { ...ignore, picture: { url: 'https://cdn.test/t1/picture/key-2?sig=x' } })).toBe(false);
+    expect(same(thing, sentData, { ...ignore, owner: { id: 'u2', typeId: 'T_user' } })).toBe(false);
   });
 });

@@ -30,9 +30,10 @@ export interface MediaApi extends Required<MediaHooks> {
    * Pre-publish gate: synchronous HMA lookup against the gate's banks only.
    * With `ref`, a hold or block is recorded in the ledger (`by: 'gate'`) until a moderator decides,
    * and the item's owner is notified (`messages.gateHold` / `gateBlock`). The item must already
-   * load, so its owner is known: insert it (unpublished) before checking.
+   * load, so its owner is known: insert it (unpublished) before checking. Pass the app's
+   * transaction as `tx` to record in it (the HMA lookup itself runs before any database work).
    */
-  check(input: { bytes: Uint8Array; ref?: EntityRef; filename?: string }): Promise<GateResult>;
+  check(input: { bytes: Uint8Array; ref?: EntityRef; filename?: string; tx?: unknown }): Promise<GateResult>;
   /** Add bytes (or an entity's media, via `read`) to a configured bank. */
   addToBank(bankKey: string, target: EntityRef | Uint8Array, metadata?: { contentId?: string }): Promise<{ id?: number }>;
   /** Remove content (by the HMA id `addToBank` returned) from a configured bank. */
@@ -63,7 +64,7 @@ export function hmaMedia(opts: MediaOptions = {}): (ts: AnyTrustSafety) => Media
       },
       hmaName,
 
-      async check({ bytes, ref, filename }) {
+      async check({ bytes, ref, filename, tx }) {
         const gate = ts.config.media?.gate ?? {};
         const block = gate.block ?? [];
         const hold = gate.hold ?? [];
@@ -92,7 +93,7 @@ export function hmaMedia(opts: MediaOptions = {}): (ts: AnyTrustSafety) => Media
             by: 'gate',
             reason: result.error ? `media check failed: ${result.error}` : `matched ${result.banks.join(', ')}`,
             notice: result.verdict === 'block' ? ts.messages.gateBlock : ts.messages.gateHold,
-          });
+          }, { tx });
         }
         return result;
       },

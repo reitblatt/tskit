@@ -8,7 +8,7 @@ import { requireActive, tskitRouter } from '@tskit/express';
 
 import { actionBody, deliver, makeApp, signBody } from '../../core/test/harness.js';
 
-const app = makeApp();
+const app = await makeApp();
 let server: Server;
 let base = '';
 
@@ -25,9 +25,9 @@ beforeAll(async () => {
   await new Promise((r) => server.once('listening', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
-afterAll(() => {
+afterAll(async () => {
   server.close();
-  app.ts.close();
+  await app.ts.close();
 });
 
 const call = (path: string, init: { method?: string; user?: string; body?: unknown; raw?: string; headers?: Record<string, string> } = {}) =>
@@ -90,11 +90,11 @@ describe('tskitRouter', () => {
     expect((await call('/tskit/api/status/user:u_author', { user: 'u_rep' })).status).toBe(404);
     expect(await (await call('/tskit/api/status/user:u_rep', { user: 'u_rep' })).json()).toMatchObject({ state: 'active', owner: true });
 
-    const viewers = makeApp({ overrides: { canView: ({ viewer }) => viewer.id === 'u_rep' } });
+    const viewers = await makeApp({ overrides: { canView: ({ viewer }) => viewer.id === 'u_rep' } });
     await deliver(viewers.ts, body);
     expect(await viewers.ts.canView({ entity: 'user', id: 'u_rep' }, { entity: 'post', id: 'p_1' })).toBe('viewer');
     expect(await viewers.ts.canView({ entity: 'user', id: 'u_rep2' }, { entity: 'post', id: 'p_1' })).toBe(false);
-    viewers.ts.close();
+    await viewers.ts.close();
   });
 
   it('clamps the notification list limit', async () => {

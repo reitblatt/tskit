@@ -1,0 +1,19 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "composite": false,
+    "declaration": false,
+    "declarationMap": false,
+    "tsBuildInfoFile": null,
+    "paths": {
+      "@tskit/core": ["./packages/core/src/index.ts"],
+      "@tskit/kysely": ["./packages/kysely/src/index.ts"],
+      "@tskit/media": ["./packages/media/src/index.ts"],
+      "@tskit/express": ["./packages/express/src/index.ts"],
+      "@tskit/testing": ["./packages/testing/src/index.ts"],
+      "@tskit/ui": ["./packages/ui/src/index.ts"]
+    }
+  },
+  "include": ["packages/core/test", "packages/kysely/test", "packages/cli/test"]
+}

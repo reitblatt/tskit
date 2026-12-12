@@ -15,6 +15,8 @@ export default defineConfig({
       description: 'Forum member account',
       fields: { username: 'string!', bio: 'string', joinedAt: 'datetime!', suspended: 'boolean' },
       roles: { displayName: 'username', createdAt: 'joinedAt' },
+      // A suspension the forum records isn't news to a moderator reviewing the account.
+      unversioned: ['suspended'],
     },
     post: {
       kind: 'content',
