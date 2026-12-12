@@ -35,7 +35,14 @@ export function tskitRoutes(ts, { getUser }) {
     // The undecoded path: tskit decodes refs in it (`/status/post%3Ap1`) itself.
     const path = new URL(c.req.url).pathname.slice(`${BASE}/api`.length) || '/';
     const user = await getUser(c);
-    const result = await ts.http.handle({ method: c.req.method, path, query: c.req.query(), body, user: user ? { id: user.id } : null });
+    const result = await ts.http.handle({
+      method: c.req.method,
+      path,
+      query: c.req.query(),
+      body,
+      user: user ? { id: user.id } : null,
+      contentType: c.req.header('content-type'),
+    });
     return c.json(result.body, result.status);
   });
 
