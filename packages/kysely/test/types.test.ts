@@ -99,10 +99,42 @@ function untyped() {
   return annotated;
 }
 
+/** A typed TrustSafety still fits the annotations callers wrote before `Tx` existed. */
+interface Media {
+  scan(): void;
+}
+declare const media: Media;
+const takesTs = (ts: TrustSafety) => ts;
+const takesMediaTs = (ts: TrustSafety<Media>) => ts;
+
+function annotations() {
+  const k = createTrustSafety({ ...base, storage: kyselyStorage(db), load: {}, canReport: () => true });
+  const kAnnotated: TrustSafety = k;
+  takesTs(k);
+  const kMedia = createTrustSafety({ ...base, media: () => media, storage: kyselyStorage(db), load: {}, canReport: () => true });
+  expectTypeOf(kMedia).toEqualTypeOf<TrustSafety<Media, Kysely<DB>>>();
+  const kMediaAnnotated: TrustSafety<Media> = kMedia;
+  takesMediaTs(kMedia);
+
+  const s = createTrustSafety({ ...base, storage: sqlStorage(executor), load: {}, canReport: () => true });
+  const sAnnotated: TrustSafety = s;
+  takesTs(s);
+  const sMedia = createTrustSafety({ ...base, media: () => media, storage: sqlStorage(executor), load: {}, canReport: () => true });
+  expectTypeOf(sMedia).toEqualTypeOf<TrustSafety<Media, PgClient>>();
+  const sMediaAnnotated: TrustSafety<Media> = sMedia;
+  takesMediaTs(sMedia);
+
+  // The inferred type keeps `{ tx }` typed.
+  // @ts-expect-error: not a transaction of this storage
+  void kMedia.status(ref, { tx: client });
+  return [kAnnotated, kMediaAnnotated, sAnnotated, sMediaAnnotated];
+}
+
 describe('transaction type parameter', () => {
   it('is checked by tsc', () => {
     expectTypeOf(kysely).toBeFunction();
     expectTypeOf(sql).toBeFunction();
     expectTypeOf(untyped).toBeFunction();
+    expectTypeOf(annotations).toBeFunction();
   });
 });

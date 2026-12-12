@@ -273,7 +273,9 @@ export class TrustSafety<M = undefined, Tx = unknown> {
   readonly media: M;
   readonly userEntity: string;
   readonly messages: Messages;
-  readonly #o: TrustSafetyOptions<M, Tx>;
+  // The private fields drop `Tx` (hooks take it as a parameter, which would make the class
+  // contravariant in it): `TrustSafety<M, Kysely<DB>>` then still fits `TrustSafety<M>`.
+  readonly #o: TrustSafetyOptions<M>;
   readonly #coop: NonNullable<TrustSafetyOptions['coop']>;
   readonly #publicKey: KeyObject;
   readonly #entityByTypeId: Map<string, string>;
@@ -281,7 +283,7 @@ export class TrustSafety<M = undefined, Tx = unknown> {
   readonly #listeners = new Map<string, Set<(payload: never) => unknown>>();
   readonly #log: Pick<Console, 'info' | 'warn' | 'error'>;
   readonly #delivery: Delivery;
-  readonly #notifyHook: NotifyHook<Tx> | false;
+  readonly #notifyHook: NotifyHook | false;
 
   /**
    * The JSON API the UI components call, framework-free: a framework adapter maps its request to
@@ -315,7 +317,8 @@ export class TrustSafety<M = undefined, Tx = unknown> {
     if (missing.length) {
       throw new ConfigError(`no effect handler for: ${missing.map(([where, effect]) => `${where} '${effect}'`).join(', ')}`);
     }
-    this.#o = opts;
+    // Sound: the library calls the hooks only with this storage's handles.
+    this.#o = opts as TrustSafetyOptions<M>;
     this.#test = opts.testHooks ?? {};
     this.config = opts.config;
     this.state = opts.state ?? loadState(stateFilePath(opts.config, opts.configDir));
@@ -323,7 +326,7 @@ export class TrustSafety<M = undefined, Tx = unknown> {
     this.userEntity = userEntityKey(opts.config);
     this.messages = { ...DEFAULT_MESSAGES, ...opts.config.notifications?.messages };
     this.#log = opts.log ?? console;
-    this.#notifyHook = opts.notify === undefined ? inboxNotify() : opts.notify;
+    this.#notifyHook = opts.notify === undefined ? inboxNotify() : (opts.notify as NotifyHook | false);
     if (this.#notifyHook !== false && typeof this.#notifyHook !== 'function') throw new ConfigError('notify must be a function, or false');
     this.#publicKey = createPublicKey(this.state.publicSigningKey);
     this.#entityByTypeId = new Map(Object.entries(this.state.itemTypes).map(([entity, typeId]) => [typeId, entity]));
