@@ -1,0 +1,36 @@
+{
+  "name": "@tskit-examples/koa",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "The tskit reference app on Koa 3, Knex, Postgres and graphile-worker",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/server.js",
+    "dev": "node --watch --env-file-if-exists=.env src/server.js",
+    "provision": "pnpm --filter @tskit-examples/shared provision koa",
+    "sync": "tskit sync",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@koa/bodyparser": "^6.1.0",
+    "@koa/multer": "^4.0.0",
+    "@koa/router": "^15.7.1",
+    "@koa/send": "^6.0.0",
+    "@tskit-examples/shared": "workspace:*",
+    "@tskit/core": "workspace:*",
+    "@tskit/media": "workspace:*",
+    "@tskit/ui": "workspace:*",
+    "graphile-worker": "^0.18.1",
+    "knex": "^3.3.0",
+    "koa": "^3.3.0",
+    "multer": "^2.5.0",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@tskit/cli": "workspace:*"
+  }
+}
