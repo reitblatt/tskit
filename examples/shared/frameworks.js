@@ -13,7 +13,7 @@ export const FRAMEWORKS = {
   sveltekit: { port: 4160, second: 4161, title: 'SvelteKit' },
   nuxt: { port: 4170, second: 4171, title: 'Nuxt' },
   'react-router': { port: 4180, second: 4181, title: 'React Router' },
-  koa: { port: 4190, second: 4191, title: 'Koa' },
+  koa: { port: 4192, second: 4193, title: 'Koa' },
 };
 
 /** The example's entry in FRAMEWORKS; throws on an unknown name. */

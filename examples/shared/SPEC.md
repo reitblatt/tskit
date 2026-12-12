@@ -189,7 +189,8 @@ real environment variables win over it.
 ## 9. Ports
 
 Coop calls `http://localhost:<port>/tskit/webhook`, so an example always runs on its port; the E2E
-suite starts a web-only second instance on the second port.
+suite starts a web-only second instance on the second port. Ports must not be on the Fetch
+standard's blocked list (e.g. 4190), which Node's `fetch` and browsers refuse.
 
 | Framework | Directory | Port | Second | Dev DB / E2E DB |
 | --- | --- | --- | --- | --- |
@@ -202,7 +203,7 @@ suite starts a web-only second instance on the second port.
 | SvelteKit | `sveltekit` | 4160 | 4161 | `tskit_sveltekit` / `_e2e` |
 | Nuxt | `nuxt` | 4170 | 4171 | `tskit_nuxt` / `_e2e` |
 | React Router 7 (framework mode) | `react-router` | 4180 | 4181 | `tskit_react_router` / `_e2e` |
-| Koa | `koa` | 4190 | 4191 | `tskit_koa` / `_e2e` |
+| Koa | `koa` | 4192 | 4193 | `tskit_koa` / `_e2e` |
 
 ## 10. One Coop org per example
 
