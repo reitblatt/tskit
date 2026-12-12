@@ -9,8 +9,8 @@
   },
   "scripts": {
     "build": "prisma generate && next build",
-    "start": "prisma migrate deploy && NEXT_MANUAL_SIG_HANDLE=true next start",
-    "dev": "prisma generate && prisma migrate deploy && next dev",
+    "start": "prisma migrate deploy && NEXT_MANUAL_SIG_HANDLE=true next start -p ${PORT:-4140}",
+    "dev": "prisma generate && prisma migrate deploy && next dev -p ${PORT:-4140}",
     "provision": "pnpm --filter @tskit-examples/shared provision nextjs",
     "sync": "tskit sync",
     "test:e2e": "playwright test"
