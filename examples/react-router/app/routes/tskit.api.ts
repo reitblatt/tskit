@@ -24,6 +24,7 @@ async function handle({ request, context }: Route.LoaderArgs | Route.ActionArgs)
     query: Object.fromEntries(url.searchParams),
     body,
     user: user && { id: user.id },
+    contentType: request.headers.get('content-type'),
   });
   return Response.json(result.body ?? null, { status: result.status });
 }
