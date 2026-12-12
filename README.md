@@ -3,9 +3,11 @@
 Prototype of a drop-in trust & safety SDK for app developers, backed by ROOST tools
 (Coop for review/actions, HMA for hash matching, Coop signals for classification).
 
-- `examples/` — example apps (Phase 1: built directly against ROOST APIs)
+- `examples/` — one reference app (`examples/shared/SPEC.md`), built in each Node framework listed
+  in `examples/shared/STACKS.md`; `examples/express` is the reference implementation
 - `packages/` — the shared library (Phase 3)
-- `docs/` — findings synthesis and design doc
+- `docs/` — design docs, upstream issue drafts, and the findings of the two apps built directly
+  against ROOST APIs (`docs/findings/`)
 
 ## License
 
