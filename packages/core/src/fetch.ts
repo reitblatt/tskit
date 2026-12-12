@@ -91,23 +91,17 @@ function jsonType(contentType: string): { utf8: boolean } | null {
   return { utf8: true };
 }
 
-/** Whether the headers announce a body: a `content-length` above 0, or `transfer-encoding`. */
-const declaresBody = (headers: Headers) => headers.has('transfer-encoding') || Number(headers.get('content-length')) > 0;
-
 /**
- * The API's JSON body (`undefined` for none). Requests that may carry one must send JSON or no
- * body at all: anything else (a cross-site form's `text/plain`, say) is a 415, so it never reaches
- * the API. Like `express.json()`, only an object or array is a body.
+ * The API's JSON body (`undefined` for none). Every request but GET and HEAD must say
+ * `Content-Type: application/json`, with or without a body; anything else is a 415 and never
+ * reaches the API. A cross-site page can send that header only after a CORS preflight, which the
+ * API doesn't grant, so it can't change a signed-in user's state: not with a form, a no-cors
+ * `fetch` or `navigator.sendBeacon`. Like `express.json()`, only an object or array is a body.
  */
 async function readJsonBody(request: Request): Promise<unknown> {
   const method = request.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD') return undefined;
-  const contentType = request.headers.get('content-type');
-  if (contentType === null) {
-    if (declaresBody(request.headers)) throw new RequestError(415, 'Send JSON: Content-Type application/json');
-    return undefined;
-  }
-  const type = jsonType(contentType);
+  const type = jsonType(request.headers.get('content-type') ?? '');
   if (!type) throw new RequestError(415, 'Send JSON: Content-Type application/json');
   if (!type.utf8) throw new RequestError(415, 'Send JSON as UTF-8');
   const raw = await readBodyLimited(request, API_BODY_LIMIT);

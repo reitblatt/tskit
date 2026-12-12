@@ -161,6 +161,14 @@ describe('createFetchHandler: API', () => {
     // A body without a content type: a cross-site no-cors fetch of an untyped Blob.
     refused.push(post('/tskit/api/me/notifications/read', null, { 'content-length': '7' }));
     refused.push(post('/tskit/api/me/notifications/read', null, { 'transfer-encoding': 'chunked' }));
+    // No body and no content type: `fetch(url, { method: 'POST', mode: 'no-cors', credentials: 'include' })`
+    // or `navigator.sendBeacon(url)`, neither of which needs a preflight.
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) refused.push(new Request(`${URL_BASE}/tskit/api/me/notifications/read`, { method }));
+    refused.push(post('/tskit/api/me/notifications/read', null, { 'content-length': '0' }));
+    // What `navigator.sendBeacon(url, data)` sends for a string, URLSearchParams and an untyped Blob.
+    refused.push(post('/tskit/api/me/notifications/read', '{}', { 'content-type': 'text/plain;charset=UTF-8' }));
+    refused.push(post('/tskit/api/me/notifications/read', 'a=1', { 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8' }));
+    refused.push(post('/tskit/api/me/notifications/read', new Uint8Array([0x7b, 0x7d])));
     for (const req of refused) {
       const res = (await handler(req))!;
       expect(res.status, `${req.method} ${req.headers.get('content-type')}`).toBe(415);
@@ -170,12 +178,12 @@ describe('createFetchHandler: API', () => {
     expect(raw.http.handle).not.toHaveBeenCalled();
   });
 
-  it('takes requests without a body or content type, and ignores the content type of GET and HEAD', async () => {
+  it('takes JSON-typed requests without a body, and ignores the content type of GET and HEAD', async () => {
     const { ts, requests } = stub();
     const handler = createFetchHandler(ts, { getUser: () => null });
     for (const req of [
-      post('/tskit/api/me/notifications/read', null),
-      post('/tskit/api/me/notifications/read', null, { 'content-length': '0' }),
+      post('/tskit/api/me/notifications/read', null, { 'content-type': 'application/json' }),
+      post('/tskit/api/me/notifications/read', null, { 'content-type': 'application/json', 'content-length': '0' }),
       new Request(`${URL_BASE}/tskit/api/me`, { headers: { 'content-type': 'text/plain' } }),
       new Request(`${URL_BASE}/tskit/api/me`, { method: 'HEAD', headers: { 'content-type': 'text/plain' } }),
     ]) {
@@ -358,15 +366,25 @@ describe('createFetchHandler with a TrustSafety', async () => {
     expect(await report.json()).toMatchObject({ report: { target: 'post:p_1', status: 'pending' } });
   });
 
-  it('a cross-site text/plain POST cannot mark notifications read', async () => {
+  it('a cross-site request without a preflight cannot mark notifications read', async () => {
     const user = app.ts.ref(app.ts.userEntity, 'u_csrf');
     await app.ts.notify(user, { kind: 'test', message: 'hello' });
     const unread = async () => ((await (await handler(new Request(`${URL_BASE}/tskit/api/me/notifications`, { headers: { 'x-user': 'u_csrf' } })))!.json()) as { unread: number }).unread;
     expect(await unread()).toBe(1);
-    const res = (await handler(post('/tskit/api/me/notifications/read', '', { 'content-type': 'text/plain', 'x-user': 'u_csrf' })))!;
-    expect(res.status).toBe(415);
+    for (const [body, headers] of [
+      // A form or a no-cors fetch with a text/plain body.
+      ['', { 'content-type': 'text/plain' }],
+      // A no-cors fetch without a body, or navigator.sendBeacon(url).
+      [null, {}],
+      // navigator.sendBeacon(url, '{}').
+      ['{}', { 'content-type': 'text/plain;charset=UTF-8' }],
+    ] as const) {
+      const res = (await handler(post('/tskit/api/me/notifications/read', body, { ...headers, 'x-user': 'u_csrf' })))!;
+      expect(res.status, JSON.stringify(headers)).toBe(415);
+    }
     expect(await unread()).toBe(1);
-    expect((await handler(post('/tskit/api/me/notifications/read', null, { 'x-user': 'u_csrf' })))!.status).toBe(200);
+    // What <ts-notifications mark-read> sends.
+    expect((await handler(post('/tskit/api/me/notifications/read', '{}', { 'content-type': 'application/json', 'x-user': 'u_csrf' })))!.status).toBe(200);
     expect(await unread()).toBe(0);
   });
 });

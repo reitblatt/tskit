@@ -125,7 +125,7 @@ describe('tskitRouter', () => {
     expect((await call('/tskit/api/appeals', { user: 'u_rep', body: { enforcement: enforcements[0].id, reason: 'x' } })).status).toBe(404);
   });
 
-  it('415 for a body that may not be JSON: a cross-site form cannot mark notifications read', async () => {
+  it('415 for a request not typed JSON: a cross-site request without a preflight cannot mark notifications read', async () => {
     const user = app.ts.ref(app.ts.userEntity, 'u_csrf');
     await app.ts.notify(user, { kind: 'test', message: 'hello' });
     const unread = async () => (await (await call('/tskit/api/me/notifications', { user: 'u_csrf' })).json()).unread;
@@ -137,14 +137,24 @@ describe('tskitRouter', () => {
       { body: '{}', headers: { 'content-type': 'application/ld+json' } },
       // An untyped Blob: a body without a content type.
       { body: new Blob(['{}']) },
+      // No body and no content type: `fetch(url, { method: 'POST', mode: 'no-cors', credentials: 'include' })`
+      // or `navigator.sendBeacon(url)`, neither of which needs a preflight.
+      {},
+      { method: 'PUT' },
+      { method: 'DELETE' },
+      // navigator.sendBeacon(url, '{}') and with URLSearchParams.
+      { body: '{}', headers: { 'content-type': 'text/plain;charset=UTF-8' } },
+      { body: new URLSearchParams({ a: '1' }) },
     ]) {
       const res = await markRead(init);
-      expect(res.status, JSON.stringify(init.headers)).toBe(415);
+      expect(res.status, JSON.stringify(init)).toBe(415);
       expect(await res.json()).toEqual({ error: 'Send JSON: Content-Type application/json' });
     }
     expect(await unread()).toBe(1);
-    expect((await markRead({})).status).toBe(200);
+    // What <ts-notifications mark-read> sends; JSON-typed without a body works too.
+    expect((await markRead({ body: '{}', headers: { 'content-type': 'application/json' } })).status).toBe(200);
     expect(await unread()).toBe(0);
+    expect((await markRead({ headers: { 'content-type': 'application/json' } })).status).toBe(200);
     expect((await call('/tskit/api/me', { user: 'u_csrf', headers: { 'content-type': 'text/plain' } })).status).toBe(200);
   });
 

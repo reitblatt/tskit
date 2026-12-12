@@ -12,14 +12,14 @@ export interface RouterOptions {
 }
 
 /**
- * Requests that may carry a body must send JSON or no body at all: anything else (a cross-site
- * form's `text/plain`, say) is a 415, so it never reaches the API.
+ * Every request but GET and HEAD must say `Content-Type: application/json`, with or without a
+ * body; anything else is a 415 and never reaches the API. A cross-site page can send that header
+ * only after a CORS preflight, which the API doesn't grant, so it can't change a signed-in user's
+ * state: not with a form, a no-cors `fetch` or `navigator.sendBeacon`.
  */
-const jsonOrNoBody: RequestHandler = (req, res, next) => {
+const requireJson: RequestHandler = (req, res, next) => {
   if (req.method === 'GET' || req.method === 'HEAD') return next();
-  const type = req.get('content-type');
-  const hasBody = req.get('transfer-encoding') !== undefined || Number(req.get('content-length')) > 0;
-  if (type === undefined ? hasBody : type.split(';')[0]!.trim().toLowerCase() !== 'application/json') {
+  if ((req.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase() !== 'application/json') {
     res.status(415).json({ error: 'Send JSON: Content-Type application/json' });
     return;
   }
@@ -56,7 +56,7 @@ export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
 
   router.use(`${base}/ui`, express.static(uiDir, { index: false, fallthrough: false }));
 
-  router.use(`${base}/api`, jsonOrNoBody, express.json({ limit: '64kb' }), (req, res) => {
+  router.use(`${base}/api`, requireJson, express.json({ limit: '64kb' }), (req, res) => {
     (async () => {
       const result = await ts.http.handle({ method: req.method, path: req.path, query: req.query, body: req.body, user: await opts.getUser(req) });
       res.status(result.status).json(result.body);

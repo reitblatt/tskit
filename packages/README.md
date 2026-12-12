@@ -137,7 +137,10 @@ export const handle = async ({ event, resolve }) => (await tskit(event.request, 
 ```
 
 - The webhook gets the exact bytes, at most 1 MB; the API takes UTF-8 JSON objects or arrays, at
-  most 64 kB, or no body: any other content type is a 415, so a cross-site form can't post to it.
+  most 64 kB, or no body. Every API request but GET and HEAD must carry `Content-Type:
+  application/json`, body or not, or it is a 415: a cross-site page can send that header only
+  after a CORS preflight, so a form, a no-cors `fetch` or `navigator.sendBeacon` can't change a
+  signed-in user's state. Express's `tskitRouter` applies the same rule.
   Both are counted as the body streams, and past the limit the handler stops reading and answers
   413. Pass a `Request` whose body stream applies backpressure: h3's `toWebRequest` queues the
   whole body as it arrives (build one from `Readable.toWeb(req)`).

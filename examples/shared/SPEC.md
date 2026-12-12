@@ -150,6 +150,8 @@ Mount under `/tskit`:
 - `/tskit/api/*`: JSON. Call `ts.http.handle({ method, path, query, body, user })` with `path`
   below `/tskit/api` (e.g. `/me/reports`), `body` the parsed JSON, `user` `{ id }` of the session
   user or null; reply `status` with JSON `body`. Limit bodies to 64 kB.
+  Answer 415 to any request but GET and HEAD without `Content-Type: application/json`, body or
+  not (`createFetchHandler` and `tskitRouter` do), so a cross-site page needs a CORS preflight.
 - `GET /tskit/ui/*`: static files from `uiDir` (`@tskit/ui`), `elements.js` and its imports, as
   JavaScript.
 
