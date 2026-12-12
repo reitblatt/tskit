@@ -335,8 +335,10 @@ Saved ⇒ reaches Coop: yes, for about 16 hours of retries; then the dead-letter
 
 ```ts
 // app/jobs/sync_to_coop.ts
+import app from '@adonisjs/core/services/app';
 import { exponentialBackoff, Job } from '@adonisjs/queue';
 import { knex } from '@adonisjs/queue/drivers/knex_adapter';
+import type { JobOptions } from '@adonisjs/queue/types';
 export default class SyncToCoop extends Job<{ entity: string; id: string }> {
   static options: JobOptions = { name: 'SyncToCoop', maxRetries: 100, retry: { backoff: exponentialBackoff({ baseDelay: '1s', maxDelay: '10m' }) } };
   async execute() {
