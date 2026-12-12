@@ -2,18 +2,22 @@ import { fileURLToPath } from 'node:url';
 
 import { defineConfig } from 'vitest/config';
 
-const src = (pkg: string) => fileURLToPath(new URL(`./packages/${pkg}/src/index.ts`, import.meta.url));
+const src = (pkg: string, file = 'index') => fileURLToPath(new URL(`./packages/${pkg}/src/${file}.ts`, import.meta.url));
+const pkg = (name: string, replacement: string) => ({ find: new RegExp(`^${name}$`), replacement });
 
 export default defineConfig({
   resolve: {
-    alias: {
-      '@tskit/core': src('core'),
-      '@tskit/media': src('media'),
-      '@tskit/express': src('express'),
-      '@tskit/ui': src('ui'),
-      '@tskit/testing': src('testing'),
-      '@tskit/kysely': src('kysely'),
-    },
+    alias: [
+      pkg('@tskit/core', src('core')),
+      pkg('@tskit/media', src('media')),
+      pkg('@tskit/express', src('express')),
+      pkg('@tskit/ui', src('ui')),
+      pkg('@tskit/ui/html', src('ui', 'html')),
+      // Built: it imports dist/bundle.js, which the build writes after tsc.
+      pkg('@tskit/ui/serve', fileURLToPath(new URL('./packages/ui/dist/serve.js', import.meta.url))),
+      pkg('@tskit/testing', src('testing')),
+      pkg('@tskit/kysely', src('kysely')),
+    ],
   },
   test: {
     include: ['packages/*/test/**/*.test.ts'],
