@@ -1,0 +1,234 @@
+// createFetchHandler: tskit's webhook and JSON API on Fetch-standard Request/Response.
+import { afterAll, describe, expect, it, vi } from 'vitest';
+
+import { type AnyTrustSafety, createFetchHandler, type HttpRequest } from '@tskit/core';
+
+import { actionBody, makeApp, signBody } from './harness.js';
+
+/** A stand-in for `ts` that records what the handler passes on. */
+function stub() {
+  const webhooks: { rawBody: Uint8Array; signature?: string | null; deliveryId?: string | null }[] = [];
+  const requests: HttpRequest[] = [];
+  const ts = {
+    handleWebhook: vi.fn(async (input: (typeof webhooks)[number]) => {
+      webhooks.push(input);
+      return { status: 200, body: { ok: true } };
+    }),
+    http: {
+      handle: vi.fn(async (req: HttpRequest) => {
+        requests.push(req);
+        return { status: 200, body: { echo: req.body ?? null } };
+      }),
+    },
+  };
+  return { ts: ts as unknown as AnyTrustSafety, raw: ts, webhooks, requests };
+}
+
+const URL_BASE = 'http://app.test';
+const post = (path: string, body: string | Uint8Array | ReadableStream<Uint8Array> | null, headers: Record<string, string> = {}) =>
+  new Request(`${URL_BASE}${path}`, { method: 'POST', body, headers, duplex: 'half' } as RequestInit);
+
+/** A chunked body: `chunks` chunks of `size` bytes each (forever when `chunks` is Infinity); `pulled` counts reads. */
+function stream(size: number, chunks: number) {
+  const state = { pulled: 0 };
+  const body = new ReadableStream<Uint8Array>({
+    pull(c) {
+      if (state.pulled >= chunks) return c.close();
+      state.pulled++;
+      c.enqueue(new Uint8Array(size).fill(0x20));
+    },
+  });
+  return { body, state };
+}
+
+describe('createFetchHandler: routing', () => {
+  it('answers null for paths outside {basePath}/webhook and {basePath}/api', async () => {
+    const { ts } = stub();
+    const handler = createFetchHandler(ts, { getUser: () => null });
+    for (const path of ['/', '/tskit', '/tskit/ui/elements.js', '/tskit/apis', '/tskit/webhooks', '/other/tskit/api/me', '/tskit/webhook/x']) {
+      expect(await handler(new Request(`${URL_BASE}${path}`)), path).toBeNull();
+    }
+    expect(await handler(new Request(`${URL_BASE}/tskit/api`))).not.toBeNull();
+  });
+
+  it('mounts under basePath, with or without a trailing slash', async () => {
+    const { ts, requests } = stub();
+    const handler = createFetchHandler(ts, { getUser: () => null, basePath: '/mod/' });
+    expect(await handler(new Request(`${URL_BASE}/tskit/api/me`))).toBeNull();
+    expect((await handler(new Request(`${URL_BASE}/mod/api/me`)))!.status).toBe(200);
+    expect(requests[0]!.path).toBe('/me');
+  });
+
+  it('refuses other methods on the webhook', async () => {
+    const { ts, raw } = stub();
+    const res = (await createFetchHandler(ts, { getUser: () => null })(new Request(`${URL_BASE}/tskit/webhook`)))!;
+    expect(res.status).toBe(405);
+    expect(res.headers.get('allow')).toBe('POST');
+    expect(raw.handleWebhook).not.toHaveBeenCalled();
+  });
+});
+
+describe('createFetchHandler: webhook', () => {
+  const { ts, webhooks } = stub();
+  const handler = createFetchHandler(ts, { getUser: () => null });
+
+  it('passes the exact bytes and both headers through', async () => {
+    // A BOM and bytes that aren't UTF-8: the signature covers the bytes, so nothing may decode them.
+    const bytes = new Uint8Array([0xef, 0xbb, 0xbf, 0x7b, 0x7d, 0xff, 0xfe, 0x80, 0x0a]);
+    const res = (await handler(post('/tskit/webhook', bytes, { 'coop-signature': 'sig', 'coop-delivery-id': 'd-1' })))!;
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toMatch(/^application\/json/);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(webhooks.at(-1)).toEqual({ rawBody: bytes, signature: 'sig', deliveryId: 'd-1' });
+  });
+
+  it('passes a chunked body joined in order', async () => {
+    const { body } = stream(1000, 5);
+    await handler(post('/tskit/webhook', body));
+    expect(webhooks.at(-1)!.rawBody).toEqual(new Uint8Array(5000).fill(0x20));
+    expect(webhooks.at(-1)!.signature).toBeNull();
+  });
+
+  it('413 past 1 MB by content-length, without reading the body', async () => {
+    const { body, state } = stream(1024, Infinity);
+    const n = webhooks.length;
+    const res = (await handler(post('/tskit/webhook', body, { 'content-length': String(1024 * 1024 + 1) })))!;
+    expect(res.status).toBe(413);
+    expect(await res.json()).toEqual({ error: 'Payload too large' });
+    expect(state.pulled).toBeLessThanOrEqual(1);
+    expect(webhooks.length).toBe(n);
+  });
+
+  it('413 once a chunked body passes 1 MB: stops reading and releases the stream', async () => {
+    const { body, state } = stream(64 * 1024, Infinity);
+    const req = post('/tskit/webhook', body);
+    const res = (await handler(req))!;
+    expect(res.status).toBe(413);
+    expect(state.pulled).toBeLessThan(20);
+    expect(req.body!.locked).toBe(false);
+  });
+
+  it('accepts exactly 1 MB', async () => {
+    const { body } = stream(1024 * 1024, 1);
+    expect((await handler(post('/tskit/webhook', body)))!.status).toBe(200);
+  });
+});
+
+describe('createFetchHandler: API', () => {
+  it('passes method, the undecoded path, query, JSON body and user', async () => {
+    const { ts, requests } = stub();
+    const getUser = vi.fn((req: Request, ctx: { session: string }) => (req.headers.get('x-user') ? { id: `${ctx.session}:${req.headers.get('x-user')}` } : null));
+    const handler = createFetchHandler(ts, { getUser });
+    const res = (await handler(post('/tskit/api/status/post%3Ap1?limit=5&x=1', '{"a":1}', { 'content-type': 'application/json; charset=utf-8', 'x-user': 'u1' }), { session: 's' }))!;
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ echo: { a: 1 } });
+    expect(requests[0]).toEqual({ method: 'POST', path: '/status/post%3Ap1', query: { limit: '5', x: '1' }, body: { a: 1 }, user: { id: 's:u1' } });
+    await handler(new Request(`${URL_BASE}/tskit/api/`), { session: 's' });
+    expect(requests[1]).toMatchObject({ method: 'GET', path: '/', body: undefined, user: null });
+  });
+
+  it('reads JSON bodies only: other content types reach the API without a body, unread', async () => {
+    const { ts, requests } = stub();
+    const handler = createFetchHandler(ts, { getUser: () => null });
+    for (const type of ['text/plain', 'application/x-www-form-urlencoded', 'application/jsonx', 'application/ld+json']) {
+      const req = post('/tskit/api/reports', '{"a":1}', { 'content-type': type });
+      expect((await handler(req))!.status).toBe(200);
+      expect(req.bodyUsed).toBe(false);
+    }
+    await handler(post('/tskit/api/reports', '{"a":1}'));
+    expect(requests.map((r) => r.body)).toEqual([undefined, undefined, undefined, undefined, undefined]);
+  });
+
+  it('an empty JSON body is no body', async () => {
+    const { ts, requests } = stub();
+    await createFetchHandler(ts, { getUser: () => null })(post('/tskit/api/me/notifications/read', '', { 'content-type': 'application/json' }));
+    expect(requests[0]!.body).toBeUndefined();
+  });
+
+  it('400 on invalid JSON or invalid UTF-8, without calling the API', async () => {
+    const { ts, raw } = stub();
+    const handler = createFetchHandler(ts, { getUser: () => null });
+    for (const body of ['{"a":', 'nope', new Uint8Array([0x22, 0xff, 0x22])]) {
+      const res = (await handler(post('/tskit/api/reports', body, { 'content-type': 'application/json' })))!;
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: 'Invalid JSON' });
+    }
+    expect(raw.http.handle).not.toHaveBeenCalled();
+  });
+
+  it('413 past 64 kB, by content-length or while a chunked body streams', async () => {
+    const { ts, raw } = stub();
+    const handler = createFetchHandler(ts, { getUser: () => null });
+    const declared = stream(1024, Infinity);
+    const byLength = (await handler(post('/tskit/api/reports', declared.body, { 'content-type': 'application/json', 'content-length': String(64 * 1024 + 1) })))!;
+    expect(byLength.status).toBe(413);
+    expect(declared.state.pulled).toBeLessThanOrEqual(1);
+    const chunked = stream(1024, Infinity);
+    const req = post('/tskit/api/reports', chunked.body, { 'content-type': 'application/json' });
+    expect((await handler(req))!.status).toBe(413);
+    expect(chunked.state.pulled).toBeLessThan(70);
+    expect(req.body!.locked).toBe(false);
+    expect(raw.http.handle).not.toHaveBeenCalled();
+  });
+
+  it('accepts exactly 64 kB of JSON', async () => {
+    const { ts, requests } = stub();
+    const text = JSON.stringify({ details: 'x'.repeat(64 * 1024 - 14) });
+    expect(text.length).toBe(64 * 1024);
+    expect((await createFetchHandler(ts, { getUser: () => null })(post('/tskit/api/reports', text, { 'content-type': 'application/json' })))!.status).toBe(200);
+    expect((requests[0]!.body as { details: string }).details.length).toBe(64 * 1024 - 14);
+  });
+});
+
+describe('createFetchHandler: errors', () => {
+  it('answers 500 without details when the API, the webhook or getUser throws', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { ts, raw } = stub();
+      raw.http.handle.mockRejectedValueOnce(new Error('db password is hunter2'));
+      raw.handleWebhook.mockRejectedValueOnce(new Error('db password is hunter2'));
+      let failUser = false;
+      const handler = createFetchHandler(ts, {
+        getUser: () => {
+          if (failUser) throw new Error('session store down: hunter2');
+          return null;
+        },
+      });
+      const responses = [await handler(new Request(`${URL_BASE}/tskit/api/me`)), await handler(post('/tskit/webhook', '{}'))];
+      failUser = true;
+      responses.push(await handler(new Request(`${URL_BASE}/tskit/api/me`)));
+      for (const res of responses) {
+        expect(res!.status).toBe(500);
+        const text = await res!.text();
+        expect(text).toBe('{"error":"Something went wrong"}');
+      }
+      expect(log).toHaveBeenCalledTimes(3);
+    } finally {
+      log.mockRestore();
+    }
+  });
+});
+
+describe('createFetchHandler with a TrustSafety', async () => {
+  const app = await makeApp();
+  afterAll(() => app.ts.close());
+  const handler = createFetchHandler(app.ts, { getUser: (req) => (req.headers.get('x-user') ? { id: req.headers.get('x-user')! } : null) });
+
+  it('verifies webhooks against the raw body and dedupes on Coop-Delivery-Id', async () => {
+    const body = actionBody({ effect: 'warn', item: { id: 'p_1', typeId: 'T_post' }, moderator: true });
+    expect((await handler(post('/tskit/webhook', body)))!.status).toBe(401);
+    expect((await handler(post('/tskit/webhook', body, { 'coop-signature': signBody(`${body}\n`) })))!.status).toBe(401);
+    const send = () => handler(post('/tskit/webhook', body, { 'coop-signature': signBody(body), 'coop-delivery-id': 'abc-123' }));
+    expect(await (await send())!.json()).toMatchObject({ ok: true, outcome: 'applied warn', eventId: 'abc-123' });
+    expect(await (await send())!.json()).toMatchObject({ ok: true, duplicate: true, eventId: 'abc-123' });
+  });
+
+  it('serves the API as the signed-in user', async () => {
+    expect((await handler(new Request(`${URL_BASE}/tskit/api/me`)))!.status).toBe(401);
+    const me = (await handler(new Request(`${URL_BASE}/tskit/api/me`, { headers: { 'x-user': 'u_rep' } })))!;
+    expect(await me.json()).toMatchObject({ user: { id: 'u_rep' }, active: true });
+    const report = (await handler(post('/tskit/api/reports', JSON.stringify({ target: 'post:p_1', policy: 'spam' }), { 'content-type': 'application/json', 'x-user': 'u_rep' })))!;
+    expect(report.status).toBe(201);
+    expect(await report.json()).toMatchObject({ report: { target: 'post:p_1', status: 'pending' } });
+  });
+});
