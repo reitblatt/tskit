@@ -296,7 +296,7 @@ What a framework adapter implements, besides `getUser`:
 | Part | Interface | Express (`@tskit/express`) | Other frameworks |
 | --- | --- | --- | --- |
 | Webhook | `ts.handleWebhook({ rawBody: Buffer, signature, deliveryId }) → { status, body }` | `express.raw` before any parser | the framework's raw body: Fastify `addContentTypeParser(…, { parseAs: 'buffer' })`, Adonis `request.raw()`, Next route handler `await req.arrayBuffer()` |
-| JSON API | `ts.http.handle({ method, path, query, body, user }) → { status, body }` (route table moved from express into core) | one catch-all route | one catch-all route |
+| JSON API | `ts.http.handle({ method, path, query, body, user, contentType }) → { status, body }` (route table moved from express into core) | one catch-all route | one catch-all route |
 | UI bundle | `uiDir` (static files) | `express.static` | the framework's static serving |
 | Suspension gate | `ts.isActive(user)` + an `except` path list | `requireActive` | a middleware of ~10 lines |
 | Storage | `SqlExecutor` (r5 §2.2), or `kyselyStorage` | n/a | only `@tskit/kysely` ships now. Next: Knex (covers Knex, Objection and Lucid; check that Lucid's transaction exposes its Knex transaction), then Drizzle; Prisma deferred |

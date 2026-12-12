@@ -170,12 +170,21 @@ describe('tskitRouter', () => {
       ['application/json; charset=utf-16le', utf16(false)],
       ['application/json; charset=utf-16be', utf16(true)],
       ['application/json; charset=utf-16', new Uint8Array([0xfe, 0xff, ...utf16(true)])],
+      ['application/json; charset=', '{}'],
+      ['application/json; charset=""', '{}'],
     ] as const) {
       expect((await send(type, body)).status, type).toBe(200);
     }
-    // express.json() also decodes utf-7 and utf-32, which createFetchHandler (TextDecoder) refuses.
-    for (const type of ['application/json; charset=iso-8859-1', 'application/json; charset=utf8']) {
-      expect((await send(type, '{}')).status, type).toBe(415);
+    // utf-7 and utf-32 too, which express.json() would decode but createFetchHandler (TextDecoder) can't.
+    for (const [type, charset] of [
+      ['application/json; charset=iso-8859-1', 'ISO-8859-1'],
+      ['application/json; charset=utf8', 'UTF8'],
+      ['application/json; charset=utf-7', 'UTF-7'],
+      ['application/json; charset=utf-32', 'UTF-32'],
+    ]) {
+      const res = await send(type!, '{}');
+      expect(res.status, type).toBe(415);
+      expect(await res.json()).toEqual({ error: `unsupported charset "${charset}"` });
     }
   });
 

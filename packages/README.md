@@ -138,13 +138,16 @@ export const handle = async ({ event, resolve }) => (await tskit(event.request, 
 ```
 
 - The webhook gets the exact bytes, at most 1 MB; the API takes JSON objects or arrays in UTF-8
-  (the default) or UTF-16, labelled `utf-*` as `express.json()` requires, at most 64 kB, or no body. Both are counted as the body streams, and past the limit the handler
-  stops reading and answers 413. Pass a `Request` whose body stream applies backpressure: h3's
-  `toWebRequest` queues the whole body as it arrives (build one from `Readable.toWeb(req)`).
+  (the default) or UTF-16, labelled `utf-*` as `express.json()` requires, at most 64 kB, or no
+  body. Both are counted as the body streams, and past the limit the handler stops reading and
+  answers 413. Pass a `Request` whose body stream applies backpressure: h3's `toWebRequest` queues
+  the whole body as it arrives (build one from `Readable.toWeb(req)`).
 - Every API request but GET and HEAD must carry `Content-Type: application/json`, body or not, or
   it is a 415: a cross-site page can send that header only after a CORS preflight, so a form, a
-  no-cors `fetch` or `navigator.sendBeacon` can't change a signed-in user's state. Express's
-  `tskitRouter` applies the same rule.
+  no-cors `fetch` or `navigator.sendBeacon` can't change a signed-in user's state. Adapters pass
+  the header to `ts.http.handle` as `contentType` and core enforces the rule;
+  `createFetchHandler` and Express's `tskitRouter` check it with `refuseContentType` before
+  reading the body.
 - `createFetchHandler`, `createUiServer` and `tskitRouter` take the same `basePath` (default
   `/tskit`), normalized alike, and throw at creation for one no request path can match.
   `serveUi(request, { basePath })` is the one-call form of `createUiServer`.

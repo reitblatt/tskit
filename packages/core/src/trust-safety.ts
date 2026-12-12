@@ -294,9 +294,11 @@ export class TrustSafety<M = undefined, Tx = unknown> {
 
   /**
    * The JSON API the UI components call, framework-free: a framework adapter maps its request to
-   * `{ method, path, query, body, user }` (path below the API mount, e.g. `/me`) and sends back
-   * `{ status, body }` as JSON. The adapter must answer 415 to any request but GET and HEAD without
-   * `Content-Type: application/json`, so a cross-site page can't call it without a CORS preflight.
+   * `{ method, path, query, body, user, contentType }` (path below the API mount, e.g. `/me`;
+   * `contentType` the `Content-Type` header) and sends back `{ status, body }` as JSON. It answers
+   * 415 to any request but GET and HEAD not typed `application/json` in a `utf-*` charset, body or
+   * not, so a cross-site page can't call it without a CORS preflight. An adapter that parses bodies
+   * first should skip that for requests it will refuse (see `refuseContentType`).
    */
   readonly http = { handle: (req: HttpRequest): Promise<HttpResponse> => handleHttp(this, req) };
   readonly #r3: R3Guard;

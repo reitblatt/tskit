@@ -144,9 +144,16 @@ describe('createFetchHandler: API', () => {
     const res = (await handler(post('/tskit/api/status/post%3Ap1?limit=5&x=1', '{"a":1}', { 'content-type': 'application/json; charset=utf-8', 'x-user': 'u1' }), { session: 's' }))!;
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ echo: { a: 1 } });
-    expect(requests[0]).toEqual({ method: 'POST', path: '/status/post%3Ap1', query: { limit: '5', x: '1' }, body: { a: 1 }, user: { id: 's:u1' } });
+    expect(requests[0]).toEqual({
+      method: 'POST',
+      path: '/status/post%3Ap1',
+      query: { limit: '5', x: '1' },
+      body: { a: 1 },
+      user: { id: 's:u1' },
+      contentType: 'application/json; charset=utf-8',
+    });
     await handler(new Request(`${URL_BASE}/tskit/api/`), { session: 's' });
-    expect(requests[1]).toMatchObject({ method: 'GET', path: '/', body: undefined, user: null });
+    expect(requests[1]).toMatchObject({ method: 'GET', path: '/', body: undefined, user: null, contentType: null });
   });
 
   it('415 for a body that may not be JSON, unread and without calling the API', async () => {
@@ -230,6 +237,11 @@ describe('createFetchHandler: API', () => {
       ['application/json; charset=UTF-8', json],
       ['application/json;charset="utf-8"', json],
       ['application/json; foo=bar', json],
+      // As express.json(): an empty or valueless charset is the default, and the first one counts.
+      ['application/json; charset=', json],
+      ['application/json; charset=""', json],
+      ['application/json; charset', json],
+      ['application/json; charset=utf-8; charset=latin1', json],
       ['application/json', new Uint8Array([0xef, 0xbb, 0xbf, ...utf8])],
       ['application/json; charset=utf-16le', utf16(false, false)],
       ['application/json; charset=UTF-16LE', utf16(false, true)],

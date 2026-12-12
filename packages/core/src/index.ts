@@ -2,7 +2,7 @@ export * from './config.js';
 export * from './coop.js';
 export * from './delivery.js';
 export { createFetchHandler, normalizeBasePath, type FetchHandler, type FetchHandlerOptions, type FetchUser } from './fetch.js';
-export type { HttpRequest, HttpResponse } from './http.js';
+export { refuseContentType, type HttpRequest, type HttpResponse } from './http.js';
 export * from './items.js';
 export * from './messages.js';
 export * from './migrations.js';

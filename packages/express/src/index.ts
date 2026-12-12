@@ -1,4 +1,4 @@
-import { type AnyTrustSafety, normalizeBasePath } from '@tskit/core';
+import { type AnyTrustSafety, normalizeBasePath, refuseContentType } from '@tskit/core';
 import { uiDir } from '@tskit/ui';
 import express, { type NextFunction, type Request, type RequestHandler, type Response, type Router } from 'express';
 
@@ -14,16 +14,11 @@ export interface RouterOptions {
   basePath?: string;
 }
 
-/**
- * Every request but GET and HEAD must say `Content-Type: application/json`, with or without a
- * body; anything else is a 415 and never reaches the API. A cross-site page can send that header
- * only after a CORS preflight, which the API doesn't grant, so it can't change a signed-in user's
- * state: not with a form, a no-cors `fetch` or `navigator.sendBeacon`.
- */
+/** `ts.http.handle`'s 415, before `express.json()` reads the body of a request it will refuse. */
 const requireJson: RequestHandler = (req, res, next) => {
-  if (req.method === 'GET' || req.method === 'HEAD') return next();
-  if ((req.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase() !== 'application/json') {
-    res.status(415).json({ error: 'Send JSON: Content-Type application/json' });
+  const refused = refuseContentType(req.method, req.get('content-type'));
+  if (refused) {
+    res.status(refused.status).json(refused.body);
     return;
   }
   next();
@@ -62,7 +57,14 @@ export function tskitRouter(ts: AnyTrustSafety, opts: RouterOptions): Router {
 
   router.use(`${base}/api`, requireJson, express.json({ limit: '64kb' }), (req, res) => {
     (async () => {
-      const result = await ts.http.handle({ method: req.method, path: req.path, query: req.query, body: req.body, user: await opts.getUser(req) });
+      const result = await ts.http.handle({
+        method: req.method,
+        path: req.path,
+        query: req.query,
+        body: req.body,
+        user: await opts.getUser(req),
+        contentType: req.get('content-type'),
+      });
       res.status(result.status).json(result.body);
     })().catch((e) => {
       console.error('[tskit api]', e);

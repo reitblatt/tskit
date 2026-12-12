@@ -1,3 +1,4 @@
+import { jsonContentType, refuseContentType } from './http.js';
 import type { AnyTrustSafety } from './trust-safety.js';
 
 type MaybePromise<T> = T | Promise<T>;
@@ -77,34 +78,6 @@ async function readBodyLimited(request: Request, limit: number): Promise<Uint8Ar
   return out;
 }
 
-/** For `application/json`, its `charset`, lower-case (`utf-8` if it has none); `null` for any other type. */
-function jsonCharset(contentType: string): string | null {
-  const [type, ...params] = contentType.split(';');
-  if (type!.trim().toLowerCase() !== 'application/json') return null;
-  for (const param of params) {
-    const eq = param.indexOf('=');
-    if (eq < 0 || param.slice(0, eq).trim().toLowerCase() !== 'charset') continue;
-    return param.slice(eq + 1).trim().replace(/^"(.*)"$/, '$1').toLowerCase();
-  }
-  return 'utf-8';
-}
-
-/**
- * The encoding to decode a JSON body in. As `express.json()`: a `utf-*` charset (here one
- * `TextDecoder` knows: `utf-8`, `utf-16`, `utf-16le`, `utf-16be`); any other is a 415 with its
- * message. A byte order mark is dropped; plain `utf-16` follows it (see `decode`).
- */
-function jsonEncoding(charset: string): string {
-  let encoding: string | undefined;
-  try {
-    if (charset.startsWith('utf-')) encoding = new TextDecoder(charset).encoding;
-  } catch {
-    // An unknown label.
-  }
-  if (!encoding) throw new RequestError(415, `unsupported charset "${charset.toUpperCase()}"`);
-  return encoding;
-}
-
 /** `raw` as text in `encoding`. Throws on bytes invalid in it. */
 function decode(raw: Uint8Array, charset: string, encoding: string): string {
   // Plain utf-16 (little-endian to TextDecoder) is big-endian after FE FF, or when it opens with
@@ -114,24 +87,18 @@ function decode(raw: Uint8Array, charset: string, encoding: string): string {
 }
 
 /**
- * The API's JSON body (`undefined` for none). Every request but GET and HEAD must say
- * `Content-Type: application/json`, with or without a body; anything else is a 415 and never
- * reaches the API. A cross-site page can send that header only after a CORS preflight, which the
- * API doesn't grant, so it can't change a signed-in user's state: not with a form, a no-cors
- * `fetch` or `navigator.sendBeacon`. Like `express.json()`, only an object or array is a body, and
- * only in a `utf-*` charset.
+ * The API's JSON body (`undefined` for none), from a request `refuseContentType` lets through.
+ * Like `express.json()`, only an object or array is a body.
  */
 async function readJsonBody(request: Request): Promise<unknown> {
-  const method = request.method.toUpperCase();
-  if (method === 'GET' || method === 'HEAD') return undefined;
-  const charset = jsonCharset(request.headers.get('content-type') ?? '');
-  if (charset === null) throw new RequestError(415, 'Send JSON: Content-Type application/json');
-  const encoding = jsonEncoding(charset);
+  const type = jsonContentType(request.headers.get('content-type'));
+  // Only GET and HEAD pass refuseContentType untyped, and neither has a body.
+  if ('error' in type) return undefined;
   const raw = await readBodyLimited(request, API_BODY_LIMIT);
   if (!raw.byteLength) return undefined;
   let body: unknown;
   try {
-    body = JSON.parse(decode(raw, charset, encoding));
+    body = JSON.parse(decode(raw, type.charset, type.encoding));
   } catch {
     throw new RequestError(400, 'Invalid JSON');
   }
@@ -160,7 +127,8 @@ export function normalizeBasePath(basePath = '/tskit'): string {
  * (Hono, Next.js route handlers, SvelteKit, React Router, Nuxt with a `Request` built from
  * `Readable.toWeb(req)`):
  *   POST {basePath}/webhook   every Coop callback (exact raw bytes, at most 1 MB)
- *   {basePath}/api/*          JSON API for the UI components (`ts.http`); JSON bodies, at most 64 kB
+ *   {basePath}/api/*          JSON API for the UI components (`ts.http`); JSON bodies, at most 64 kB,
+ *                             and a 415 for any method but GET and HEAD not typed JSON (as ts.http)
  * Any other path resolves to `null`. Paths match case-sensitively, with or without a trailing
  * slash. Serve the UI bundle with `createUiServer` from `@tskit/ui/serve`.
  */
@@ -177,10 +145,15 @@ export function createFetchHandler<C = void>(ts: AnyTrustSafety, opts: FetchHand
   }
 
   async function api(request: Request, url: URL, context: C): Promise<Response> {
+    const contentType = request.headers.get('content-type');
+    // ts.http.handle refuses the same requests; checking first leaves their bodies unread.
+    const refused = refuseContentType(request.method, contentType);
+    if (refused) return json(refused.body, refused.status);
     const body = await readJsonBody(request);
     const user = await opts.getUser(request, context);
     const result = await ts.http.handle({
       method: request.method,
+      contentType,
       // The undecoded path: tskit decodes refs in it (`/status/post%3Ap1`) itself.
       path: url.pathname.slice(apiPath.length) || '/',
       query: Object.fromEntries(url.searchParams),
