@@ -13,7 +13,7 @@ export default defineConfig({
       pkg('@tskit/express', src('express')),
       pkg('@tskit/ui', src('ui')),
       pkg('@tskit/ui/html', src('ui', 'html')),
-      // Built: it imports dist/bundle.js, which the build writes after tsc.
+      // Built (vitest.setup.ts builds it): it imports dist/bundle.js, which the build writes after tsc.
       pkg('@tskit/ui/serve', fileURLToPath(new URL('./packages/ui/dist/serve.js', import.meta.url))),
       pkg('@tskit/testing', src('testing')),
       pkg('@tskit/kysely', src('kysely')),

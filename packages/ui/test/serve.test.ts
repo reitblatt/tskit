@@ -1,9 +1,16 @@
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-import { describe, expect, it } from 'vitest';
+import ts from 'typescript';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { serveUi } from '@tskit/ui/serve';
 
+import { collectBundle } from '../scripts/embed-bundle.js';
+
+// vitest.setup.ts builds dist before any test runs.
 const dist = new URL('../dist/', import.meta.url);
 const get = (path: string, init?: RequestInit) => serveUi(new Request(`http://app.test${path}`, init));
 
@@ -19,11 +26,25 @@ describe('serveUi', () => {
     }
   });
 
-  it('every relative import of the bundle is served', async () => {
-    const body = await get('/tskit/ui/elements.js')!.text();
-    const deps = [...body.matchAll(/from '\.\/([\w.-]+)'/g)].map((m) => m[1]!);
-    expect(deps.length).toBeGreaterThan(0);
-    for (const dep of deps) expect(get(`/tskit/ui/${dep}`)!.status, dep).toBe(200);
+  it('serves the whole import graph of elements.js, and nothing more', async () => {
+    const served = new Set<string>();
+    const visit = async (name: string) => {
+      if (served.has(name)) return;
+      const res = get(`/tskit/ui/${name}`)!;
+      expect(res.status, name).toBe(200);
+      served.add(name);
+      // TypeScript's own scanner: static imports, re-exports and import(), in any quote style.
+      for (const { fileName } of ts.preProcessFile(await res.text(), true, true).importedFiles) {
+        expect(fileName, `${name} imports ${fileName}`).toMatch(/^\.\.?\//);
+        const url = new URL(fileName, `http://app.test/tskit/ui/${name}`);
+        expect(url.pathname.startsWith('/tskit/ui/'), `${name} imports ${fileName}`).toBe(true);
+        await visit(url.pathname.slice('/tskit/ui/'.length));
+      }
+    };
+    await visit('elements.js');
+    expect(served.size).toBeGreaterThan(1);
+    const { default: files } = (await import(/* @vite-ignore */ new URL('bundle.js', dist).href)) as { default: Record<string, unknown> };
+    expect(Object.keys(files).sort()).toEqual([...served].sort());
   });
 
   it('resolves to null outside {basePath}/ui/', () => {
@@ -77,6 +98,77 @@ describe('serveUi', () => {
     const post = get('/tskit/ui/elements.js', { method: 'POST' })!;
     expect(post.status).toBe(405);
     expect(post.headers.get('allow')).toBe('GET, HEAD');
+  });
+});
+
+describe('serveUi without the embedded bundle', () => {
+  afterEach(() => {
+    vi.doUnmock(new URL('bundle.js', dist).pathname);
+    vi.resetModules();
+  });
+
+  it('says so when tsc ran but embed-bundle.js did not', async () => {
+    vi.resetModules();
+    vi.doMock(new URL('bundle.js', dist).pathname, () => ({ default: null }));
+    const { serveUi: unbundled } = await import('@tskit/ui/serve');
+    expect(() => unbundled('/tskit/ui/elements.js')).toThrow(/built without its bundle/);
+    expect(unbundled('/other')).toBeNull();
+  });
+});
+
+describe('embed-bundle.js', () => {
+  let dir: string | undefined;
+  afterEach(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    dir = undefined;
+  });
+  const fixture = (files: Record<string, string>) => {
+    dir = mkdtempSync(join(tmpdir(), 'tskit-embed-'));
+    for (const [name, body] of Object.entries(files)) {
+      mkdirSync(join(dir, name, '..'), { recursive: true });
+      writeFileSync(join(dir, name), body);
+    }
+    return pathToFileURL(`${dir}/`);
+  };
+
+  it('follows every relative static, re-export and dynamic import, any quotes, into subdirectories', () => {
+    const root = fixture({
+      'elements.js': [
+        "import { a } from './a.js';",
+        'import "./side.js";',
+        "export * from './re.js';",
+        'export { b } from "./b.js";',
+        'const lazy = () => import(`./sub/lazy.js`);',
+        "const other = () => import ( './sub/other.js' );",
+        "// import './commented.js' is a comment, and '/* import(\"./str.js\") */' a string",
+        "const s = \"import('./str.js')\";",
+        '//# sourceMappingURL=elements.js.map',
+      ].join('\n'),
+      'a.js': "export const a = 1;\nimport './elements.js';",
+      'side.js': '',
+      're.js': '',
+      'b.js': 'export const b = 2;',
+      'sub/lazy.js': "import { a } from '../a.js';\nimport './deeper/x.js';",
+      'sub/deeper/x.js': '',
+      'sub/other.js': '',
+      'unused.js': '',
+    });
+    const files = collectBundle(root);
+    expect(Object.keys(files).sort()).toEqual(['a.js', 'b.js', 'elements.js', 're.js', 'side.js', 'sub/deeper/x.js', 'sub/lazy.js', 'sub/other.js']);
+    expect(files['elements.js'].body).not.toContain('sourceMappingURL');
+  });
+
+  it('refuses imports the browser could not load from the bundle', () => {
+    for (const [source, message] of [
+      ["import 'lit';", /may import only relative modules/],
+      ["import 'node:fs';", /may import only relative modules/],
+      ["import '../outside.js';", /outside the bundle/],
+      ['const m = (n) => import(`./${n}.js`);', /computed specifier/],
+      ["const m = (n) => import(n);", /computed specifier/],
+    ] as const) {
+      expect(() => collectBundle(fixture({ 'elements.js': source })), source).toThrow(message);
+      rmSync(dir!, { recursive: true, force: true });
+    }
   });
 });
 

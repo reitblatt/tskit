@@ -21,6 +21,7 @@ export function serveUi(request: Request | string, opts: ServeUiOptions = {}): R
   if (!pathname.startsWith(prefix)) return null;
   const method = typeof request === 'string' ? 'GET' : request.method.toUpperCase();
   if (method !== 'GET' && method !== 'HEAD') return text('Method not allowed', 405, { allow: 'GET, HEAD' });
+  if (!files) throw new Error('@tskit/ui was built without its bundle: run scripts/embed-bundle.js after tsc (pnpm build does)');
   const name = pathname.slice(prefix.length);
   const file = Object.hasOwn(files, name) ? files[name] : undefined;
   if (!file) return text('Not found', 404);

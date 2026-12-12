@@ -26,6 +26,9 @@
       "default": "./dist/elements.js"
     }
   },
+  "scripts": {
+    "build": "tsc -b && node scripts/embed-bundle.js"
+  },
   "files": [
     "dist"
   ]
