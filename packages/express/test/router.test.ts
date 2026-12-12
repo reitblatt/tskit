@@ -158,6 +158,27 @@ describe('tskitRouter', () => {
     expect((await call('/tskit/api/me', { user: 'u_csrf', headers: { 'content-type': 'text/plain' } })).status).toBe(200);
   });
 
+  it('takes and refuses the charsets createFetchHandler does', async () => {
+    const send = (type: string, body: Uint8Array | string) => fetch(`${base}/tskit/api/me/notifications/read`, { method: 'POST', body, headers: { 'content-type': type, 'x-user': 'u_charset' } });
+    const utf16 = (bigEndian: boolean) => {
+      const view = new DataView(new ArrayBuffer(4));
+      for (const [i, c] of [...'{}'].entries()) view.setUint16(i * 2, c.charCodeAt(0), !bigEndian);
+      return new Uint8Array(view.buffer);
+    };
+    for (const [type, body] of [
+      ['application/json; charset=utf-8', '{}'],
+      ['application/json; charset=utf-16le', utf16(false)],
+      ['application/json; charset=utf-16be', utf16(true)],
+      ['application/json; charset=utf-16', new Uint8Array([0xfe, 0xff, ...utf16(true)])],
+    ] as const) {
+      expect((await send(type, body)).status, type).toBe(200);
+    }
+    // express.json() also decodes utf-7 and utf-32, which createFetchHandler (TextDecoder) refuses.
+    for (const type of ['application/json; charset=iso-8859-1', 'application/json; charset=utf8']) {
+      expect((await send(type, '{}')).status, type).toBe(415);
+    }
+  });
+
   it('serves the elements bundle', async () => {
     const res = await call('/tskit/ui/elements.js');
     expect(res.status).toBe(200);

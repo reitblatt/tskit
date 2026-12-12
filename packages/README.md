@@ -137,8 +137,8 @@ const ui = createUiServer(); // the same `basePath` option as createFetchHandler
 export const handle = async ({ event, resolve }) => (await tskit(event.request, event)) ?? ui(event.request) ?? resolve(event);
 ```
 
-- The webhook gets the exact bytes, at most 1 MB; the API takes UTF-8 JSON objects or arrays, at
-  most 64 kB, or no body. Both are counted as the body streams, and past the limit the handler
+- The webhook gets the exact bytes, at most 1 MB; the API takes JSON objects or arrays in UTF-8
+  (the default) or UTF-16, labelled `utf-*` as `express.json()` requires, at most 64 kB, or no body. Both are counted as the body streams, and past the limit the handler
   stops reading and answers 413. Pass a `Request` whose body stream applies backpressure: h3's
   `toWebRequest` queues the whole body as it arrives (build one from `Readable.toWeb(req)`).
 - Every API request but GET and HEAD must carry `Content-Type: application/json`, body or not, or

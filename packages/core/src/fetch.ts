@@ -77,21 +77,40 @@ async function readBodyLimited(request: Request, limit: number): Promise<Uint8Ar
   return out;
 }
 
-/** `application/json`, and whether its `charset` (if any) is UTF-8. `null` for any other type. */
-function jsonType(contentType: string): { utf8: boolean } | null {
+/** For `application/json`, its `charset`, lower-case (`utf-8` if it has none); `null` for any other type. */
+function jsonCharset(contentType: string): string | null {
   const [type, ...params] = contentType.split(';');
   if (type!.trim().toLowerCase() !== 'application/json') return null;
   for (const param of params) {
     const eq = param.indexOf('=');
     if (eq < 0 || param.slice(0, eq).trim().toLowerCase() !== 'charset') continue;
-    const label = param.slice(eq + 1).trim().replace(/^"(.*)"$/, '$1');
-    try {
-      return { utf8: new TextDecoder(label).encoding === 'utf-8' };
-    } catch {
-      return { utf8: false };
-    }
+    return param.slice(eq + 1).trim().replace(/^"(.*)"$/, '$1').toLowerCase();
   }
-  return { utf8: true };
+  return 'utf-8';
+}
+
+/**
+ * The encoding to decode a JSON body in. As `express.json()`: a `utf-*` charset (here one
+ * `TextDecoder` knows: `utf-8`, `utf-16`, `utf-16le`, `utf-16be`); any other is a 415 with its
+ * message. A byte order mark is dropped; plain `utf-16` follows it (see `decode`).
+ */
+function jsonEncoding(charset: string): string {
+  let encoding: string | undefined;
+  try {
+    if (charset.startsWith('utf-')) encoding = new TextDecoder(charset).encoding;
+  } catch {
+    // An unknown label.
+  }
+  if (!encoding) throw new RequestError(415, `unsupported charset "${charset.toUpperCase()}"`);
+  return encoding;
+}
+
+/** `raw` as text in `encoding`. Throws on bytes invalid in it. */
+function decode(raw: Uint8Array, charset: string, encoding: string): string {
+  // Plain utf-16 (little-endian to TextDecoder) is big-endian after FE FF, or when it opens with
+  // a zero byte (ASCII, as JSON's first character is, in big-endian order).
+  if (charset === 'utf-16' && ((raw[0] === 0xfe && raw[1] === 0xff) || (raw[0] === 0 && raw[1] !== 0))) encoding = 'utf-16be';
+  return new TextDecoder(encoding, { fatal: true }).decode(raw);
 }
 
 /**
@@ -99,19 +118,20 @@ function jsonType(contentType: string): { utf8: boolean } | null {
  * `Content-Type: application/json`, with or without a body; anything else is a 415 and never
  * reaches the API. A cross-site page can send that header only after a CORS preflight, which the
  * API doesn't grant, so it can't change a signed-in user's state: not with a form, a no-cors
- * `fetch` or `navigator.sendBeacon`. Like `express.json()`, only an object or array is a body.
+ * `fetch` or `navigator.sendBeacon`. Like `express.json()`, only an object or array is a body, and
+ * only in a `utf-*` charset.
  */
 async function readJsonBody(request: Request): Promise<unknown> {
   const method = request.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD') return undefined;
-  const type = jsonType(request.headers.get('content-type') ?? '');
-  if (!type) throw new RequestError(415, 'Send JSON: Content-Type application/json');
-  if (!type.utf8) throw new RequestError(415, 'Send JSON as UTF-8');
+  const charset = jsonCharset(request.headers.get('content-type') ?? '');
+  if (charset === null) throw new RequestError(415, 'Send JSON: Content-Type application/json');
+  const encoding = jsonEncoding(charset);
   const raw = await readBodyLimited(request, API_BODY_LIMIT);
   if (!raw.byteLength) return undefined;
   let body: unknown;
   try {
-    body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
+    body = JSON.parse(decode(raw, charset, encoding));
   } catch {
     throw new RequestError(400, 'Invalid JSON');
   }

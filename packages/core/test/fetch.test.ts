@@ -192,19 +192,65 @@ describe('createFetchHandler: API', () => {
     expect(requests.map((r) => r.body)).toEqual([undefined, undefined, undefined, undefined]);
   });
 
-  it('415 for JSON in a charset other than UTF-8', async () => {
-    const { ts, raw, requests } = stub();
+  it('415 for JSON in a charset express.json() refuses, with its message', async () => {
+    const { ts, raw } = stub();
     const handler = createFetchHandler(ts, { getUser: () => null });
-    for (const type of ['application/json; charset=iso-8859-1', 'application/json; charset=utf-16', 'application/json;charset="latin1"', 'application/json; charset=nope']) {
-      const res = (await handler(post('/tskit/api/reports', '{"a":1}', { 'content-type': type })))!;
+    for (const [type, charset] of [
+      ['application/json; charset=iso-8859-1', 'ISO-8859-1'],
+      ['application/json;charset="latin1"', 'LATIN1'],
+      ['application/json; charset=nope', 'NOPE'],
+      // express.json() takes only utf-* labels, so not TextDecoder's other names for UTF-8.
+      ['Application/JSON; charset=utf8', 'UTF8'],
+      ['application/json; charset=unicode-1-1-utf-8', 'UNICODE-1-1-UTF-8'],
+      // utf-* that TextDecoder can't decode.
+      ['application/json; charset=utf-32', 'UTF-32'],
+      ['application/json; charset=utf-7', 'UTF-7'],
+    ]) {
+      const req = post('/tskit/api/reports', '{"a":1}', { 'content-type': type! });
+      const res = (await handler(req))!;
       expect(res.status, type).toBe(415);
-      expect(await res.json()).toEqual({ error: 'Send JSON as UTF-8' });
+      expect(await res.json()).toEqual({ error: `unsupported charset "${charset}"` });
+      expect(req.bodyUsed).toBe(false);
     }
     expect(raw.http.handle).not.toHaveBeenCalled();
-    for (const type of ['application/json; charset=UTF-8', 'application/json;charset="utf-8"', 'Application/JSON; charset=utf8', 'application/json; foo=bar']) {
-      expect((await handler(post('/tskit/api/reports', '{"a":1}', { 'content-type': type })))!.status, type).toBe(200);
-    }
-    expect(requests.map((r) => r.body)).toEqual([{ a: 1 }, { a: 1 }, { a: 1 }, { a: 1 }]);
+  });
+
+  it('takes JSON in any utf-* charset TextDecoder supports, as express.json() does', async () => {
+    const { ts, requests } = stub();
+    const handler = createFetchHandler(ts, { getUser: () => null });
+    const json = '{"a":"é😀"}';
+    const utf16 = (bigEndian: boolean, bom: boolean) => {
+      const text = `${bom ? '\ufeff' : ''}${json}`;
+      const view = new DataView(new ArrayBuffer(text.length * 2));
+      for (let i = 0; i < text.length; i++) view.setUint16(i * 2, text.charCodeAt(i), !bigEndian);
+      return new Uint8Array(view.buffer);
+    };
+    const utf8 = new TextEncoder().encode(json);
+    const cases: [string, Uint8Array | string][] = [
+      ['application/json; charset=UTF-8', json],
+      ['application/json;charset="utf-8"', json],
+      ['application/json; foo=bar', json],
+      ['application/json', new Uint8Array([0xef, 0xbb, 0xbf, ...utf8])],
+      ['application/json; charset=utf-16le', utf16(false, false)],
+      ['application/json; charset=UTF-16LE', utf16(false, true)],
+      ['application/json; charset=utf-16be', utf16(true, false)],
+      ['application/json; charset=utf-16be', utf16(true, true)],
+      ['application/json; charset=utf-16', utf16(false, true)],
+      ['application/json; charset=utf-16', utf16(true, true)],
+      ['application/json; charset=utf-16', utf16(false, false)],
+      ['application/json; charset=utf-16', utf16(true, false)],
+    ];
+    for (const [type, body] of cases) expect((await handler(post('/tskit/api/reports', body, { 'content-type': type })))!.status, type).toBe(200);
+    expect(requests.map((r) => r.body)).toEqual(cases.map(() => ({ a: 'é😀' })));
+  });
+
+  it('400 for UTF-16 with an unpaired surrogate', async () => {
+    const { ts, raw } = stub();
+    const handler = createFetchHandler(ts, { getUser: () => null });
+    const res = (await handler(post('/tskit/api/reports', new Uint8Array([0x7b, 0, 0x00, 0xd8, 0x7d, 0]), { 'content-type': 'application/json; charset=utf-16le' })))!;
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'Invalid JSON' });
+    expect(raw.http.handle).not.toHaveBeenCalled();
   });
 
   it('400 for a top-level JSON primitive, as express.json() in strict mode', async () => {
