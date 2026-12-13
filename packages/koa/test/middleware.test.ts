@@ -70,7 +70,8 @@ afterAll(async () => {
   await app.ts.close();
 });
 
-const call = (path: string, init: { method?: string; user?: string; body?: unknown; raw?: BodyInit; headers?: Record<string, string> } = {}) =>
+/** `fetch`, with `json()` typed loosely for assertions. */
+const call = (path: string, init: { method?: string; user?: string; body?: unknown; raw?: RequestInit['body']; headers?: Record<string, string> } = {}): Promise<Omit<Response, 'json'> & { json(): Promise<any> }> =>
   fetch(`${base}${path}`, {
     method: init.method ?? (init.body !== undefined || init.raw !== undefined ? 'POST' : 'GET'),
     headers: { 'content-type': 'application/json', ...(init.user ? { 'x-user': init.user } : {}), ...init.headers },
@@ -539,6 +540,31 @@ describe('tskitMiddleware over HTTP/2', () => {
       process.off('warning', onWarning);
       session.destroy();
       await new Promise((r) => server.close(r));
+    }
+  });
+});
+
+describe("Koa's own types", () => {
+  it('take tskitMiddleware and requireActive on a typed context (checked by pnpm lint)', async () => {
+    type State = { user?: { id: string } };
+    const web = new Koa<State>();
+    web.use(async (ctx, next) => {
+      ctx.state.user = { id: ctx.get('x-user') };
+      await next();
+    });
+    const getUser = (ctx: Koa.ParameterizedContext<State>) => ctx.state.user;
+    const middleware: Koa.Middleware<State> = tskitMiddleware(app.ts, { getUser });
+    web.use(middleware);
+    web.use(requireActive(app.ts, { getUser, onBlocked: (ctx) => ctx.redirect('/account') }));
+    web.use((ctx) => {
+      ctx.body = 'ok';
+    });
+    const s = await listen(web);
+    try {
+      expect((await fetch(`${s.url}/tskit/api/me`, { headers: { 'x-user': 'u_types' } })).status).toBe(200);
+      expect(await (await fetch(`${s.url}/posts`, { headers: { 'x-user': 'u_types' } })).text()).toBe('ok');
+    } finally {
+      await s.close();
     }
   });
 });

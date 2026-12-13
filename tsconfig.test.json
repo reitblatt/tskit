@@ -16,5 +16,5 @@
       "@tskit/ui": ["./packages/ui/src/index.ts"]
     }
   },
-  "include": ["packages/core/test", "packages/kysely/test", "packages/cli/test"]
+  "include": ["packages/core/test", "packages/kysely/test", "packages/cli/test", "packages/koa/test"]
 }
