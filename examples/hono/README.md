@@ -40,15 +40,14 @@ this example's Coop review queues and adds to its org's history and HMA banks.
 | `tskit.config.js` | `appConfig('hono')`: the Coop setup shared by all examples |
 | `src/trust-safety.js` | loaders, relations, `canReport` and effects for `createTrustSafety`; signed media URLs and `hmaMedia`; `syncToCoop`, the one place writes queue a sync (`ts.enqueueSync(ref, { tx })`, in their transaction) |
 | `src/db.js` | the SQLite connection shared by Drizzle and tskit: `db.transaction`, and tskit's storage (`sqlStorage` with an executor over the same connection, so `{ tx }` joins the app's transaction) |
-| `src/tskit-routes.js` | the `/tskit` sub-app: webhook (raw body), JSON API (`ts.http.handle`), the UI bundle (`serveStatic`) |
-| `src/server.js` | routes; the suspension check (`ts.isActive`); the upload gate (`ts.media.check`) in `POST /posts`; `/media/:file`; the debug route; migrations, `ts.ready()` and shutdown |
+| `src/server.js` | `/tskit/*`: `createFetchHandler` (webhook, JSON API) and `createUiServer` (the UI bundle) on `c.req.raw`, with the session user from `c`; routes; the suspension check (`ts.isActive`); the upload gate (`ts.media.check`) in `POST /posts`; `/media/:file`; the debug route; migrations, `ts.ready()` and shutdown |
 | `src/views.js` | pages with Hono's `html` helper; `@tskit/ui` helpers and elements |
 | `src/schema.js` | the app's tables (Drizzle schema, and the same as SQL) |
 
 ## Hono and Drizzle specifics
 
-- Hono hands handlers a Web `Request`, so the webhook reads `c.req.arrayBuffer()` and the JSON API
-  `c.req.json()`; no body parser runs unless a handler asks. Body limits are `hono/body-limit`.
+- Hono hands handlers a Web `Request` (`c.req.raw`), so tskit's Fetch handler takes it as it is; no
+  body parser runs unless a handler asks. The app's own body limits are `hono/body-limit`.
 - Sessions are Hono's signed cookies (`hono/cookie`); pages render through `c.setRenderer` /
   `c.render`; multipart uploads are `c.req.parseBody()` (a Web `File`).
 - Drizzle runs on its `sqlite-proxy` driver over one `node:sqlite` connection (no native build).

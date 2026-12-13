@@ -6,7 +6,9 @@ import { serve } from '@hono/node-server';
 import { extOf, GATE_STATUS, MAX_IMAGE_BYTES, newId, now, POST_CREATED, requireSecret, sniffImage, validSignup } from '@tskit-examples/shared/app';
 import { debugItem } from '@tskit-examples/shared/debug';
 import { framework } from '@tskit-examples/shared/frameworks';
+import { createFetchHandler } from '@tskit/core';
 import { createMediaSigner } from '@tskit/media';
+import { createUiServer } from '@tskit/ui/serve';
 import { and, asc, desc, eq, getTableColumns, ne } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -17,7 +19,6 @@ import { HTTPException } from 'hono/http-exception';
 import { openDb } from './db.js';
 import { comments, posts, users } from './schema.js';
 import { makeTrustSafety, syncToCoop } from './trust-safety.js';
-import { tskitRoutes } from './tskit-routes.js';
 import * as V from './views.js';
 
 const PORT = Number(process.env.PORT ?? framework('hono').port);
@@ -75,8 +76,11 @@ const checkPassword = (pw, stored) => {
 };
 
 const app = new Hono();
-// The webhook reads the raw body (Hono parses bodies only when a handler asks).
-app.route('/', tskitRoutes(ts, { getUser: sessionUser }));
+// tskit's webhook, JSON API and UI bundle take Hono's Web `Request` as it is, before anything reads
+// its body: the webhook needs the raw bytes.
+const tskit = createFetchHandler(ts, { getUser: (_request, c) => sessionUser(c) });
+const tskitUi = createUiServer();
+app.use('/tskit/*', async (c, next) => (await tskit(c.req.raw, c)) ?? tskitUi(c.req.raw) ?? next());
 
 // Signed URLs for Coop, HMA and moderators: they bypass visibility rules until they expire.
 app.get('/media/:file', async (c) => {

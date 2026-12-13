@@ -23,8 +23,10 @@ Depend on `"@tskit-examples/shared": "workspace:*"` and use these instead of wri
 
 The tskit packages are `@tskit/core` (`createTrustSafety`, `ts.http.handle()`, `sqlStorage`),
 `@tskit/kysely`, `@tskit/media` (`hmaMedia`, `createMediaSigner`), `@tskit/ui` (HTML helpers and the
-Web Components bundle in `uiDir`) and `@tskit/cli`. `@tskit/express` is for Express only: other
-examples wire `ts.http.handle()` and `ts.handleWebhook()` themselves (section 6).
+Web Components bundle in `uiDir`) and `@tskit/cli`. `@tskit/express` is for Express; examples on
+frameworks that hand handlers a Web `Request` (Hono) use `createFetchHandler` from `@tskit/core`
+and `createUiServer` from `@tskit/ui/serve`; others wire `ts.http.handle()` and
+`ts.handleWebhook()` themselves (section 6).
 
 ## 2. Entities and Coop config
 
@@ -144,7 +146,8 @@ Labels are matched by text (`getByLabel`), buttons by role and name.
 
 ## 6. Framework glue
 
-Mount under `/tskit`:
+`@tskit/express`, or `createFetchHandler` and `createUiServer` for a Web `Request`, do all of this.
+Otherwise mount under `/tskit`:
 
 - `POST /tskit/webhook`: the raw body, before any body parser (section 5).
 - `/tskit/api/*`: JSON. Call `ts.http.handle({ method, path, query, body, user, contentType })`
