@@ -161,8 +161,9 @@ export const handle = async ({ event, resolve }) => (await tskit(event.request, 
 
 ### Koa
 
-`@tskit/koa` serves the same routes as Koa middleware, on `createFetchHandler` and
-`createUiServer`, so paths, limits and errors are theirs. Other paths go to `next`, bodies unread:
+`@tskit/koa` serves the same routes as Koa middleware. It converts each request for
+`createFetchHandler` and `createUiServer`, so which requests are tskit's, the limits and the errors are
+theirs; other requests go to `next` with their bodies unread:
 
 ```js
 import { requireActive, tskitMiddleware } from '@tskit/koa';
@@ -176,7 +177,9 @@ router.post('/posts', active, createPost);
 ```
 
 `getUser` and `onBlocked` get your `ctx` as typed; `basePath` is the same option as
-`createFetchHandler`'s. A request body something read first is a 500 saying so.
+`createFetchHandler`'s. If a body parser mounted earlier has already read a tskit request's body,
+the answer is a 500 that says so. As with `createFetchHandler`, a compressed (`Content-Encoding`) API
+body is not inflated. `respond(ctx, response)` writes any Fetch `Response` to `ctx`.
 
 ## 3. Tables
 
