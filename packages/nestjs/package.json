@@ -22,17 +22,17 @@
     "@tskit/ui": "workspace:*"
   },
   "peerDependencies": {
+    "@nestjs/common": "^11.0.0 || ^12.0.0",
+    "@nestjs/core": "^11.0.0 || ^12.0.0",
+    "@nestjs/platform-express": "^11.0.0 || ^12.0.0",
+    "express": "^5.0.0"
+  },
+  "devDependencies": {
     "@nestjs/common": "^12.6.3",
     "@nestjs/core": "^12.6.3",
     "@nestjs/platform-express": "^12.6.3",
-    "express": "^5.3.0"
-  },
-  "devDependencies": {
-    "@nestjs/common": "12.6.3",
-    "@nestjs/core": "12.6.3",
-    "@nestjs/platform-express": "12.6.3",
-    "express": "5.3.0",
-    "reflect-metadata": "0.2.2",
-    "rxjs": "7.8.2"
+    "express": "^5.3.0",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2"
   }
 }
