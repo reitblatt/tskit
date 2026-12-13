@@ -1,5 +1,4 @@
 import type { IncomingMessage } from 'node:http';
-import { Readable } from 'node:stream';
 
 import { type AnyTrustSafety, createFetchHandler } from '@tskit/core';
 import { createUiServer } from '@tskit/ui/serve';
@@ -16,6 +15,7 @@ export interface KoaContext {
   status: number;
   body: unknown;
   set(field: string, value: string | string[]): void;
+  remove(field: string): void;
 }
 
 export type KoaNext = () => Promise<unknown>;
@@ -37,41 +37,100 @@ export interface MiddlewareOptions<Ctx extends KoaContext = KoaContext> {
 class BodyAlreadyRead extends Error {}
 
 /**
- * `req` as a stream that reads nothing until its first read, so a request the handler passes on
- * reaches `next` with its body unread. Read with backpressure (`Readable.toWeb`). If something
- * (a body parser mounted first) already read from `req`, the stream fails with `BodyAlreadyRead`.
+ * Past this many bytes discarded from an HTTP/2 request's unread body, the connection is closed,
+ * as HTTP/1.1's is at once (see `endUnreadBody`).
  */
+const DISCARD_LIMIT = 16 * 1024 * 1024;
+
 interface BodyState {
   /** Something read `req` before the handler did. */
   alreadyRead: boolean;
   /** The handler started reading `req`. */
   started: boolean;
+  /** The rest of `req` is being read and dropped. */
+  discarding: boolean;
 }
+
+const newBodyState = (): BodyState => ({ alreadyRead: false, started: false, discarding: false });
 
 /** The request says it has a body: chunked, or a nonzero length. A GET without one ends unread too. */
 const declaresBody = (req: IncomingMessage) => req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) > 0;
 
+/**
+ * `req` as a stream that reads nothing until its first read, so a request the handler passes on
+ * reaches `next` with its body unread; then a chunk per read (backpressure). If something (a body
+ * parser mounted first) already read from `req`, the stream fails with `BodyAlreadyRead`. Its own
+ * stream rather than `Readable.toWeb`, which can't stop keeping what it reads: see `discardBody`.
+ */
 function lazyBody(req: IncomingMessage, state: BodyState): ReadableStream<Uint8Array> {
-  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   return new ReadableStream<Uint8Array>(
     {
-      async pull(controller) {
-        if (!reader) {
+      pull(controller) {
+        if (!state.started) {
           if (req.readableDidRead || (req.readableEnded && declaresBody(req))) {
             state.alreadyRead = true;
             throw new BodyAlreadyRead();
           }
+          // Ended without a body (something read it to its end): nothing more will come.
+          if (req.readableEnded) return controller.close();
           state.started = true;
-          reader = (Readable.toWeb(req) as ReadableStream<Uint8Array>).getReader();
+          let settled = false;
+          req.on('data', (chunk: Buffer) => {
+            if (state.discarding) return;
+            controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+            if ((controller.desiredSize ?? 0) <= 0) req.pause();
+          });
+          req.once('end', () => {
+            if (state.discarding || settled) return;
+            settled = true;
+            controller.close();
+          });
+          // `on`: a client going away can make it emit more than one.
+          req.on('error', (e) => {
+            if (state.discarding || settled) return;
+            settled = true;
+            controller.error(e);
+          });
         }
-        const r = await reader.read();
-        if (r.done) controller.close();
-        else controller.enqueue(r.value);
+        req.resume();
       },
-      cancel: (reason) => reader?.cancel(reason),
+      cancel: () => discardBody(req, state),
     },
     { highWaterMark: 0 },
   );
+}
+
+/**
+ * Reads the rest of `req` and drops it: HTTP/2 counts what is read against its flow-control
+ * windows, so the client can finish sending. Past `DISCARD_LIMIT` the session is closed instead.
+ */
+function discardBody(req: IncomingMessage, state: BodyState) {
+  if (state.discarding) return;
+  state.discarding = true;
+  const stream = (req as IncomingMessage & { stream?: { session?: { destroy(): void } } }).stream;
+  let discarded = 0;
+  req.on('data', (chunk: Buffer) => {
+    discarded += chunk.length;
+    if (stream && discarded > DISCARD_LIMIT) stream.session?.destroy();
+  });
+  req.on('error', () => {});
+  req.resume();
+}
+
+/**
+ * After answering a request whose body is left unread (past a limit, or refused), stop waiting
+ * for the rest. HTTP/1.1: a body never read Node discards itself; one read partway stays paused,
+ * and kept open, the connection's next request would never be answered, so `Connection: close`.
+ * HTTP/2 has no such header, and a stream whose body is unread stays half-closed for good. A
+ * RST_STREAM would end it, but a client that handed Node its whole body at once keeps it buffered
+ * for the reset stream, and after a few its session refuses new ones (ENHANCE_YOUR_CALM, Node's
+ * `maxSessionMemory`). So the rest is read and dropped, up to `DISCARD_LIMIT`.
+ */
+function endUnreadBody(ctx: KoaContext, state: BodyState) {
+  const req = ctx.req;
+  if (req.readableEnded) return;
+  if (req.httpVersionMajor >= 2) discardBody(req, state);
+  else if (state.started && !req.complete) ctx.set('connection', 'close');
 }
 
 /**
@@ -93,7 +152,7 @@ function headersOf(req: IncomingMessage): Headers {
  * The request as a Fetch `Request`. The origin is a fixed placeholder, deliberately: core reads only
  * the path and query, so nothing here trusts the `Host` or `X-Forwarded-*` headers.
  */
-function toRequest(ctx: KoaContext, method: string, state: BodyState = { alreadyRead: false, started: false }): Request {
+function toRequest(ctx: KoaContext, method: string, state: BodyState = newBodyState()): Request {
   const hasBody = method !== 'GET' && method !== 'HEAD';
   return new Request(`http://localhost${ctx.path}${ctx.search}`, {
     method,
@@ -108,10 +167,14 @@ function toRequest(ctx: KoaContext, method: string, state: BodyState = { already
  * middleware further up (logging, compression) sees it as any other Koa response.
  */
 export async function respond(ctx: KoaContext, response: Response): Promise<void> {
-  // Koa turns a null body into a 204 (or the text `null` when typed JSON), so it is set first, and
-  // the status after; Koa then sends no body, Content-Type or Content-Length for it.
+  // Koa turns a null body into a 204, so it is set first, and the status after; Koa then sends no
+  // body, Content-Type or Content-Length for it.
   const body = response.body ? Buffer.from(await response.arrayBuffer()) : null;
-  if (!body) ctx.body = null;
+  if (!body) {
+    // Typed JSON (by this response or anything upstream), Koa would send the text `null`.
+    ctx.remove('content-type');
+    ctx.body = null;
+  }
   ctx.status = response.status;
   response.headers.forEach((value, name) => {
     if (name !== 'set-cookie') ctx.set(name, value);
@@ -154,24 +217,29 @@ export function tskitMiddleware<Ctx extends KoaContext = KoaContext>(ts: AnyTrus
     if (FORBIDDEN_METHODS.has(method)) {
       // A Request can't carry these: ask the handler with a bodiless OPTIONS whether the path is
       // tskit's (the webhook answers 405, the API refuses it unread), and answer 405 for it.
-      if (isUi) return jsonError(ctx, 405, 'Method not allowed', 'GET, HEAD');
-      const probe = await fetchHandler(new Request(`http://localhost${ctx.path}${ctx.search}`, { method: 'OPTIONS' }), ctx);
-      if (!probe) return next();
-      return jsonError(ctx, 405, 'Method not allowed', probe.headers.get('allow') ?? API_METHODS);
+      const state = newBodyState();
+      let allow = 'GET, HEAD';
+      if (!isUi) {
+        const probe = await fetchHandler(new Request(`http://localhost${ctx.path}${ctx.search}`, { method: 'OPTIONS' }), ctx);
+        if (!probe) return next();
+        allow = probe.headers.get('allow') ?? API_METHODS;
+      }
+      endUnreadBody(ctx, state);
+      return jsonError(ctx, 405, 'Method not allowed', allow);
     }
 
+    const state = newBodyState();
     if (isUi) {
       // HEAD is asked as a GET, so Koa sends the real Content-Length and drops the body.
-      return respond(ctx, ui(toRequest(ctx, method === 'HEAD' ? 'GET' : method))!);
+      const response = ui(toRequest(ctx, method === 'HEAD' ? 'GET' : method, state))!;
+      endUnreadBody(ctx, state);
+      return respond(ctx, response);
     }
-    const state: BodyState = { alreadyRead: false, started: false };
     const response = await fetchHandler(toRequest(ctx, method, state), ctx);
     if (state.alreadyRead) return jsonError(ctx, 500, 'request body already read: mount tskitMiddleware before any body parser');
-    // A body the handler stopped reading partway (past a limit) stays paused in the stream
-    // Readable.toWeb holds, so Node can't discard it to reuse the connection: close it instead.
-    // A body never read at all Node discards itself. (HTTP/2 ends just the stream, and refuses the header.)
-    if (state.started && !ctx.req.readableEnded && ctx.req.httpVersionMajor < 2) ctx.set('connection', 'close');
-    return response ? respond(ctx, response) : next();
+    if (!response) return next();
+    endUnreadBody(ctx, state);
+    return respond(ctx, response);
   };
 }
 

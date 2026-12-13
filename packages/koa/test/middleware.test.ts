@@ -1,5 +1,7 @@
 import { Agent, request as httpRequest, type Server } from 'node:http';
 import { connect as http2Connect, createServer as createHttp2Server } from 'node:http2';
+import { once } from 'node:events';
+import { Readable } from 'node:stream';
 import type { AddressInfo } from 'node:net';
 
 import Koa from 'koa';
@@ -424,15 +426,19 @@ describe('respond: bodiless responses', () => {
     const web = new Koa();
     web.use((ctx) => {
       const status = Number(ctx.query.status);
+      // Typed JSON upstream, as an API's middleware might.
+      if (ctx.query.typed) ctx.type = 'json';
       const headers: Record<string, string> = status === 302 ? { location: '/next' } : { 'content-type': 'application/json' };
       return respond(ctx, new Response(null, { status, headers }));
     });
     const s = await listen(web);
     try {
-      for (const status of [200, 201, 204, 302, 304]) {
-        const res = await rawRequest(s.url, `/?status=${status}`);
-        expect([res.status, res.body, res.headers['content-type']], String(status)).toEqual([status, '', undefined]);
-        if (status === 302) expect(res.headers.location).toBe('/next');
+      for (const query of ['', '&typed=1']) {
+        for (const status of [200, 201, 204, 302, 304]) {
+          const res = await rawRequest(s.url, `/?status=${status}${query}`);
+          expect([res.status, res.body, res.headers['content-type']], `${status}${query}`).toEqual([status, '', undefined]);
+          if (status === 302) expect(res.headers.location).toBe('/next');
+        }
       }
     } finally {
       await s.close();
@@ -441,7 +447,14 @@ describe('respond: bodiless responses', () => {
 });
 
 describe('tskitMiddleware over HTTP/2', () => {
-  it('serves the API and webhook, and passes other requests on', async () => {
+  function* chunks(total: number) {
+    for (let sent = 0; sent < total; sent += 64 * 1024) yield Buffer.alloc(Math.min(64 * 1024, total - sent));
+  }
+
+  it('serves the API and webhook, passes other requests on, and ends streams whose body it left unread', async () => {
+    const warnings: Error[] = [];
+    const onWarning = (w: Error) => warnings.push(w);
+    process.on('warning', onWarning);
     const web = new Koa();
     web.use(tskitMiddleware(app.ts, { getUser: () => ({ id: 'u_h2' }) }));
     web.use((ctx) => {
@@ -449,31 +462,82 @@ describe('tskitMiddleware over HTTP/2', () => {
     });
     const server = createHttp2Server(web.callback());
     await new Promise<void>((r) => server.listen(0, r));
-    const session = http2Connect(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
-    const h2 = (headers: Record<string, string>, body?: string) =>
-      new Promise<{ status: number; body: string }>((resolve, reject) => {
-        const req = session.request(headers);
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const session = http2Connect(url);
+    session.on('error', () => {});
+    /**
+     * Resolves when the stream closes, or after 3 s with `closed: false`. `body` is written at
+     * once, or is a byte count to send in 64 kB chunks, with backpressure.
+     */
+    const h2 = (headers: Record<string, string>, body?: string | Buffer | number) =>
+      new Promise<{ status: number; body: string; closed: boolean }>((resolve) => {
+        const stream = session.request(headers);
         let status = 0;
         let text = '';
-        req.setEncoding('utf8');
-        req.on('response', (h) => (status = Number(h[':status'])));
-        req.on('data', (c) => (text += c));
-        req.on('end', () => resolve({ status, body: text }));
-        req.on('error', reject);
-        req.end(body);
+        stream.setEncoding('utf8');
+        stream.on('response', (h) => (status = Number(h[':status'])));
+        stream.on('data', (c) => (text += c));
+        stream.on('error', () => {});
+        const timer = setTimeout(() => resolve({ status, body: text, closed: false }), 3000);
+        stream.on('close', () => {
+          clearTimeout(timer);
+          resolve({ status, body: text, closed: true });
+        });
+        if (typeof body === 'number') Readable.from(chunks(body)).pipe(stream);
+        else stream.end(body);
       });
     try {
-      expect(await h2({ ':path': '/tskit/api/me' })).toMatchObject({ status: 200 });
+      expect(await h2({ ':path': '/tskit/api/me' })).toMatchObject({ status: 200, closed: true });
       const signed = actionBody({ effect: 'warn', item: { id: 'p_1', typeId: 'T_post' }, moderator: true, reason: 'h2' });
       const hook = await h2({ ':method': 'POST', ':path': '/tskit/webhook', 'coop-signature': signBody(signed) }, signed);
       expect([hook.status, JSON.parse(hook.body)]).toMatchObject([200, { ok: true }]);
       expect((await h2({ ':method': 'POST', ':path': '/tskit/api/reports', 'content-type': 'application/json' }, '{"a":')).status).toBe(400);
-      expect(await h2({ ':path': '/other' })).toEqual({ status: 200, body: 'app' });
-      const big = await h2({ ':method': 'POST', ':path': '/tskit/webhook' }, 'x'.repeat(1024 * 1024 + 1));
-      expect(big.status).toBe(413);
-      expect((await h2({ ':path': '/tskit/api/config' })).status).toBe(200);
+      expect(await h2({ ':path': '/other' })).toEqual({ status: 200, body: 'app', closed: true });
+
+      const big = 4 * 1024 * 1024;
+      const tooLarge = JSON.stringify({ error: 'Payload too large' });
+      for (const [label, headers] of [
+        ['api', { ':path': '/tskit/api/reports' }],
+        ['api with content-length', { ':path': '/tskit/api/reports', 'content-length': String(big) }],
+        ['webhook', { ':path': '/tskit/webhook' }],
+        ['webhook with content-length', { ':path': '/tskit/webhook', 'content-length': String(big) }],
+      ] as const) {
+        const res = await h2({ ':method': 'POST', 'content-type': 'application/json', ...headers }, big);
+        expect(res, label).toEqual({ status: 413, body: tooLarge, closed: true });
+      }
+      // Refused unread (415, and a 405 on the bundle), the body is dropped too.
+      expect(await h2({ ':method': 'POST', ':path': '/tskit/api/reports', 'content-type': 'text/plain' }, big)).toMatchObject({ status: 415, closed: true });
+      expect(await h2({ ':method': 'POST', ':path': '/tskit/ui/elements.js' }, big)).toMatchObject({ status: 405, closed: true });
+      // A client that hands Node the whole body at once keeps it buffered until it's sent: three
+      // such streams reset (rather than read to the end) would make its session refuse new ones.
+      for (let i = 0; i < 3; i++) {
+        const res = await h2({ ':method': 'POST', ':path': '/tskit/webhook', 'content-type': 'application/json' }, Buffer.alloc(big));
+        expect(res, `whole body ${i}`).toEqual({ status: 413, body: tooLarge, closed: true });
+      }
+      expect(await h2({ ':path': '/tskit/api/config' })).toMatchObject({ status: 200, closed: true });
+      expect(warnings.map(String)).toEqual([]);
+
+      // Past 16 MiB discarded, the server closes the connection rather than read on.
+      const huge = await h2({ ':method': 'POST', ':path': '/tskit/webhook', 'content-type': 'application/json' }, 24 * 1024 * 1024);
+      expect(huge.closed).toBe(true);
+      const sessionClosed = session.destroyed || (await Promise.race([once(session, 'close').then(() => true), new Promise((r) => setTimeout(() => r(false), 3000))]));
+      expect(sessionClosed).toBe(true);
+      const fresh = http2Connect(url);
+      fresh.on('error', () => {});
+      try {
+        const status = await new Promise((resolve) => {
+          const stream = fresh.request({ ':path': '/tskit/api/config' });
+          stream.on('response', (h) => resolve(h[':status']));
+          stream.on('error', () => resolve(0));
+          stream.end();
+        });
+        expect(status).toBe(200);
+      } finally {
+        fresh.destroy();
+      }
     } finally {
-      session.close();
+      process.off('warning', onWarning);
+      session.destroy();
       await new Promise((r) => server.close(r));
     }
   });
