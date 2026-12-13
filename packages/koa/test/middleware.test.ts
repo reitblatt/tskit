@@ -1,4 +1,4 @@
-import { request as httpRequest, type Server } from 'node:http';
+import { Agent, request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 import Koa from 'koa';
@@ -71,11 +71,11 @@ const call = (path: string, init: { method?: string; user?: string; body?: unkno
     body: init.raw ?? (init.body === undefined ? undefined : JSON.stringify(init.body)),
   });
 
-/** A request as sent, unnormalized: repeated headers, dot segments and any method. */
-function rawCall(path: string, init: { method?: string; headers?: Record<string, string | string[]>; body?: string } = {}) {
-  const { hostname, port } = new URL(base);
+/** A request to `url` as sent, unnormalized: repeated headers, dot segments and any method. */
+function rawRequest(url: string, path: string, init: { method?: string; headers?: Record<string, string | string[]>; body?: string; agent?: Agent } = {}) {
+  const { hostname, port } = new URL(url);
   return new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
-    const req = httpRequest({ hostname, port, path, method: init.method ?? 'GET', headers: init.headers }, (r) => {
+    const req = httpRequest({ hostname, port, path, method: init.method ?? 'GET', headers: init.headers, agent: init.agent }, (r) => {
       let body = '';
       r.setEncoding('utf8');
       r.on('data', (c) => (body += c)).on('end', () => resolve({ status: r.statusCode!, headers: r.headers, body }));
@@ -84,6 +84,7 @@ function rawCall(path: string, init: { method?: string; headers?: Record<string,
     req.end(init.body);
   });
 }
+const rawCall = (path: string, init: Parameters<typeof rawRequest>[2] = {}) => rawRequest(base, path, init);
 
 describe('tskitMiddleware: webhook', () => {
   it('verifies webhooks against the raw body', async () => {
@@ -315,6 +316,27 @@ describe('tskitMiddleware: routing', () => {
     expect((await markRead(['application/json', 'text/plain'])).status).toBe(200);
   });
 
+  it('answers the next request on a keep-alive connection after refusing a large body', async () => {
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    try {
+      const big = 'x'.repeat(512 * 1024);
+      for (const [path, type, status] of [
+        // Refused before reading (415), and refused partway through the body (413, chunked).
+        ['/tskit/api/me/notifications/read', 'text/plain', 415],
+        ['/tskit/api/reports', 'application/json', 413],
+        ['/tskit/webhook', 'application/json', 413],
+      ] as const) {
+        const body = path === '/tskit/webhook' ? big + big + 'x' : big;
+        const headers = { 'content-type': type, 'x-user': 'u_ka', 'transfer-encoding': 'chunked' };
+        expect((await rawCall(path, { method: 'POST', headers, body, agent })).status, path).toBe(status);
+        const next = await rawCall('/tskit/api/config', { agent });
+        expect(next.status, path).toBe(200);
+      }
+    } finally {
+      agent.destroy();
+    }
+  });
+
   it('answers 400 without an error of its own when the client goes away mid-body, and keeps serving', async () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
@@ -454,6 +476,11 @@ describe('requireActive', () => {
       expect((await get('/appeals/1')).status).toBe(200);
       const res = await get('/posts');
       expect([res.status, res.headers.get('location')]).toEqual([302, '/account']);
+      // `except` matches the path as sent: dot segments, encoded or not, don't reach an exempt prefix.
+      for (const path of ['/posts/../account', '/posts/%2e%2e/account', '/posts/%2E%2E/account']) {
+        const raw = await rawRequest(s.url, path, { method: 'POST', headers: { 'x-user': 'u_sus2' } });
+        expect([raw.status, raw.headers.location], path).toEqual([302, '/account']);
+      }
     } finally {
       await s.close();
     }

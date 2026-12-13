@@ -41,7 +41,14 @@ class BodyAlreadyRead extends Error {}
  * reaches `next` with its body unread. Read with backpressure (`Readable.toWeb`). If something
  * (a body parser mounted first) already read from `req`, the stream fails with `BodyAlreadyRead`.
  */
-function lazyBody(req: IncomingMessage, state: { alreadyRead: boolean }): ReadableStream<Uint8Array> {
+interface BodyState {
+  /** Something read `req` before the handler did. */
+  alreadyRead: boolean;
+  /** The handler started reading `req`. */
+  started: boolean;
+}
+
+function lazyBody(req: IncomingMessage, state: BodyState): ReadableStream<Uint8Array> {
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   return new ReadableStream<Uint8Array>(
     {
@@ -51,6 +58,7 @@ function lazyBody(req: IncomingMessage, state: { alreadyRead: boolean }): Readab
             state.alreadyRead = true;
             throw new BodyAlreadyRead();
           }
+          state.started = true;
           reader = (Readable.toWeb(req) as ReadableStream<Uint8Array>).getReader();
         }
         const r = await reader.read();
@@ -80,7 +88,7 @@ function headersOf(req: IncomingMessage): Headers {
  * The request as a Fetch `Request`. The origin is a fixed placeholder, deliberately: core reads only
  * the path and query, so nothing here trusts the `Host` or `X-Forwarded-*` headers.
  */
-function toRequest(ctx: KoaContext, method: string, state = { alreadyRead: false }): Request {
+function toRequest(ctx: KoaContext, method: string, state: BodyState = { alreadyRead: false, started: false }): Request {
   const hasBody = method !== 'GET' && method !== 'HEAD';
   return new Request(`http://localhost${ctx.path}${ctx.search}`, {
     method,
@@ -148,9 +156,13 @@ export function tskitMiddleware<Ctx extends KoaContext = KoaContext>(ts: AnyTrus
       // HEAD is asked as a GET, so Koa sends the real Content-Length and drops the body.
       return respond(ctx, ui(toRequest(ctx, method === 'HEAD' ? 'GET' : method))!);
     }
-    const state = { alreadyRead: false };
+    const state: BodyState = { alreadyRead: false, started: false };
     const response = await fetchHandler(toRequest(ctx, method, state), ctx);
     if (state.alreadyRead) return jsonError(ctx, 500, 'request body already read: mount tskitMiddleware before any body parser');
+    // A body the handler stopped reading partway (past a limit) stays paused in the stream
+    // Readable.toWeb holds, so Node can't discard it to reuse the connection: close it instead.
+    // A body never read at all Node discards itself.
+    if (state.started && !ctx.req.readableEnded) ctx.set('connection', 'close');
     return response ? respond(ctx, response) : next();
   };
 }
