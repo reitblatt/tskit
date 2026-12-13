@@ -39,9 +39,8 @@ The shared suite (`../shared/e2e`) against this app on :4192 and a web-only seco
 | File | What |
 | --- | --- |
 | `tskit.config.js` | `appConfig('koa')`: the Coop setup shared by all examples |
-| `src/tskit-routes.js` | the `/tskit` router: webhook (raw body read from `ctx.req`), JSON API (`ts.http.handle`, 64 kB JSON bodies), UI bundle (`@koa/send` from `uiDir`); mounted before the app's body parser |
 | `src/db.js` | Knex, and `knexExecutor`: `sqlStorage`'s executor on Knex, so `{ tx }` is a Knex transaction |
 | `src/trust-safety.js` | loaders, relations, `canReport` and effects for `createTrustSafety`; signed media URLs and `hmaMedia`; `syncToCoop` (the one place writes queue a sync: `graphile_worker.add_job` in the write's Knex transaction) and the worker task (`ts.syncItem`) |
-| `src/server.js` | sessions (a signed cookie with `app.keys`), the per-request account state (`ts.me`, read once and used for the suspension gate and the page), the upload gate (`ts.media.check`) in `POST /posts`, `/media/:file`, the debug route; migrations, `ts.ready()` and shutdown |
+| `src/server.js` | `tskitMiddleware` from `@tskit/koa` (webhook, JSON API and UI bundle under `/tskit`), mounted before the app's body parser; `requireActive` (`@tskit/koa`) on the routes suspended users can't use; sessions (a signed cookie with `app.keys`), the per-request account state (`ts.me`, read once for the page), the upload gate (`ts.media.check`) in `POST /posts`, `/media/:file`, the debug route; migrations, `ts.ready()` and shutdown |
 | `src/views.js` | `@tskit/ui` helpers and elements in the pages |
 | `migrations/` | the app's tables as a Knex migration (tskit's come from `ts.storage.migrate()`) |
