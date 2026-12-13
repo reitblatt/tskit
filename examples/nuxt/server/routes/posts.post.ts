@@ -6,7 +6,7 @@ type Status = keyof typeof POST_CREATED;
 export default defineEventHandler(async (event) => {
   const user = await currentUser(event);
   if (!user) return sendRedirect(event, '/login', 302);
-  await requireActive(event, user);
+  await requireActive(event);
   let form: FormData;
   try {
     // The image, plus a little room for the other fields and the multipart framing.

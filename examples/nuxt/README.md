@@ -46,9 +46,9 @@ example's Coop review queues and adds to its org's history and HMA banks.
 | `server/utils/db.ts` | Prisma Client, and `prismaExecutor`: tskit's `sqlStorage` over Prisma (`$queryRawUnsafe` on the transaction client, so `{ tx }` joins a `prisma.$transaction`) |
 | `server/utils/trust-safety.ts` | loaders, relations, `canReport` and effects for `createTrustSafety`; `syncToCoop` (the one place writes queue a sync: `ts.enqueueSync(ref, { tx })` in their transaction); `hmaMedia`; `useTrustSafety()` |
 | `server/plugins/tskit.ts` | starts tskit (migrations, `ts.ready()`, the poller) and closes it on Nitro's `close` hook |
-| `server/routes/tskit/` | `webhook.post.ts` (raw body → `ts.handleWebhook`) and `api/[...path].ts` (`ts.http.handle`); `/tskit/ui/*` is `uiDir` as Nitro public assets (`nuxt.config.ts`) |
+| `server/routes/tskit/[...path].ts` | `tskitHandler` (`@tskit/nuxt`): the webhook with the raw body, the JSON API as the session user, and the Web Components bundle |
 | `server/routes/posts.post.ts` | the upload gate (`ts.media.check`) |
-| `server/utils/session.ts` | h3 sealed-cookie sessions; `requireActive` (`ts.isActive`) |
+| `server/utils/session.ts` | h3 sealed-cookie sessions; `requireActive` (`@tskit/nuxt`) |
 | `server/api/session.get.ts` | `ts.me()`: one read of the account state per page, shared by the layout and the page |
 | `server/routes/media/[file].get.ts` | signed media URLs for Coop, HMA and moderators |
 | `server/routes/_debug/` | the E2E debug route |

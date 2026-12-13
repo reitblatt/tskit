@@ -2,7 +2,7 @@
 export default defineEventHandler(async (event) => {
   const user = await currentUser(event);
   if (!user) return sendRedirect(event, '/login', 302);
-  await requireActive(event, user);
+  await requireActive(event);
   const post = await prisma.post.findUnique({ where: { id: getRouterParam(event, 'id') } });
   if (!post || post.authorId !== user.id || post.status !== 'published') throw createError({ statusCode: 404 });
   const form = await readLimitedForm(event);
