@@ -44,10 +44,10 @@ queues and adds to its org's history and HMA banks.
 | `src/trust-safety/trust-safety.provider.ts` | the `TRUST_SAFETY` provider: loaders, relations, `canReport` and effects for `createTrustSafety`; signed media URLs and `hmaMedia`; `ts.storage.migrate()` and `ts.ready()` |
 | `src/trust-safety/typeorm-storage.ts` | `sqlStorage` over the TypeORM DataSource: `{ tx }` is an `EntityManager` from `dataSource.transaction()` |
 | `src/trust-safety/coop-sync.service.ts` | `CoopSync.queue(ref, { tx })`, the one place writes queue a sync: a BullMQ job added after the transaction commits (a TypeORM subscriber); its processor calls `ts.syncItem` |
-| `src/trust-safety/tskit.controller.ts` | `POST /tskit/webhook` (`ts.handleWebhook`), `/tskit/api/*` (`ts.http.handle`), `/media/:file` |
-| `src/trust-safety/trust-safety.module.ts` | the raw-body and JSON parsers for those routes; `ts.close()` on shutdown |
-| `src/main.ts` | `bodyParser: false` (parsers are per route), the UI bundle (`useStaticAssets(uiDir)`), the shutdown order (HTTP server, then `app.close()`) |
-| `src/auth/guards.ts` | `ActiveUserGuard`: the suspension gate (`ts.isActive`) |
+| `src/trust-safety/trust-safety.module.ts` | `TskitModule.forRootAsync` (`@tskit/nestjs`): `POST /tskit/webhook`, `/tskit/api/*`, the UI bundle under `/tskit/ui/`, with `getUser` from the session; `ts.close()` on shutdown |
+| `src/trust-safety/media.controller.ts` | `/media/:file`: signed image URLs |
+| `src/main.ts` | `bodyParser: false` (parsers are per route; tskit's routes read their own), the shutdown order (HTTP server, then `app.close()`) |
+| `src/posts/posts.controller.ts` | `RequireActiveGuard` (`@tskit/nestjs`): the suspension gate (`ts.isActive`) on posting, commenting and editing |
 | `src/posts/posts.service.ts` | the upload gate (`ts.media.check`) in `create`; every post and comment write queues a sync |
 | `src/views/` | `@tskit/ui` helpers and elements in the pages; `ts.me()` in the layout |
 | `src/debug/debug.controller.ts` | `/_debug/items/:entity/:id` (only with `ENABLE_DEBUG_ROUTES=1`) |

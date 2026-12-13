@@ -96,6 +96,9 @@ importers:
       '@tskit/media':
         specifier: workspace:*
         version: link:../../packages/media
+      '@tskit/nestjs':
+        specifier: workspace:*
+        version: link:../../packages/nestjs
       '@tskit/ui':
         specifier: workspace:*
         version: link:../../packages/ui
