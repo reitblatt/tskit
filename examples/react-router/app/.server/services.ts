@@ -5,10 +5,12 @@ import { join, resolve } from 'node:path';
 
 import { requireSecret } from '@tskit-examples/shared/app';
 import { databaseUrl, framework } from '@tskit-examples/shared/frameworks';
+import { createFetchHandler } from '@tskit/core';
 import { createMediaSigner } from '@tskit/media';
-import { createCookieSessionStorage } from 'react-router';
+import { createCookieSessionStorage, type RouterContextProvider } from 'react-router';
 
 import { openDb } from '../../database/db';
+import { userContext } from '../context';
 import { makeTrustSafety, type Media } from './trust-safety';
 
 /** `root`: the example's directory (tskit.config.js, .tskit/state.json, drizzle/). */
@@ -52,6 +54,8 @@ export async function startServices(root: string) {
   return {
     db,
     ts,
+    /** tskit's webhook and JSON API (routes/tskit.ts), as the root middleware's session user. */
+    tskit: createFetchHandler(ts, { getUser: (_request, context: Readonly<RouterContextProvider>) => context.get(userContext) }),
     media,
     signer,
     sessions,

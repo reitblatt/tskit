@@ -156,6 +156,9 @@ Mount under `/tskit`:
 - `GET /tskit/ui/*`: static files from `uiDir` (`@tskit/ui`), `elements.js` and its imports, as
   JavaScript.
 
+On a framework that speaks Fetch (`Request`/`Response`), `createFetchHandler(ts, { getUser })`
+(`@tskit/core`) answers the first two and `createUiServer()` (`@tskit/ui/serve`) the third.
+
 Report where this took more than a few lines (body parsing, raw bodies, static files, sessions).
 
 ## 7. Debug routes (`ENABLE_DEBUG_ROUTES=1` only)
