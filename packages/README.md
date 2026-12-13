@@ -183,7 +183,9 @@ body is not inflated. Requests match on the normalized URL path, as `createFetch
 `/x/../tskit/api/config` is tskit's, so middleware that guards `/tskit` by the raw `ctx.path` should
 normalize it first. `respond(ctx, response)` writes any Fetch `Response` to `ctx`. Over HTTP/2
 (`http2.createServer(app.callback())`), a body tskit answers without reading to its end is read and
-dropped, up to 16 MiB, past which the connection is closed; over HTTP/1.1 the connection is closed.
+dropped, for at most 16 MiB and 30 seconds, past which the stream is cancelled and the connection
+closed gracefully (GOAWAY); over HTTP/1.1 the connection is closed. A request tskit passes to `next`
+keeps its body for the app, unread.
 
 ## 3. Tables
 

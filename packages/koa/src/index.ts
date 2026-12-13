@@ -1,4 +1,5 @@
 import type { IncomingMessage } from 'node:http';
+import { constants as http2Constants, type Http2ServerRequest } from 'node:http2';
 
 import { type AnyTrustSafety, createFetchHandler } from '@tskit/core';
 import { createUiServer } from '@tskit/ui/serve';
@@ -37,10 +38,15 @@ export interface MiddlewareOptions<Ctx extends KoaContext = KoaContext> {
 class BodyAlreadyRead extends Error {}
 
 /**
- * Past this many bytes discarded from an HTTP/2 request's unread body, the connection is closed,
- * as HTTP/1.1's is at once (see `endUnreadBody`).
+ * Past this many bytes discarded from an HTTP/2 request's unread body, or this long discarding it
+ * (Node's HTTP/2 server has no request timeout, and a client could trickle the rest for good), the
+ * stream is cancelled and the session closed gracefully (see `discardBody`).
  */
 const DISCARD_LIMIT = 16 * 1024 * 1024;
+const DISCARD_TIMEOUT_MS = 30_000;
+
+/** The body's sender went away before its end. */
+class BodyAborted extends Error {}
 
 interface BodyState {
   /** Something read `req` before the handler did. */
@@ -75,22 +81,27 @@ function lazyBody(req: IncomingMessage, state: BodyState): ReadableStream<Uint8A
           if (req.readableEnded) return controller.close();
           state.started = true;
           let settled = false;
+          const fail = (e: unknown) => {
+            if (state.discarding || settled) return;
+            settled = true;
+            controller.error(e);
+          };
           req.on('data', (chunk: Buffer) => {
             if (state.discarding) return;
-            controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+            // A copy, as Readable.toWeb makes: the chunk's memory may be Node's to reuse.
+            controller.enqueue(new Uint8Array(chunk));
             if ((controller.desiredSize ?? 0) <= 0) req.pause();
           });
           req.once('end', () => {
+            // HTTP/2 ends a request its client reset mid-body as if complete, after 'aborted'.
+            if (req.aborted) return fail(new BodyAborted('request aborted'));
             if (state.discarding || settled) return;
             settled = true;
             controller.close();
           });
+          req.once('aborted', () => fail(new BodyAborted('request aborted')));
           // `on`: a client going away can make it emit more than one.
-          req.on('error', (e) => {
-            if (state.discarding || settled) return;
-            settled = true;
-            controller.error(e);
-          });
+          req.on('error', fail);
         }
         req.resume();
       },
@@ -101,19 +112,32 @@ function lazyBody(req: IncomingMessage, state: BodyState): ReadableStream<Uint8A
 }
 
 /**
- * Reads the rest of `req` and drops it: HTTP/2 counts what is read against its flow-control
- * windows, so the client can finish sending. Past `DISCARD_LIMIT` the session is closed instead.
+ * Reads the rest of a request's body and drops it. HTTP/2: what is read counts against the
+ * flow-control windows, so the client can finish sending. Past `DISCARD_LIMIT` bytes or
+ * `DISCARD_TIMEOUT_MS`, the stream is cancelled and the session sent a GOAWAY instead, which lets
+ * the client's other streams finish (destroying the session would cut them off).
  */
 function discardBody(req: IncomingMessage, state: BodyState) {
   if (state.discarding) return;
   state.discarding = true;
-  const stream = (req as IncomingMessage & { stream?: { session?: { destroy(): void } } }).stream;
+  req.on('error', () => {});
+  if (req.httpVersionMajor < 2) {
+    req.resume();
+    return;
+  }
+  const { stream } = req as unknown as Http2ServerRequest;
+  const giveUp = () => {
+    if (stream.closed) return;
+    stream.close(http2Constants.NGHTTP2_CANCEL);
+    stream.session?.close();
+  };
+  const timer = setTimeout(giveUp, DISCARD_TIMEOUT_MS).unref();
+  stream.once('close', () => clearTimeout(timer));
   let discarded = 0;
   req.on('data', (chunk: Buffer) => {
     discarded += chunk.length;
-    if (stream && discarded > DISCARD_LIMIT) stream.session?.destroy();
+    if (discarded > DISCARD_LIMIT) giveUp();
   });
-  req.on('error', () => {});
   req.resume();
 }
 
@@ -125,6 +149,7 @@ function discardBody(req: IncomingMessage, state: BodyState) {
  * RST_STREAM would end it, but a client that handed Node its whole body at once keeps it buffered
  * for the reset stream, and after a few its session refuses new ones (ENHANCE_YOUR_CALM, Node's
  * `maxSessionMemory`). So the rest is read and dropped, up to `DISCARD_LIMIT`.
+ * A request passed on to `next` is not touched: its body is the app's to read or leave.
  */
 function endUnreadBody(ctx: KoaContext, state: BodyState) {
   const req = ctx.req;

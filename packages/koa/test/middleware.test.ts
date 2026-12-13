@@ -36,6 +36,8 @@ let base = '';
 let close: () => Promise<unknown>;
 /** What the app's own route after the middleware saw: path and raw body. */
 let reachedApp: { path: string; body: string } | undefined;
+/** `reachedApp`, read through a call so TypeScript doesn't narrow it to its last assignment. */
+const seenByApp = () => reachedApp;
 /** Called with each finished request's path and status, as the outermost middleware sees them. */
 let onDone: ((path: string, status: number) => void) | undefined;
 /** Called with each request's path as it reaches the outermost middleware. */
@@ -330,6 +332,19 @@ describe('tskitMiddleware: routing', () => {
     expect((await markRead(['application/json', 'text/plain'])).status).toBe(200);
   });
 
+  it('passes a large body on a path core does not match to the app whole, and serves the connection after', async () => {
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    try {
+      const big = 'x'.repeat(4 * 1024 * 1024);
+      reachedApp = undefined;
+      const res = await rawCall('/tskit/%61pi/reports', { method: 'POST', headers: { 'content-type': 'application/json' }, body: big, agent });
+      expect([res.status, seenByApp()?.path, seenByApp()?.body.length]).toEqual([404, '/tskit/%61pi/reports', big.length]);
+      expect((await rawCall('/tskit/api/config', { agent })).status).toBe(200);
+    } finally {
+      agent.destroy();
+    }
+  });
+
   it('answers the next request on a keep-alive connection after refusing a large body', async () => {
     const agent = new Agent({ keepAlive: true, maxSockets: 1 });
     try {
@@ -457,9 +472,17 @@ describe('tskitMiddleware over HTTP/2', () => {
     const onWarning = (w: Error) => warnings.push(w);
     process.on('warning', onWarning);
     const web = new Koa();
+    const statuses = new Map<string, number>();
+    web.use(async (ctx, next) => {
+      await next();
+      statuses.set(ctx.path, ctx.status);
+    });
     web.use(tskitMiddleware(app.ts, { getUser: () => ({ id: 'u_h2' }) }));
-    web.use((ctx) => {
-      ctx.body = 'app';
+    // The app reads what tskit passes on, and says how much it got.
+    web.use(async (ctx) => {
+      let size = 0;
+      for await (const chunk of ctx.req) size += (chunk as Buffer).length;
+      ctx.body = size ? `app ${size}` : 'app';
     });
     const server = createHttp2Server(web.callback());
     await new Promise<void>((r) => server.listen(0, r));
@@ -509,6 +532,22 @@ describe('tskitMiddleware over HTTP/2', () => {
       // Refused unread (415, and a 405 on the bundle), the body is dropped too.
       expect(await h2({ ':method': 'POST', ':path': '/tskit/api/reports', 'content-type': 'text/plain' }, big)).toMatchObject({ status: 415, closed: true });
       expect(await h2({ ':method': 'POST', ':path': '/tskit/ui/elements.js' }, big)).toMatchObject({ status: 405, closed: true });
+      // Not tskit's in core's eyes (it matches the undecoded path): the body reaches the app whole.
+      expect(await h2({ ':method': 'POST', ':path': '/tskit/%61pi/reports', 'content-type': 'application/json' }, big)).toEqual({
+        status: 200,
+        body: `app ${big}`,
+        closed: true,
+      });
+      // A client that resets the stream mid-body: a 400, not a truncated body taken as complete
+      // (which the webhook would answer 401, its signature not matching).
+      const signedBig = actionBody({ effect: 'warn', item: { id: 'p_1', typeId: 'T_post' }, moderator: true, reason: 'x'.repeat(200_000) });
+      await new Promise<void>((resolve) => {
+        const stream = session.request({ ':method': 'POST', ':path': '/tskit/webhook', 'coop-signature': signBody(signedBig) });
+        stream.on('error', () => {});
+        stream.write(signedBig.slice(0, 100_000), () => setTimeout(() => stream.destroy(), 50));
+        stream.on('close', () => resolve());
+      });
+      await vi.waitFor(() => expect(statuses.get('/tskit/webhook')).toBe(400));
       // A client that hands Node the whole body at once keeps it buffered until it's sent: three
       // such streams reset (rather than read to the end) would make its session refuse new ones.
       for (let i = 0; i < 3; i++) {
