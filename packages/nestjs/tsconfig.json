@@ -1,0 +1,21 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    // Nest's decorators are TypeScript's legacy ones. Every injection names its token (`@Inject`), so
+    // nothing relies on `emitDecoratorMetadata`, which Vitest's transpiler doesn't emit.
+    "experimentalDecorators": true
+  },
+  "include": [
+    "src"
+  ],
+  "references": [
+    {
+      "path": "../core"
+    },
+    {
+      "path": "../ui"
+    }
+  ]
+}

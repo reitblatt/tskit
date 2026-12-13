@@ -4,7 +4,6 @@ import {
   type CallHandler,
   type ExceptionFilter,
   type ExecutionContext,
-  ForbiddenException,
   HttpException,
   Inject,
   Injectable,
@@ -14,6 +13,7 @@ import {
   PayloadTooLargeException,
 } from '@nestjs/common';
 import type { AccountView } from '@tskit/core';
+import { AccountSuspendedException } from '@tskit/nestjs';
 import type { Request, Response } from 'express';
 import { from, mergeMap } from 'rxjs';
 
@@ -107,7 +107,7 @@ export class PageExceptionFilter implements ExceptionFilter {
     if (e instanceof PayloadTooLargeException) return res.redirect(redirectTo('/', 'Images must be under 10 MB').url);
     if (e instanceof PageException) return send(e.getStatus(), e.title, e.body);
     if (e instanceof NotFoundException) return send(404, 'Not found', '<p>Not found.</p>');
-    if (e instanceof ForbiddenException) return send(403, 'Suspended', '<p>Your account is suspended.</p>');
+    if (e instanceof AccountSuspendedException) return send(403, 'Suspended', '<p>Your account is suspended.</p>');
     if (e instanceof HttpException) return res.status(e.getStatus()).type('text').send(e.message);
     this.logger.error(e);
     res.status(500).type('text').send('Internal error');

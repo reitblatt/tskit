@@ -25,6 +25,7 @@
     "@tskit-examples/shared": "workspace:*",
     "@tskit/core": "workspace:*",
     "@tskit/media": "workspace:*",
+    "@tskit/nestjs": "workspace:*",
     "@tskit/ui": "workspace:*",
     "bullmq": "^6.7.13",
     "express": "^5.3.0",

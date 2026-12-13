@@ -6,7 +6,7 @@ import express from 'express';
 import { Redis } from 'ioredis';
 
 import { AuthController } from './auth/auth.controller.js';
-import { ActiveUserGuard, SignedInGuard } from './auth/guards.js';
+import { SignedInGuard } from './auth/guards.js';
 import { SessionMiddleware } from './auth/session.js';
 import { DebugController } from './debug/debug.controller.js';
 import { Comment } from './entities/comment.entity.js';
@@ -48,7 +48,6 @@ class HealthController {
     PostsService,
     PageRenderer,
     SignedInGuard,
-    ActiveUserGuard,
     { provide: APP_INTERCEPTOR, useClass: PageInterceptor },
     { provide: APP_FILTER, useClass: PageExceptionFilter },
   ],
