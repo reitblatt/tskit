@@ -103,6 +103,9 @@ importers:
       '@tskit/media':
         specifier: workspace:*
         version: link:../../packages/media
+      '@tskit/sveltekit':
+        specifier: workspace:*
+        version: link:../../packages/sveltekit
       '@tskit/ui':
         specifier: workspace:*
         version: link:../../packages/ui
@@ -184,6 +187,28 @@ importers:
       '@tskit/core':
         specifier: workspace:*
         version: link:../core
+
+  packages/sveltekit:
+    dependencies:
+      '@tskit/core':
+        specifier: workspace:*
+        version: link:../core
+      '@tskit/ui':
+        specifier: workspace:*
+        version: link:../ui
+    devDependencies:
+      '@sveltejs/kit':
+        specifier: 3.5.2
+        version: 3.5.2(@opentelemetry/api@1.10.0)(@sveltejs/vite-plugin-svelte@7.3.3(svelte@5.60.2)(vite@8.4.1(@types/node@24.19.4)))(svelte@5.60.2)(typescript@6.0.3)(vite@8.4.1(@types/node@24.19.4))
+      '@sveltejs/vite-plugin-svelte':
+        specifier: 7.3.3
+        version: 7.3.3(svelte@5.60.2)(vite@8.4.1(@types/node@24.19.4))
+      svelte:
+        specifier: 5.60.2
+        version: 5.60.2
+      vite:
+        specifier: 8.4.1
+        version: 8.4.1(@types/node@24.19.4)
 
   packages/testing:
     dependencies:
