@@ -1,5 +1,6 @@
 // The app under test: tskitHandle in `sequence`, between a session hook and one that marks the
-// responses it sees. `globalThis.tskitTest` is the test's TrustSafety.
+// responses it sees. `globalThis.tskitTest` is the test's TrustSafety. `__TSKIT_BASE__` is
+// `{paths.base}/tskit`.
 import { sequence } from '@sveltejs/kit/hooks';
 import { tskitHandle } from '@tskit/sveltekit';
 
@@ -13,9 +14,11 @@ export const handle = sequence(
   async ({ event, resolve }) => {
     const id = event.request.headers.get('x-user');
     event.locals.user = id ? { id } : null;
+    // A hook that reads the body before tskitHandle does.
+    if (event.request.headers.has('x-read-body')) await event.request.text();
     return resolve(event);
   },
-  tskitHandle(ts, { getUser }),
+  tskitHandle(ts, { getUser, basePath: __TSKIT_BASE__ }),
   tskitHandle(ts, { getUser, basePath: '/mod/' }),
   async ({ event, resolve }) => {
     const res = await resolve(event);

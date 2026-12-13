@@ -4,13 +4,18 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { requireActive, tskitHandle } from '@tskit/sveltekit';
 
 import { actionBody, makeApp, signBody } from '../../core/test/harness.js';
-import { buildFixture, type Fixture } from './fixture.js';
+import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { join } from 'node:path';
 
-// test/fixture: a SvelteKit app whose `handle` is sequence(session, tskitHandle, tskitHandle with
-// basePath '/mod/', a hook that sets `x-after`), the session user from `x-user`.
+import { buildFixture, cache, type Fixture } from './fixture.js';
+
+// test/fixture: a SvelteKit app whose `handle` is sequence(session, tskitHandle at
+// `{paths.base}/tskit`, tskitHandle at '/mod/', a hook that sets `x-after`), the session user
+// from `x-user`. `based` is the same app with `paths.base` '/app'.
 const ORIGIN = 'http://app.test';
 const app = await makeApp();
 let fixture: Fixture;
+let based: Fixture;
 
 declare global {
   var tskitTest: typeof app.ts | undefined;
@@ -18,11 +23,13 @@ declare global {
 
 beforeAll(async () => {
   globalThis.tskitTest = app.ts;
-  fixture = await buildFixture();
+  // At once, in one checkout: builds don't share Vite's cache or its lock.
+  [fixture, based] = await Promise.all([buildFixture(), buildFixture({ base: '/app' })]);
 }, 120_000);
 afterAll(async () => {
   delete globalThis.tskitTest;
   await fixture?.close();
+  await based?.close();
   await app.ts.close();
 });
 
@@ -34,8 +41,8 @@ interface Call {
   raw?: string;
   headers?: Record<string, string>;
 }
-const call = (path: string, init: Call = {}) =>
-  fixture.respond(
+const call = (path: string, init: Call = {}, to = fixture) =>
+  to.respond(
     new Request(`${ORIGIN}${path}`, {
       method: init.method ?? (init.body !== undefined || init.raw !== undefined ? 'POST' : 'GET'),
       headers: { 'content-type': 'application/json', ...(init.user ? { 'x-user': init.user } : {}), ...init.headers },
@@ -96,6 +103,29 @@ describe('tskitHandle in a SvelteKit app', () => {
     const res = await call('/tskit/api/me', { user: 'throw' });
     expect([res.status, await res.json()]).toEqual([500, { error: 'Something went wrong' }]);
   });
+
+  it('500 saying so when a hook before it read the body', async () => {
+    const res = await call('/tskit/api/me/notifications/read', { user: 'u_read', body: {}, headers: { 'x-read-body': '1' } });
+    expect([res.status, await res.json()]).toEqual([500, { error: expect.stringContaining('request body already read') }]);
+  });
+
+  it('builds with a prerendered page: the getter is not called for it', async () => {
+    // The build's own process has no tskitTest: prerendering /static ran the hooks without tskit.
+    const html = await stat(join(fixture.outDir, 'kit/output/prerendered/pages/static.html'));
+    expect(html.isFile()).toBe(true);
+  });
+});
+
+describe('with paths.base', () => {
+  it('mounts at {base}/tskit, and uiScript points the elements there', async () => {
+    expect((await call('/app/tskit/api/config', {}, based)).status).toBe(200);
+    expect((await call('/app/tskit/api/me', { user: 'u_base' }, based)).status).toBe(200);
+    expect((await call('/tskit/api/config', {}, based)).status).toBe(404);
+    const page = await (await call('/app/ui', {}, based)).text();
+    expect(page).toContain('<meta name="tskit-base" content="/app/tskit">');
+    expect(page).toContain('src="/app/tskit/ui/elements.js"');
+    expect((await call('/app/tskit/ui/elements.js', {}, based)).status).toBe(200);
+  });
 });
 
 describe("SvelteKit's CSRF check, before any hook", () => {
@@ -124,14 +154,15 @@ describe('requireActive', () => {
     expect((await suspend('u_rep2')).status).toBe(200);
   });
 
-  it('403 for a suspended user in an endpoint; active and anonymous users pass', async () => {
+  it('403 for a suspended user and 401 without one in an endpoint; active users pass', async () => {
     expect((await call('/posts', { user: 'u_rep2', body: {} })).status).toBe(403);
+    expect((await call('/posts', { body: {} })).status).toBe(401);
     expect((await call('/posts', { user: 'u_rep', body: {} })).status).toBe(201);
-    expect((await call('/posts', { body: {} })).status).toBe(201);
   });
 
   it('403 for a suspended user in a load function and a form action', async () => {
     expect((await call('/act', { user: 'u_rep2' })).status).toBe(403);
+    expect((await call('/act')).status).toBe(401);
     const ok = await call('/act', { user: 'u_rep' });
     expect([ok.status, await ok.text()]).toEqual([200, expect.stringContaining('user u_rep form')]);
     const post = (user: string) => call('/act', { user, raw: 'a=1', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: ORIGIN, accept: 'text/html' } });
@@ -140,11 +171,15 @@ describe('requireActive', () => {
     expect([done.status, await done.text()]).toEqual([200, expect.stringContaining('form u_rep')]);
   });
 
-  it('returns the user', async () => {
+  it('returns the user; a missing one only with allowAnonymous', async () => {
     const user = { id: 'u_rep', name: 'A' };
     expect(await requireActive(app.ts, user)).toBe(user);
-    expect(await requireActive(app.ts, null)).toBeNull();
+    await expect(requireActive(app.ts, null)).rejects.toMatchObject({ status: 401 });
+    await expect(requireActive(app.ts, undefined)).rejects.toMatchObject({ status: 401 });
+    expect(await requireActive(app.ts, null, { allowAnonymous: true })).toBeNull();
+    expect(await requireActive(app.ts, user, { allowAnonymous: true })).toBe(user);
     await expect(requireActive(app.ts, { id: 'u_rep2' })).rejects.toMatchObject({ status: 403, body: { message: 'Your account is suspended.' } });
+    await expect(requireActive(app.ts, { id: 'u_rep2' }, { allowAnonymous: true })).rejects.toMatchObject({ status: 403 });
   });
 });
 
@@ -175,15 +210,41 @@ describe('tskitHandle options', () => {
     }
   });
 
-  it('throws on a request while the getter returns nothing', async () => {
-    const handle = tskitHandle(() => undefined as never, { getUser: () => null });
+  it('calls the getter only for webhook and API requests, and throws for those while it returns nothing', async () => {
+    let calls = 0;
+    const handle = tskitHandle(
+      () => {
+        calls++;
+        return undefined as never;
+      },
+      { getUser: () => null },
+    );
+    expect(await (await handle({ event: event('/other'), resolve })).text()).toBe('app');
+    expect(await (await handle({ event: event('/tskit/other'), resolve })).text()).toBe('app');
+    expect((await handle({ event: event('/tskit/ui/elements.js'), resolve })).status).toBe(200);
+    expect(calls).toBe(0);
     await expect(handle({ event: event('/tskit/api/config'), resolve })).rejects.toThrow(/getter returned nothing/);
+    await expect(handle({ event: event('/tskit/webhook/'), resolve })).rejects.toThrow(/getter returned nothing/);
+    expect(calls).toBe(2);
   });
 
   it('throws at creation for a basePath no request path can match', () => {
     for (const basePath of ['/a?b', '/a#b', '/a/../b', '/a\\b']) {
       expect(() => tskitHandle(app.ts, { getUser: () => null, basePath }), basePath).toThrow(/can't match a request path/);
       expect(() => tskitHandle(() => app.ts, { getUser: () => null, basePath }), basePath).toThrow(/can't match a request path/);
+    }
+  });
+});
+
+describe('buildFixture', () => {
+  it('kills a build past its timeout and removes its directory', async () => {
+    // Its own parent, so builds of other test runs in this checkout don't show up.
+    const parent = await mkdtemp(join(cache, 'timeout-'));
+    try {
+      await expect(buildFixture({ timeoutMs: 50, parent })).rejects.toMatchObject({ killed: true, signal: 'SIGKILL' });
+      expect(await readdir(parent)).toEqual([]);
+    } finally {
+      await rm(parent, { recursive: true, force: true });
     }
   });
 });

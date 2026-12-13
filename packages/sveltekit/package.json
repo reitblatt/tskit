@@ -22,12 +22,12 @@
     "@tskit/ui": "workspace:*"
   },
   "peerDependencies": {
-    "@sveltejs/kit": "^3.5.2"
+    "@sveltejs/kit": "^3.0.0"
   },
   "devDependencies": {
-    "@sveltejs/kit": "3.5.2",
-    "@sveltejs/vite-plugin-svelte": "7.3.3",
-    "svelte": "5.60.2",
-    "vite": "8.4.1"
+    "@sveltejs/kit": "^3.5.2",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "svelte": "^5.60.2",
+    "vite": "^8.4.1"
   }
 }
