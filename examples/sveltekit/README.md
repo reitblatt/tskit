@@ -41,14 +41,11 @@ on :4160 and a web-only second instance on :4161, with a fresh `tskit_sveltekit_
 | File | What |
 | --- | --- |
 | `tskit.config.js` | `appConfig('sveltekit')`: the Coop setup shared by all examples |
-| `src/hooks.server.js` | `init`: database, tables, `ts.storage.migrate()`, `ts.ready()` before the server listens; `ts.close()` on adapter-node's `sveltekit:shutdown`; the session user in `locals.user` |
+| `src/hooks.server.js` | `init`: database, tables, `ts.storage.migrate()`, `ts.ready()` before the server listens; `ts.close()` on adapter-node's `sveltekit:shutdown`; `handle`: the session user in `locals.user`, then `tskitHandle` (`@tskit/sveltekit`): the webhook with the raw body, the JSON API as `locals.user`, the `@tskit/ui` bundle |
 | `src/lib/server/trust-safety.js` | `drizzleExecutor` (tskit's `sqlStorage` on Drizzle, below); loaders, relations, `canReport` and effects; signed media URLs and `hmaMedia`; `syncToCoop`, the one place writes queue a sync (`ts.enqueueSync(ref, { tx })`) |
 | `src/lib/server/app.js` | starts the services: `createMediaSigner`, `makeTrustSafety` with the poller unless `RUN_WORKER=0` |
-| `src/lib/server/guards.js` | `requireActive`: `ts.isActive` → 403 |
+| `src/lib/server/guards.js` | `requireActive`: sign-in, then `@tskit/sveltekit`'s `requireActive` (suspended → 403) |
 | `src/routes/posts/+server.js` | the upload gate (`ts.media.check`) in `POST /posts` |
-| `src/routes/tskit/webhook/+server.js` | `ts.handleWebhook` with the raw body |
-| `src/routes/tskit/api/[...path]/+server.js` | `ts.http.handle` (JSON, 64 kB limit) for the `@tskit/ui` elements |
-| `src/routes/tskit/ui/[...file]/+server.js` | the `@tskit/ui` bundle from `uiDir` |
 | `src/routes/media/[file]/+server.js` | signed media for Coop, HMA and moderators |
 | `src/routes/**/*.svelte` | `@tskit/ui` helpers and elements in the pages (`{@html}`) |
 | `src/routes/_debug/items/[entity]/[id]/+server.js` | the E2E debug route |
@@ -79,8 +76,10 @@ and calls `ts.enqueueSync(ref, { tx })` with Drizzle's transaction object:
 - `csr = false` (root layout): the pages are server-rendered without client-side routing. The
   interactive parts are `@tskit/ui`'s Web Components; its HTML helpers are server-only (the package
   entry imports `node:url`), so the components can't run in the browser.
-- No body parsing to opt out of: endpoints read `request.arrayBuffer()` / `request.formData()`
-  themselves, so the webhook gets the raw bytes.
+- No body parsing to opt out of: endpoints read `request.formData()` themselves, and
+  `tskitHandle` gets `event.request` with the raw bytes.
+- SvelteKit's CSRF check runs before `handle`: form posts whose `Origin` isn't `ORIGIN` get its 403.
+  tskit's routes take JSON, which it lets through (`packages/README.md`, SvelteKit).
 - Tables come from `CREATE TABLE IF NOT EXISTS` at startup (`src/lib/server/db/schema.js`, next to
   the Drizzle schema). `drizzle-kit` isn't used: it would add esbuild (an install script) and a
   deprecated loader to the workspace.

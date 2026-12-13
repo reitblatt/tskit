@@ -103,6 +103,9 @@ importers:
       '@tskit/media':
         specifier: workspace:*
         version: link:../../packages/media
+      '@tskit/sveltekit':
+        specifier: workspace:*
+        version: link:../../packages/sveltekit
       '@tskit/ui':
         specifier: workspace:*
         version: link:../../packages/ui
