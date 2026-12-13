@@ -162,10 +162,12 @@ export const handle = async ({ event, resolve }) => (await tskit(event.request, 
 
 ### Nuxt and Nitro
 
-`@tskit/nuxt` wraps `createFetchHandler` and `createUiServer` in an h3 event handler. On Node it
-builds the `Request` from the Node request with `Readable.toWeb`, so bodies stream with
-backpressure; on Nitro's other presets it uses the runtime's own `Request` body. It returns
-`undefined` for paths that aren't tskit's without reading their bodies:
+`@tskit/nuxt` wraps `createFetchHandler` and `createUiServer` in an h3 event handler. On Nitro's
+Node presets it builds the `Request` from the Node request with `Readable.toWeb`, so bodies stream
+with backpressure. Nitro 2's other presets (Deno, Bun, edge and serverless runtimes) call the app
+with a mock Node request (node-mock-http) carrying the runtime's body, already received as bytes or
+a stream; it reads that body. It returns `undefined` for paths that aren't tskit's without reading
+their bodies:
 
 ```ts
 // server/routes/tskit/[...path].ts
@@ -182,13 +184,26 @@ import { requireActive } from '@tskit/nuxt';
 export const activeOnly = requireActive(() => useTrustSafety(), { getUser: (event) => currentUser(event) });
 ```
 
-`requireActive` throws h3's 403 `Your account is suspended.` for suspended users, or the error
-`onBlocked(event)` returns, so the request stops in each of those uses and as server middleware
-(with `except` paths, matched against `event.path` as `@tskit/express` matches `req.path`).
+`requireActive` throws h3's 403 `Your account is suspended.` for suspended users, so the request
+stops in each of those uses and as server middleware. `onBlocked(event)` returns another h3 error
+to throw instead; to redirect, set the header and return a 3xx:
 
-Put `tskitHandler` before anything that reads the request body. A body h3's `readRawBody` or
-`readBody` already read is reused byte for byte; one read any other way is a 500. As server
-middleware it answers its paths and lets every other request through.
+```ts
+requireActive(() => useTrustSafety(), {
+  getUser: (event) => currentUser(event),
+  except: ['/account'],
+  onBlocked: (event) => (setResponseHeader(event, 'location', '/account'), createError({ statusCode: 303 })),
+});
+```
+
+`tskitHandler`'s `basePath` is the full path as the browser sends it, wherever the handler's app is
+mounted (under h3's `app.use('/prefix', …)`, `/prefix/tskit`). `except` paths match h3's
+`event.path`: decoded, and relative to that mount, as `@tskit/express`'s match `req.path`.
+
+Put `tskitHandler` before anything that reads the request body. On Node, a body h3's `readRawBody`
+or `readBody` already read is reused byte for byte, as is a `Buffer` a parser kept as `rawBody`;
+one read any other way is a 500. As server middleware it answers its paths and lets every other
+request through.
 
 ## 3. Tables
 
