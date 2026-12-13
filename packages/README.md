@@ -10,6 +10,7 @@ of what follows.
 | `@tskit/core` | `defineConfig`, `createTrustSafety`: item sync, reports/appeals, webhooks, ledger, notifications, migrations; `createFetchHandler` (webhook + JSON API on `Request`/`Response`) |
 | `@tskit/kysely` | `kyselyStorage(db)` for Postgres and SQLite, `nodeSqlite` (`node:sqlite` for Kysely) |
 | `@tskit/express` | `tskitRouter` (webhook + JSON API + UI bundle), `requireActive` |
+| `@tskit/nestjs` | `TskitModule.forRoot`/`forRootAsync` (webhook + JSON API + UI bundle on Nest's Express platform), `RequireActiveGuard` |
 | `@tskit/ui` | Web Components (`<ts-report-button>`, `<ts-my-reports>`, `<ts-notifications>`, `<ts-appeal-form>`, …) and SSR helpers (`@tskit/ui/html`, no Node APIs); `createUiServer`/`serveUi` (`@tskit/ui/serve`) and `uiDir` serve the bundle |
 | `@tskit/media` | HMA upload gate, add-to-bank, signed media URLs |
 | `@tskit/cli` | `tskit sync`, `tskit doctor`, `tskit migrations sql`, `tskit migrate`, `tskit webhooks list/replay` |
@@ -120,6 +121,38 @@ Notices to users go to tskit's inbox (`<ts-notifications>`) by default. To send 
 pass `notify: async (notice, { tx }) => …`: it runs in the decision's transaction, so a row
 written through `tx` commits with the decision.
 
+### NestJS
+
+`@tskit/nestjs` declares the same routes as `tskitRouter`, as a global module (Nest's Express
+platform):
+
+```ts
+import { Module } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { TskitModule } from '@tskit/nestjs';
+
+@Module({
+  imports: [
+    // Or TskitModule.forRoot({ trustSafety: ts, getUser }) with an instance you already have.
+    TskitModule.forRootAsync({
+      inject: [TRUST_SAFETY], // your provider of the createTrustSafety instance
+      useFactory: (ts) => ({ trustSafety: ts, getUser: (req) => req.user && { id: req.user.id } }),
+    }),
+  ],
+})
+export class AppModule {}
+
+// The webhook needs its raw body: turn Nest's parsers off (and add yours to your routes), or
+// keep them with `rawBody: true` (they then read JSON bodies first, at their own limit).
+const app = await NestFactory.create(AppModule, { bodyParser: false });
+```
+
+- `@UseGuards(RequireActiveGuard)` blocks suspended users (`ts.isActive`) with
+  `AccountSuspendedException`, a 403. App-wide (`{ provide: APP_GUARD, useClass: RequireActiveGuard }`),
+  mark the routes suspended users keep with `@AllowSuspended()`.
+- `basePath` (an option of both, default `/tskit`) is below Nest's global prefix, if any. Paths match
+  case-sensitively: one in another case is Nest's 404.
+
 ### Frameworks on `Request`/`Response`
 
 Hono, Next.js route handlers, SvelteKit, React Router and Nitro/Nuxt get the same routes from
@@ -146,9 +179,9 @@ export const handle = async ({ event, resolve }) => (await tskit(event.request, 
   it is a 415: a cross-site page can send that header only after a CORS preflight, so a form, a
   no-cors `fetch` or `navigator.sendBeacon` can't change a signed-in user's state. Adapters pass
   the header to `ts.http.handle` as `contentType` and core enforces the rule;
-  `createFetchHandler` and Express's `tskitRouter` check it with `refuseContentType` before
-  reading the body.
-- `createFetchHandler`, `createUiServer` and `tskitRouter` take the same `basePath` (default
+  `createFetchHandler`, Express's `tskitRouter` and `TskitModule` check it with
+  `refuseContentType` before reading the body.
+- `createFetchHandler`, `createUiServer`, `tskitRouter` and `TskitModule` take the same `basePath` (default
   `/tskit`), normalized alike, and throw at creation for one no request path can match.
   `serveUi(request, { basePath })` is the one-call form of `createUiServer`.
 - `createUiServer` carries the bundle in its own module, so it works where a bundler (Next.js, Vite,

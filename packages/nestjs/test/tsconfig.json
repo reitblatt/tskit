@@ -1,0 +1,17 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "lib": ["ES2023", "DOM"],
+    "composite": false,
+    "declaration": false,
+    "declarationMap": false,
+    "tsBuildInfoFile": null,
+    "rootDir": "../..",
+    "paths": {
+      "@tskit/nestjs": ["../src/index.ts"]
+    }
+  },
+  "include": ["."],
+  "references": []
+}
