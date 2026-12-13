@@ -14,7 +14,10 @@ import { openDb } from '../../database/db';
 import { userContext } from '../context';
 import { makeTrustSafety, type Media } from './trust-safety';
 
-/** Where tskit is served. app/routes.ts and root.tsx's `tskit-base` meta and script spell it too. */
+/**
+ * Where tskit is served. app/routes.ts, root.tsx's `tskit-base` meta and script, and the webhook URL
+ * from the shared examples/shared/tskit-config.js (registered with Coop by `tskit sync`) spell it too.
+ */
 const TSKIT_BASE = '/tskit';
 
 /** `root`: the example's directory (tskit.config.js, .tskit/state.json, drizzle/). */
