@@ -125,7 +125,8 @@ app.use(async (ctx, next) => {
 });
 
 // The session user, and their account state (suspension, unread notices) read at most once per
-// request: a page renders the banner, the badge and the forms from the same read.
+// request for the page: it renders the banner, the badge and the forms from the same read.
+// requireActive, on the routes suspended users can't use, checks suspension with a read of its own.
 app.use(async (ctx, next) => {
   const id = ctx.cookies.get('sid', { signed: true });
   ctx.state.user = id ? await db('users').where({ id }).first() : undefined;
