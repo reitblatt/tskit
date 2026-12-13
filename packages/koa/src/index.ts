@@ -48,13 +48,16 @@ interface BodyState {
   started: boolean;
 }
 
+/** The request says it has a body: chunked, or a nonzero length. A GET without one ends unread too. */
+const declaresBody = (req: IncomingMessage) => req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) > 0;
+
 function lazyBody(req: IncomingMessage, state: BodyState): ReadableStream<Uint8Array> {
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   return new ReadableStream<Uint8Array>(
     {
       async pull(controller) {
         if (!reader) {
-          if (req.readableDidRead) {
+          if (req.readableDidRead || (req.readableEnded && declaresBody(req))) {
             state.alreadyRead = true;
             throw new BodyAlreadyRead();
           }
@@ -73,11 +76,13 @@ function lazyBody(req: IncomingMessage, state: BodyState): ReadableStream<Uint8A
 
 /**
  * The request's headers as Node parsed them (`req.headers`): a repeated header Node keeps once,
- * such as `content-type`, has its first value, as Express and Koa's own `ctx.get` see it.
+ * such as `content-type`, has its first value, as Express and Koa's own `ctx.get` see it. HTTP/2's
+ * pseudo-headers (`:path`, `:method`) aren't headers to Fetch, which refuses their names.
  */
 function headersOf(req: IncomingMessage): Headers {
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers)) {
+    if (name.startsWith(':')) continue;
     if (Array.isArray(value)) for (const v of value) headers.append(name, v);
     else if (value !== undefined) headers.set(name, value);
   }
@@ -103,14 +108,17 @@ function toRequest(ctx: KoaContext, method: string, state: BodyState = { already
  * middleware further up (logging, compression) sees it as any other Koa response.
  */
 export async function respond(ctx: KoaContext, response: Response): Promise<void> {
+  // Koa turns a null body into a 204 (or the text `null` when typed JSON), so it is set first, and
+  // the status after; Koa then sends no body, Content-Type or Content-Length for it.
+  const body = response.body ? Buffer.from(await response.arrayBuffer()) : null;
+  if (!body) ctx.body = null;
   ctx.status = response.status;
   response.headers.forEach((value, name) => {
     if (name !== 'set-cookie') ctx.set(name, value);
   });
   const cookies = response.headers.getSetCookie();
   if (cookies.length) ctx.set('set-cookie', cookies);
-  // A null body (304, HEAD) also drops Content-Type and Content-Length, as Koa does for one.
-  ctx.body = response.body ? Buffer.from(await response.arrayBuffer()) : null;
+  if (body) ctx.body = body;
 }
 
 /** Methods `new Request()` refuses (Fetch's forbidden methods). */
@@ -161,8 +169,8 @@ export function tskitMiddleware<Ctx extends KoaContext = KoaContext>(ts: AnyTrus
     if (state.alreadyRead) return jsonError(ctx, 500, 'request body already read: mount tskitMiddleware before any body parser');
     // A body the handler stopped reading partway (past a limit) stays paused in the stream
     // Readable.toWeb holds, so Node can't discard it to reuse the connection: close it instead.
-    // A body never read at all Node discards itself.
-    if (state.started && !ctx.req.readableEnded) ctx.set('connection', 'close');
+    // A body never read at all Node discards itself. (HTTP/2 ends just the stream, and refuses the header.)
+    if (state.started && !ctx.req.readableEnded && ctx.req.httpVersionMajor < 2) ctx.set('connection', 'close');
     return response ? respond(ctx, response) : next();
   };
 }

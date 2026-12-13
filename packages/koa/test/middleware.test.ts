@@ -1,4 +1,5 @@
 import { Agent, request as httpRequest, type Server } from 'node:http';
+import { connect as http2Connect, createServer as createHttp2Server } from 'node:http2';
 import type { AddressInfo } from 'node:net';
 
 import Koa from 'koa';
@@ -35,10 +36,13 @@ let close: () => Promise<unknown>;
 let reachedApp: { path: string; body: string } | undefined;
 /** Called with each finished request's path and status, as the outermost middleware sees them. */
 let onDone: ((path: string, status: number) => void) | undefined;
+/** Called with each request's path as it reaches the outermost middleware. */
+let onStart: ((path: string) => void) | undefined;
 
 beforeAll(async () => {
   const web = new Koa();
   web.use(async (ctx, next) => {
+    onStart?.(ctx.path);
     await next();
     onDone?.(ctx.path, ctx.status);
   });
@@ -135,6 +139,13 @@ describe('tskitMiddleware: webhook', () => {
         const res = await fetch(`${s.url}${path}`, { method: 'POST', body: '{}', headers: { 'content-type': 'application/json' } });
         expect([res.status, await res.json()], path).toEqual([500, { error: 'request body already read: mount tskitMiddleware before any body parser' }]);
       }
+      // An empty chunked body the parser read to its end is read too.
+      const empty = await rawRequest(s.url, '/tskit/webhook', { method: 'POST', headers: { 'transfer-encoding': 'chunked' }, body: '' });
+      expect([empty.status, JSON.parse(empty.body)]).toEqual([500, { error: 'request body already read: mount tskitMiddleware before any body parser' }]);
+      // Requests without a body end unread, and aren't refused for it.
+      expect((await fetch(`${s.url}/tskit/api/config`)).status).toBe(200);
+      const noBody = await rawRequest(s.url, '/tskit/webhook', { method: 'POST', headers: { 'content-length': '0' } });
+      expect(noBody.status).toBe(401);
       // A path that isn't tskit's goes to the app, read or not.
       const { hostname, port } = new URL(s.url);
       const status = await new Promise<number | undefined>((resolve, reject) => {
@@ -346,14 +357,16 @@ describe('tskitMiddleware: routing', () => {
       const { hostname, port } = new URL(base);
       const req = httpRequest({ hostname, port, path: '/tskit/webhook', method: 'POST', headers: { 'content-length': '1000' } });
       req.on('error', () => {});
+      // Gone once the server has the request, so the handler is reading when the body breaks off.
+      onStart = (path) => path === '/tskit/webhook' && setImmediate(() => req.destroy());
       req.write('x'.repeat(10));
-      setTimeout(() => req.destroy(), 50);
       expect(await done).toBe(400);
       // Koa itself logs the aborted response (its default 'error' listener); tskit logs nothing.
       expect(log.mock.calls.filter(([first]) => String(first).startsWith('[tskit'))).toEqual([]);
       expect((await call('/tskit/api/config')).status).toBe(200);
     } finally {
       onDone = undefined;
+      onStart = undefined;
       log.mockRestore();
     }
   });
@@ -402,6 +415,66 @@ describe('respond', () => {
       ]);
     } finally {
       await s.close();
+    }
+  });
+});
+
+describe('respond: bodiless responses', () => {
+  it('keeps the status of a response without a body, and sends no body or Content-Type for it', async () => {
+    const web = new Koa();
+    web.use((ctx) => {
+      const status = Number(ctx.query.status);
+      const headers: Record<string, string> = status === 302 ? { location: '/next' } : { 'content-type': 'application/json' };
+      return respond(ctx, new Response(null, { status, headers }));
+    });
+    const s = await listen(web);
+    try {
+      for (const status of [200, 201, 204, 302, 304]) {
+        const res = await rawRequest(s.url, `/?status=${status}`);
+        expect([res.status, res.body, res.headers['content-type']], String(status)).toEqual([status, '', undefined]);
+        if (status === 302) expect(res.headers.location).toBe('/next');
+      }
+    } finally {
+      await s.close();
+    }
+  });
+});
+
+describe('tskitMiddleware over HTTP/2', () => {
+  it('serves the API and webhook, and passes other requests on', async () => {
+    const web = new Koa();
+    web.use(tskitMiddleware(app.ts, { getUser: () => ({ id: 'u_h2' }) }));
+    web.use((ctx) => {
+      ctx.body = 'app';
+    });
+    const server = createHttp2Server(web.callback());
+    await new Promise<void>((r) => server.listen(0, r));
+    const session = http2Connect(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+    const h2 = (headers: Record<string, string>, body?: string) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = session.request(headers);
+        let status = 0;
+        let text = '';
+        req.setEncoding('utf8');
+        req.on('response', (h) => (status = Number(h[':status'])));
+        req.on('data', (c) => (text += c));
+        req.on('end', () => resolve({ status, body: text }));
+        req.on('error', reject);
+        req.end(body);
+      });
+    try {
+      expect(await h2({ ':path': '/tskit/api/me' })).toMatchObject({ status: 200 });
+      const signed = actionBody({ effect: 'warn', item: { id: 'p_1', typeId: 'T_post' }, moderator: true, reason: 'h2' });
+      const hook = await h2({ ':method': 'POST', ':path': '/tskit/webhook', 'coop-signature': signBody(signed) }, signed);
+      expect([hook.status, JSON.parse(hook.body)]).toMatchObject([200, { ok: true }]);
+      expect((await h2({ ':method': 'POST', ':path': '/tskit/api/reports', 'content-type': 'application/json' }, '{"a":')).status).toBe(400);
+      expect(await h2({ ':path': '/other' })).toEqual({ status: 200, body: 'app' });
+      const big = await h2({ ':method': 'POST', ':path': '/tskit/webhook' }, 'x'.repeat(1024 * 1024 + 1));
+      expect(big.status).toBe(413);
+      expect((await h2({ ':path': '/tskit/api/config' })).status).toBe(200);
+    } finally {
+      session.close();
+      await new Promise((r) => server.close(r));
     }
   });
 });
