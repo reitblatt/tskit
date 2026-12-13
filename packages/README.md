@@ -10,6 +10,7 @@ of what follows.
 | `@tskit/core` | `defineConfig`, `createTrustSafety`: item sync, reports/appeals, webhooks, ledger, notifications, migrations; `createFetchHandler` (webhook + JSON API on `Request`/`Response`) |
 | `@tskit/kysely` | `kyselyStorage(db)` for Postgres and SQLite, `nodeSqlite` (`node:sqlite` for Kysely) |
 | `@tskit/express` | `tskitRouter` (webhook + JSON API + UI bundle), `requireActive` |
+| `@tskit/adonisjs` | `tskitRoutes` (webhook + JSON API + UI bundle), `requireActive`, a bodyparser middleware that skips tskit's routes |
 | `@tskit/ui` | Web Components (`<ts-report-button>`, `<ts-my-reports>`, `<ts-notifications>`, `<ts-appeal-form>`, …) and SSR helpers (`@tskit/ui/html`, no Node APIs); `createUiServer`/`serveUi` (`@tskit/ui/serve`) and `uiDir` serve the bundle |
 | `@tskit/media` | HMA upload gate, add-to-bank, signed media URLs |
 | `@tskit/cli` | `tskit sync`, `tskit doctor`, `tskit migrations sql`, `tskit migrate`, `tskit webhooks list/replay` |
@@ -148,15 +149,43 @@ export const handle = async ({ event, resolve }) => (await tskit(event.request, 
   the header to `ts.http.handle` as `contentType` and core enforces the rule;
   `createFetchHandler` and Express's `tskitRouter` check it with `refuseContentType` before
   reading the body.
-- `createFetchHandler`, `createUiServer` and `tskitRouter` take the same `basePath` (default
-  `/tskit`), normalized alike, and throw at creation for one no request path can match.
-  `serveUi(request, { basePath })` is the one-call form of `createUiServer`.
+- `createFetchHandler`, `createUiServer`, `tskitRouter` and AdonisJS's `tskitRoutes` take the same
+  `basePath` (default `/tskit`), normalized alike, and throw at creation for one no request path
+  can match. `serveUi(request, { basePath })` is the one-call form of `createUiServer`.
 - `createUiServer` carries the bundle in its own module, so it works where a bundler (Next.js, Vite,
   Nitro) moves the package, without `serverExternalPackages` or `ssr.external`. `uiDir` (a directory
   found next to the module) is for static file servers such as `express.static`, in unbundled code.
 - Pages, including browser code, import the HTML helpers from `@tskit/ui/html`.
 - Hooks and `{ tx }` are typed by your storage's transaction type: with `kyselyStorage(db)`, `tx`
   is a `Kysely<DB>`.
+
+### AdonisJS
+
+`@tskit/adonisjs` registers the same routes on Adonis's router, on `createFetchHandler` and
+`createUiServer`. They read their own bodies, so swap Adonis's bodyparser for the package's, which
+skips them:
+
+```ts
+// start/kernel.ts
+router.use([
+  () => import('@tskit/adonisjs/bodyparser_middleware'), // in place of '@adonisjs/core/bodyparser_middleware'
+  () => import('@adonisjs/session/session_middleware'),
+  () => import('@adonisjs/auth/initialize_auth_middleware'),
+  /* … */
+])
+
+// start/routes.ts
+import { requireActive, tskitRoutes } from '@tskit/adonisjs'
+
+const getUser = ({ auth }: HttpContext) => auth.user && { id: auth.user.id }
+tskitRoutes(router, ts, { getUser }) // a RouteGroup: chain .use(), .as()
+router.post('/posts', [PostsController, 'store']).use([middleware.auth(), requireActive(ts, { getUser })])
+```
+
+`requireActive`'s `onBlocked(ctx)` answers suspended users (default: a 403 in text); what it
+returns is the body, as a route handler's is, with status 403 unless it sets one. The bodyparser
+middleware needs the matched route, so it goes in `router.use`, not `server.use`; if something
+else reads a tskit route's body first, the route answers 500.
 
 ## 3. Tables
 

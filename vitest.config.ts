@@ -11,6 +11,8 @@ export default defineConfig({
       pkg('@tskit/core', src('core')),
       pkg('@tskit/media', src('media')),
       pkg('@tskit/express', src('express')),
+      pkg('@tskit/adonisjs', src('adonisjs')),
+      pkg('@tskit/adonisjs/bodyparser_middleware', src('adonisjs', 'bodyparser_middleware')),
       pkg('@tskit/ui', src('ui')),
       pkg('@tskit/ui/html', src('ui', 'html')),
       // Built (vitest.setup.ts builds it): it imports dist/bundle.js, which the build writes after tsc.

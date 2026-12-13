@@ -43,9 +43,10 @@ example's Coop review queues and adds to its org's history and HMA banks.
 | `app/services/lucid_storage.ts` | `sqlStorage` over Lucid: raw queries, Lucid transactions as tskit's `{ tx }` |
 | `app/jobs/sync_to_coop.ts` | the `SyncToCoop` job (`ts.syncItem`) and `syncToCoop(trx, ref)`, the one place writes queue a sync, in their Lucid transaction |
 | `providers/trust_safety_provider.ts` | the `tskit` container binding; `ts.ready()`, tskit's poller and the queue worker in the web process; shutdown |
-| `app/controllers/tskit_controller.ts` | `/tskit/webhook` (the request stream's bytes), `/tskit/api/*` (`ts.http.handle`), `/tskit/ui/*` (`uiDir`), `/media/:file` |
+| `start/routes.ts` | `tskitRoutes` (`@tskit/adonisjs`): `/tskit/webhook`, `/tskit/api/*`, `/tskit/ui/*`; the suspension gate (`requireActive`, with the `Suspended` page) |
+| `start/kernel.ts` | `@tskit/adonisjs/bodyparser_middleware`: Adonis's bodyparser on every route but tskit's |
+| `app/controllers/media_controller.ts` | `/media/:file`, the signed media URLs |
 | `app/controllers/posts_controller.ts` | the upload gate (`ts.media.check`) in `store` |
-| `app/middleware/active_middleware.ts` | the suspension gate (`me.active`, from the request's one `ts.me` read: `currentMe` in `app/services/trust_safety.ts`) |
 | `start/view.ts`, `resources/views/` | `@tskit/ui` helpers and elements in the Edge templates |
 | `database/migrations/` | the app's tables, the queue's (`KnexQueueSchemaService`) and tskit's (`database/tskit/*.sql` from `tskit migrations sql`) |
 
@@ -58,11 +59,11 @@ example's Coop review queues and adds to its org's history and HMA banks.
 - **Worker**: Adonis runs workers with `node ace queue:work`. The E2E suite starts one command per
   instance, so the web process starts the worker itself (the provider), unless `RUN_WORKER=0`.
   tskit's poller (reports, appeals) runs in the same process.
-- **Bodies**: `app/middleware/body_parser_middleware.ts` runs Adonis's bodyparser on every route
-  but `/tskit/webhook`, which reads the request's bytes itself (up to 1 MB) for Coop's signature.
-  `/tskit/api` takes JSON only and checks its 64 kB limit itself. Multipart isn't processed
-  automatically: `POST /posts` reads its form after the auth and suspension checks, the image into
-  memory (no temp files), and the multipart `limit` aborts larger uploads.
+- **Bodies**: `@tskit/adonisjs/bodyparser_middleware` runs Adonis's bodyparser on every route
+  but tskit's, which read their own bodies: the webhook's exact bytes (up to 1 MB) for Coop's
+  signature, the API's JSON (up to 64 kB). Multipart isn't processed automatically: `POST /posts`
+  reads its form after the auth and suspension checks, the image into memory (no temp files), and
+  the multipart `limit` aborts larger uploads.
 - **Models** extend the schema classes `migration:run` generates in `database/schema.ts` (the
   queue's and tskit's tables are excluded in `config/database.ts`).
 - **Sessions**: `@adonisjs/session` cookie store, encrypted with `SESSION_SECRET`, so instances

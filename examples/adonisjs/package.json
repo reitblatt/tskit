@@ -35,6 +35,7 @@
     "@adonisjs/queue": "^0.7.0",
     "@adonisjs/session": "^8.4.0",
     "@tskit-examples/shared": "workspace:*",
+    "@tskit/adonisjs": "workspace:*",
     "@tskit/core": "workspace:*",
     "@tskit/media": "workspace:*",
     "@tskit/ui": "workspace:*",
