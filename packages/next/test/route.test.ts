@@ -101,11 +101,14 @@ describe('createRouteHandlers', () => {
     expect(await (await call('/tskit/other')).json()).toEqual({ error: 'Not found' });
   });
 
-  it('answers HEAD from GET, as Next.js does without a HEAD export: headers, no body', async () => {
+  it('answers HEAD through GET, as Next.js calls it without a HEAD export: the bundle, not the API', async () => {
     const res = await routes.GET(new Request(`${ORIGIN}/tskit/ui/elements.js`, { method: 'HEAD' }), context('/tskit/ui/elements.js'));
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toMatch(/javascript/);
     expect(res.body).toBeNull();
+    // ts.http routes the API for GET only.
+    const api = await routes.GET(new Request(`${ORIGIN}/tskit/api/me`, { method: 'HEAD', headers: { 'x-user': 'u_rep' } }), context('/tskit/api/me'));
+    expect(api.status).toBe(404);
   });
 
   it('mounts under basePath', async () => {
@@ -210,6 +213,7 @@ describe('the built package under plain Node', () => {
     const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script], {
       cwd: fileURLToPath(new URL('..', import.meta.url)),
       env: { ...process.env, __NEXT_EXPERIMENTAL_AUTH_INTERRUPTS: 'true' },
+      timeout: 20_000,
     });
     expect(JSON.parse(stdout)).toEqual({ ui: 200, digest: 'NEXT_HTTP_ERROR_FALLBACK;403' });
   });

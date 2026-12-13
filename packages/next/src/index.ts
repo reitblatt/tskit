@@ -50,7 +50,9 @@ const resolve = <TS extends AnyTrustSafety>(ts: TrustSafetySource<TS>): MaybePro
  *   {basePath}/api/*          JSON API for the UI components (`ts.http`), as `createFetchHandler`
  *   GET  {basePath}/ui/*      the Web Components bundle (`createUiServer`)
  *
- * Anything else under `basePath` is a JSON 404. Next.js answers HEAD from GET, and OPTIONS itself.
+ * Anything else under `basePath` is a JSON 404. Without a HEAD export Next.js calls GET for HEAD:
+ * that serves the bundle's headers, but `ts.http` routes only GET for the API, so HEAD there is a
+ * 404. OPTIONS is left to Next.js.
  * The bundle is served without resolving `ts`; a getter that throws answers a JSON 500, logged.
  */
 export function createRouteHandlers(ts: TrustSafetySource, opts: RouteHandlersOptions): RouteHandlers {
@@ -86,10 +88,16 @@ let navigation: Promise<{ forbidden: () => never }> | undefined;
  * for a route handler it pulls in client-only modules.
  */
 function nextNavigation() {
-  navigation ??= import('next/navigation').catch((e: { code?: unknown }) => {
-    if (e?.code !== 'ERR_MODULE_NOT_FOUND') throw e;
-    return import(/* webpackIgnore: true */ /* turbopackIgnore: true */ 'next/navigation.js');
-  });
+  navigation ??= import('next/navigation')
+    .catch((e: { code?: unknown }) => {
+      if (e?.code !== 'ERR_MODULE_NOT_FOUND') throw e;
+      return import(/* webpackIgnore: true */ /* turbopackIgnore: true */ 'next/navigation.js');
+    })
+    .catch((e: unknown) => {
+      // Not cached: the next call tries again.
+      navigation = undefined;
+      throw e;
+    });
   return navigation;
 }
 
