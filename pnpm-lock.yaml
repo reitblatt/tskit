@@ -187,6 +187,19 @@ importers:
         specifier: workspace:*
         version: link:../core
 
+  packages/nuxt:
+    dependencies:
+      '@tskit/core':
+        specifier: workspace:*
+        version: link:../core
+      '@tskit/ui':
+        specifier: workspace:*
+        version: link:../ui
+    devDependencies:
+      h3:
+        specifier: 1.15.11
+        version: 1.15.11
+
   packages/testing:
     dependencies:
       '@tskit/core':

@@ -10,6 +10,7 @@ of what follows.
 | `@tskit/core` | `defineConfig`, `createTrustSafety`: item sync, reports/appeals, webhooks, ledger, notifications, migrations; `createFetchHandler` (webhook + JSON API on `Request`/`Response`) |
 | `@tskit/kysely` | `kyselyStorage(db)` for Postgres and SQLite, `nodeSqlite` (`node:sqlite` for Kysely) |
 | `@tskit/express` | `tskitRouter` (webhook + JSON API + UI bundle), `requireActive` |
+| `@tskit/nuxt` | `tskitHandler` (webhook + JSON API + UI bundle as an h3 event handler, for Nuxt and Nitro), `requireActive` |
 | `@tskit/ui` | Web Components (`<ts-report-button>`, `<ts-my-reports>`, `<ts-notifications>`, `<ts-appeal-form>`, …) and SSR helpers (`@tskit/ui/html`, no Node APIs); `createUiServer`/`serveUi` (`@tskit/ui/serve`) and `uiDir` serve the bundle |
 | `@tskit/media` | HMA upload gate, add-to-bank, signed media URLs |
 | `@tskit/cli` | `tskit sync`, `tskit doctor`, `tskit migrations sql`, `tskit migrate`, `tskit webhooks list/replay` |
@@ -122,15 +123,16 @@ written through `tx` commits with the decision.
 
 ### Frameworks on `Request`/`Response`
 
-Hono, Next.js route handlers, SvelteKit, React Router and Nitro/Nuxt get the same routes from
-`createFetchHandler` and `createUiServer`. Each resolves to `null` for paths that aren't tskit's:
+Hono, Next.js route handlers, SvelteKit, React Router and Nitro/Nuxt (through `@tskit/nuxt`, below)
+get the same routes from `createFetchHandler` and `createUiServer`. Each resolves to `null` for
+paths that aren't tskit's:
 
 ```js
 import { createFetchHandler } from '@tskit/core';
 import { createUiServer } from '@tskit/ui/serve';
 
 // SvelteKit, for example. getUser's second argument is the handler's: whatever holds the session
-// (SvelteKit's `event`, Hono's `c`, React Router's `context`, Nuxt's `event`).
+// (SvelteKit's `event`, Hono's `c`, React Router's `context`).
 const tskit = createFetchHandler(ts, { getUser: (request, event) => event.locals.user && { id: event.locals.user.id } });
 const ui = createUiServer(); // the same `basePath` option as createFetchHandler's, if any
 
@@ -141,15 +143,15 @@ export const handle = async ({ event, resolve }) => (await tskit(event.request, 
   (the default) or UTF-16, labelled `utf-*` as `express.json()` requires, at most 64 kB, or no
   body. Both are counted as the body streams, and past the limit the handler stops reading and
   answers 413. Pass a `Request` whose body stream applies backpressure: h3's `toWebRequest` queues
-  the whole body as it arrives (build one from `Readable.toWeb(req)`).
+  the whole body as it arrives (build one from `Readable.toWeb(req)`, as `@tskit/nuxt` does).
 - Every API request but GET and HEAD must carry `Content-Type: application/json`, body or not, or
   it is a 415: a cross-site page can send that header only after a CORS preflight, so a form, a
   no-cors `fetch` or `navigator.sendBeacon` can't change a signed-in user's state. Adapters pass
   the header to `ts.http.handle` as `contentType` and core enforces the rule;
-  `createFetchHandler` and Express's `tskitRouter` check it with `refuseContentType` before
-  reading the body.
-- `createFetchHandler`, `createUiServer` and `tskitRouter` take the same `basePath` (default
-  `/tskit`), normalized alike, and throw at creation for one no request path can match.
+  `createFetchHandler` (and so `@tskit/nuxt`) and Express's `tskitRouter` check it with
+  `refuseContentType` before reading the body.
+- `createFetchHandler`, `createUiServer`, `tskitRouter` and `tskitHandler` take the same `basePath`
+  (default `/tskit`), normalized alike, and throw at creation for one no request path can match.
   `serveUi(request, { basePath })` is the one-call form of `createUiServer`.
 - `createUiServer` carries the bundle in its own module, so it works where a bundler (Next.js, Vite,
   Nitro) moves the package, without `serverExternalPackages` or `ssr.external`. `uiDir` (a directory
@@ -157,6 +159,32 @@ export const handle = async ({ event, resolve }) => (await tskit(event.request, 
 - Pages, including browser code, import the HTML helpers from `@tskit/ui/html`.
 - Hooks and `{ tx }` are typed by your storage's transaction type: with `kyselyStorage(db)`, `tx`
   is a `Kysely<DB>`.
+
+### Nuxt and Nitro
+
+`@tskit/nuxt` wraps `createFetchHandler` and `createUiServer` in an h3 event handler. It builds the
+`Request` from the Node request with `Readable.toWeb`, so bodies stream with backpressure, and
+returns `undefined` for paths that aren't tskit's without reading their bodies:
+
+```ts
+// server/routes/tskit/[...path].ts
+import { tskitHandler } from '@tskit/nuxt';
+
+// tskit as it is (`ts`), or a function resolving to it: here a server util that awaits its startup.
+export default tskitHandler(() => useTrustSafety(), { getUser: (event) => currentUser(event) });
+```
+
+```ts
+// server/utils/active.ts: `await activeOnly(event)` in a handler, or `defineEventHandler({ onRequest: [activeOnly], handler })`
+import { requireActive } from '@tskit/nuxt';
+
+export const activeOnly = requireActive(() => useTrustSafety(), { getUser: (event) => currentUser(event) });
+```
+
+`requireActive` throws h3's 403 `Your account is suspended.` for suspended users (or answers with
+`onBlocked(event)`), and takes `except` paths as `@tskit/express`'s does, for use as server
+middleware. Put `tskitHandler` before anything that reads the request body; as server middleware
+it answers its paths and lets every other request through.
 
 ## 3. Tables
 
