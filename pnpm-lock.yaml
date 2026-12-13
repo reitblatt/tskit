@@ -162,6 +162,19 @@ importers:
         specifier: ^0.4.4
         version: 0.4.4
 
+  packages/adonisjs:
+    dependencies:
+      '@tskit/core':
+        specifier: workspace:*
+        version: link:../core
+      '@tskit/ui':
+        specifier: workspace:*
+        version: link:../ui
+    devDependencies:
+      '@adonisjs/core':
+        specifier: 7.7.2
+        version: 7.7.2(@adonisjs/assembler@8.6.2(typescript@6.0.3))(edge.js@6.5.2)(supports-color@10.2.2)(youch@4.1.1)
+
   packages/cli:
     dependencies:
       '@tskit/core':

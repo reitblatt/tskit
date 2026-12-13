@@ -1,0 +1,34 @@
+{
+  "name": "@tskit/adonisjs",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "description": "AdonisJS routes and middleware for tskit",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./bodyparser_middleware": {
+      "types": "./dist/bodyparser_middleware.d.ts",
+      "default": "./dist/bodyparser_middleware.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@tskit/core": "workspace:*",
+    "@tskit/ui": "workspace:*"
+  },
+  "peerDependencies": {
+    "@adonisjs/core": "^7.7.2"
+  },
+  "devDependencies": {
+    "@adonisjs/core": "7.7.2"
+  }
+}
