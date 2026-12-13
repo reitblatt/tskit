@@ -90,6 +90,9 @@ importers:
       '@tskit/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@tskit/fastify':
+        specifier: workspace:*
+        version: link:../../packages/fastify
       '@tskit/media':
         specifier: workspace:*
         version: link:../../packages/media
@@ -168,6 +171,19 @@ importers:
       express:
         specifier: ^5.3.0
         version: 5.3.0
+
+  packages/fastify:
+    dependencies:
+      '@tskit/core':
+        specifier: workspace:*
+        version: link:../core
+      '@tskit/ui':
+        specifier: workspace:*
+        version: link:../ui
+    devDependencies:
+      fastify:
+        specifier: ^5.12.9
+        version: 5.12.9
 
   packages/kysely:
     dependencies:

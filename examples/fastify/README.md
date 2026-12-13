@@ -1,7 +1,8 @@
 # Fastify example
 
 The reference app (`../shared/SPEC.md`) on Fastify 5 with
-[`@fastify/postgres`](https://github.com/fastify/fastify-postgres) (node-postgres, plain SQL).
+[`@fastify/postgres`](https://github.com/fastify/fastify-postgres) (node-postgres, plain SQL), with
+`@tskit/fastify` for the `/tskit` routes.
 Items reach Coop through tskit's poller: each write calls `ts.enqueueSync(ref, { tx })` in its
 transaction. It runs on http://localhost:4110 with the database `tskit_fastify`.
 
@@ -42,9 +43,9 @@ The app is a set of Fastify plugins, registered in `src/app.js` in dependency or
 | --- | --- |
 | `tskit.config.js` | `appConfig('fastify')`: the Coop setup shared by all examples |
 | `src/trust-safety.js` | plugin decorating `app.ts`: loaders, relations, `canReport` and effects for `createTrustSafety`; `sqlStorage` over `@fastify/postgres` (the executor); signed media URLs and `hmaMedia`; `app.syncToCoop(tx, ref)`, the one place writes queue a sync (`ts.enqueueSync`); `ts.close()` on close |
-| `src/tskit.js` | `/tskit`: the webhook in a scope whose only body parser keeps the raw bytes, `/tskit/api/*` through `ts.http.handle()`, the `@tskit/ui` bundle from `uiDir` |
 | `src/routes.js` | the pages; the upload gate (`ts.media.check`) in `POST /posts`; `/media/:file`; the debug route |
-| `src/auth.js` | signed-cookie sessions (`@fastify/cookie`), `requireUser` and `requireActive` (`ts.isActive`) preHandlers |
+| `src/app.js` | `tskitPlugin` (`@tskit/fastify`) at `/tskit`, with `request.user` as the user |
+| `src/auth.js` | signed-cookie sessions (`@fastify/cookie`), `requireUser` and `requireActive` (`@tskit/fastify`) preHandlers |
 | `src/db.js` | `@fastify/postgres`, the app's tables (tskit's come from `ts.storage.migrate()`), `app.transact()` |
 | `src/views.js` | `@tskit/ui` helpers and elements in the pages |
 
@@ -53,7 +54,5 @@ The app is a set of Fastify plugins, registered in `src/app.js` in dependency or
 - tskit's `{ tx }` must be a transaction handle, and a node-postgres client doesn't know whether it
   is in one, so `app.transact()` wraps `app.pg.transact()` and remembers its clients; the executor's
   `isTransaction` asks it. Write paths use `app.transact()`, not `app.pg.transact()`.
-- Content-type parsers are scoped to a plugin: the webhook's scope removes them all and adds one
-  that hands over the body as a Buffer, so the rest of the app keeps Fastify's JSON parsing.
-- The UI bundle is served by a small route rather than `@fastify/static`, whose `glob` dependency
-  tree is BlueOak-1.0.0 licensed.
+- `tskitPlugin` is encapsulated: it turns off Fastify's body parsing only for its own routes, so the
+  rest of the app keeps Fastify's.

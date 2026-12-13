@@ -21,6 +21,7 @@
     "@fastify/postgres": "^6.1.3",
     "@tskit-examples/shared": "workspace:*",
     "@tskit/core": "workspace:*",
+    "@tskit/fastify": "workspace:*",
     "@tskit/media": "workspace:*",
     "@tskit/ui": "workspace:*",
     "fastify": "^5.12.8",
