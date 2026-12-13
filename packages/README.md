@@ -181,7 +181,9 @@ router.post('/posts', active, createPost);
 the answer is a 500 that says so. As with `createFetchHandler`, a compressed (`Content-Encoding`) API
 body is not inflated. Requests match on the normalized URL path, as `createFetchHandler`'s do:
 `/x/../tskit/api/config` is tskit's, so middleware that guards `/tskit` by the raw `ctx.path` should
-normalize it first. `respond(ctx, response)` writes any Fetch `Response` to `ctx`.
+normalize it first. `respond(ctx, response)` writes any Fetch `Response` to `ctx`. Over HTTP/2
+(`http2.createServer(app.callback())`), a body tskit answers without reading to its end is read and
+dropped, up to 16 MiB, past which the connection is closed; over HTTP/1.1 the connection is closed.
 
 ## 3. Tables
 
