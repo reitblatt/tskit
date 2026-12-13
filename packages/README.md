@@ -10,6 +10,7 @@ of what follows.
 | `@tskit/core` | `defineConfig`, `createTrustSafety`: item sync, reports/appeals, webhooks, ledger, notifications, migrations; `createFetchHandler` (webhook + JSON API on `Request`/`Response`) |
 | `@tskit/kysely` | `kyselyStorage(db)` for Postgres and SQLite, `nodeSqlite` (`node:sqlite` for Kysely) |
 | `@tskit/express` | `tskitRouter` (webhook + JSON API + UI bundle), `requireActive` |
+| `@tskit/fastify` | `tskitPlugin` (webhook + JSON API + UI bundle), `requireActive` preHandler |
 | `@tskit/ui` | Web Components (`<ts-report-button>`, `<ts-my-reports>`, `<ts-notifications>`, `<ts-appeal-form>`, …) and SSR helpers (`@tskit/ui/html`, no Node APIs); `createUiServer`/`serveUi` (`@tskit/ui/serve`) and `uiDir` serve the bundle |
 | `@tskit/media` | HMA upload gate, add-to-bank, signed media URLs |
 | `@tskit/cli` | `tskit sync`, `tskit doctor`, `tskit migrations sql`, `tskit migrate`, `tskit webhooks list/replay` |
@@ -120,6 +121,24 @@ Notices to users go to tskit's inbox (`<ts-notifications>`) by default. To send 
 pass `notify: async (notice, { tx }) => …`: it runs in the decision's transaction, so a row
 written through `tx` commits with the decision.
 
+### Fastify
+
+`tskitPlugin` from `@tskit/fastify` is an encapsulated plugin that hands its routes' requests to
+`createFetchHandler` and `createUiServer`, so the limits, the 415 rule and the errors below are
+theirs. In its scope Fastify neither parses bodies nor judges their `Content-Type`; the rest of the
+app keeps its own parsers, so register it anywhere. A body tskit stops reading (past a limit, or
+refused) closes an HTTP/1.1 connection; over HTTP/2 the rest is read and dropped, up to 16 MiB, so a
+client trickling it slowly holds its stream until Fastify's `http2SessionTimeout` or Node's
+`requestTimeout` ends it: set them when untrusted clients connect directly. `examples/fastify` is
+the full version.
+
+```js
+import { requireActive, tskitPlugin } from '@tskit/fastify';
+
+await app.register(tskitPlugin, { ts, getUser: (request) => request.user && { id: request.user.id } });
+app.post('/posts', { preHandler: requireActive(ts, { getUser: (request) => request.user }) }, createPost);
+```
+
 ### Frameworks on `Request`/`Response`
 
 Hono, Next.js route handlers, SvelteKit, React Router and Nitro/Nuxt get the same routes from
@@ -146,10 +165,12 @@ export const handle = async ({ event, resolve }) => (await tskit(event.request, 
   it is a 415: a cross-site page can send that header only after a CORS preflight, so a form, a
   no-cors `fetch` or `navigator.sendBeacon` can't change a signed-in user's state. Adapters pass
   the header to `ts.http.handle` as `contentType` and core enforces the rule;
-  `createFetchHandler` and Express's `tskitRouter` check it with `refuseContentType` before
-  reading the body.
-- `createFetchHandler`, `createUiServer` and `tskitRouter` take the same `basePath` (default
+  `createFetchHandler` (and so Fastify's `tskitPlugin`) and Express's `tskitRouter` check it with
+  `refuseContentType` before reading the body.
+- `createFetchHandler`, `createUiServer`, `tskitRouter` and `tskitPlugin` take the same `basePath` (default
   `/tskit`), normalized alike, and throw at creation for one no request path can match.
+  `tskitPlugin` also throws for one Fastify can't route as literal text: a `*`, or a
+  percent-encoded reserved character such as `%2F`.
   `serveUi(request, { basePath })` is the one-call form of `createUiServer`.
 - `createUiServer` carries the bundle in its own module, so it works where a bundler (Next.js, Vite,
   Nitro) moves the package, without `serverExternalPackages` or `ssr.external`. `uiDir` (a directory
