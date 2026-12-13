@@ -21,6 +21,7 @@
     "@tskit-examples/shared": "workspace:*",
     "@tskit/core": "workspace:*",
     "@tskit/media": "workspace:*",
+    "@tskit/nuxt": "workspace:*",
     "@tskit/ui": "workspace:*",
     "nuxt": "^4.7.1",
     "prisma": "^7.10.1",

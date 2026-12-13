@@ -3,7 +3,7 @@ import { newId } from '@tskit-examples/shared/app';
 export default defineEventHandler(async (event) => {
   const user = await currentUser(event);
   if (!user) return sendRedirect(event, '/login', 302);
-  await requireActive(event, user);
+  await requireActive(event);
   const post = await prisma.post.findUnique({ where: { id: getRouterParam(event, 'id') } });
   if (!post || post.status !== 'published') throw createError({ statusCode: 404 });
   const body = formText(await readLimitedForm(event), 'body')?.trim();
