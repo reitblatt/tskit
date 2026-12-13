@@ -22,9 +22,9 @@
     "@tskit/ui": "workspace:*"
   },
   "peerDependencies": {
-    "koa": "^3.3.0"
+    "koa": "^3.0.0"
   },
   "devDependencies": {
-    "koa": "3.3.0"
+    "koa": "^3.3.0"
   }
 }
