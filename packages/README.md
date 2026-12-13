@@ -168,6 +168,7 @@ form actions and endpoints:
 
 ```js
 // src/hooks.server.js
+import { building } from '$app/environment';
 import { sequence } from '@sveltejs/kit/hooks';
 import { tskitHandle } from '@tskit/sveltekit';
 
@@ -176,7 +177,14 @@ const session = async ({ event, resolve }) => {
   return resolve(event);
 };
 // `ts` or a function returning it: with tskit created in the `init` hook, `() => ts`. The function
-// is called only for webhook and API requests, so prerendering (`vite build`) doesn't need tskit.
+// is called only for webhook and API requests, so prerendering doesn't need tskit; it runs `init`
+// too, so skip creating tskit there.
+let ts;
+export async function init() {
+  if (building) return;
+  ts = createTrustSafety({ … });
+  await ts.ready();
+}
 export const handle = sequence(session, tskitHandle(() => ts, { getUser: (event) => event.locals.user }));
 
 // src/routes/posts/+server.js
@@ -190,13 +198,15 @@ export async function POST({ locals }) {
 }
 ```
 
+- Unlike Express's `requireActive`, which lets requests without a user through, this one answers
+  401 for a missing user unless `{ allowAnonymous: true }`.
 - Call `requireActive` in every load, form action and endpoint it guards. A layout's `load` is no
   guard: it doesn't run for form actions or `+server.js` endpoints, and runs alongside page loads.
 - Hooks before `tskitHandle` in `sequence` run for every request (set `locals.user` there) and must
   not read `event.request`'s body (tskit answers 500 if one did). Hooks after it don't see tskit's
   requests. tskit answers its own errors (JSON 500, logged as `[tskit]`); `handleError` sees only
-  a webhook or API request while the `ts` function returns nothing, and a `@tskit/ui` built
-  without its bundle.
+  a webhook or API request while the `ts` function throws or returns nothing, and a `@tskit/ui`
+  built without its bundle.
 - SvelteKit's CSRF check runs before any hook, in production builds (not `vite dev`): a POST, PUT,
   PATCH or DELETE with a form content type (`application/x-www-form-urlencoded`,
   `multipart/form-data`, `text/plain`) or none, whose `Origin` isn't the app's, gets SvelteKit's 403

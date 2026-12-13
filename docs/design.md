@@ -412,7 +412,7 @@ Result: done. T&S code went from ~1,090 lines (`setup-coop.js` + `coopGraphql.js
 | @types/express | 5.0.6 | root dev | MIT |
 | express | ^5.0.0 (5.3.0 in dev) | peer of `@tskit/express` | MIT |
 | @playwright/test | ^1.50.0 (1.65.2 in dev) | peer of `@tskit/testing` | Apache-2.0 |
-| @sveltejs/kit | ^3.0.0 (3.5.2 in dev) | peer of `@tskit/sveltekit` | MIT |
+| @sveltejs/kit | ^3.0.0 (3.5.2 in dev; only 3.5.2 is tested) | peer of `@tskit/sveltekit` | MIT |
 | @sveltejs/vite-plugin-svelte, svelte, vite | 7.3.3, 5.60.2, 8.4.1 | `@tskit/sveltekit` dev (builds its test app) | MIT |
 | multer | ^2.5.0 (2.5.0) | `examples/express` (upload parsing) | MIT |
 | jpeg-js | ^0.4.4 (0.4.4) | `examples/shared` (JPEG test fixtures, `images.js`) | BSD-3-Clause |

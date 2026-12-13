@@ -1,7 +1,9 @@
 import type { RequestEvent } from '@sveltejs/kit';
+import { type Handle, sequence } from '@sveltejs/kit/hooks';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { requireActive, tskitHandle } from '@tskit/sveltekit';
+import { createFetchHandler } from '@tskit/core';
+import { requireActive, type RequireActiveOptions, tskitHandle } from '@tskit/sveltekit';
 
 import { actionBody, makeApp, signBody } from '../../core/test/harness.js';
 import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
@@ -160,13 +162,14 @@ describe('requireActive', () => {
     expect((await call('/posts', { user: 'u_rep', body: {} })).status).toBe(201);
   });
 
-  it('403 for a suspended user in a load function and a form action', async () => {
+  it('403 for a suspended user and 401 without one in a load function and a form action', async () => {
     expect((await call('/act', { user: 'u_rep2' })).status).toBe(403);
     expect((await call('/act')).status).toBe(401);
     const ok = await call('/act', { user: 'u_rep' });
     expect([ok.status, await ok.text()]).toEqual([200, expect.stringContaining('user u_rep form')]);
     const post = (user: string) => call('/act', { user, raw: 'a=1', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: ORIGIN, accept: 'text/html' } });
     expect((await post('u_rep2')).status).toBe(403);
+    expect((await call('/act', { raw: 'a=1', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: ORIGIN, accept: 'text/html' } })).status).toBe(401);
     const done = await post('u_rep');
     expect([done.status, await done.text()]).toEqual([200, expect.stringContaining('form u_rep')]);
   });
@@ -228,6 +231,33 @@ describe('tskitHandle options', () => {
     expect(calls).toBe(2);
   });
 
+  it('calls the getter for exactly the paths createFetchHandler answers', async () => {
+    const paths = [
+      '/', '/tskit', '/tskit/', '/tskitapi', '/x/tskit/api', '/TSKIT/api/me', '/tskit/API',
+      '/tskit/webhook', '/tskit/webhook/', '/tskit/webhook//', '/tskit/webhookx', '/tskit/webhook/x', '/tskit/Webhook',
+      '/tskit/api', '/tskit/api/', '/tskit/api/me', '/tskit/api//me', '/tskit/apix', '/tskit/api%2Fme', '/tskit/%61pi/me',
+      '/tskit/./api/me', '/tskit/x/../api/me', '/tskit/%2e/api/me', '/tskit/ui/elements.js', '/a%20b/c/api/me', '/a b/c/webhook', '/api/me', '/webhook/',
+    ];
+    for (const basePath of ['/tskit', '/', '/a b/c/']) {
+      let calls = 0;
+      const handle = tskitHandle(
+        () => {
+          calls++;
+          return app.ts;
+        },
+        { getUser: () => null, basePath },
+      );
+      const fetchHandler = createFetchHandler(app.ts, { getUser: () => null, basePath });
+      for (const path of paths) {
+        const before = calls;
+        await handle({ event: event(path), resolve });
+        const answers = (await fetchHandler(new Request(`${ORIGIN}${path}`), undefined)) !== null;
+        // The UI bundle is served before either: it isn't a webhook or API path.
+        expect(calls > before, `${basePath} ${path}`).toBe(answers);
+      }
+    }
+  });
+
   it('throws at creation for a basePath no request path can match', () => {
     for (const basePath of ['/a?b', '/a#b', '/a/../b', '/a\\b']) {
       expect(() => tskitHandle(app.ts, { getUser: () => null, basePath }), basePath).toThrow(/can't match a request path/);
@@ -246,5 +276,16 @@ describe('buildFixture', () => {
     } finally {
       await rm(parent, { recursive: true, force: true });
     }
+  });
+});
+
+describe('types', () => {
+  it("tskitHandle is a SvelteKit Handle; requireActive's options can be forwarded", async () => {
+    const handle: Handle = tskitHandle(app.ts, { getUser: (event) => (event.request.headers.get('x-user') ? { id: 'u' } : null) });
+    expect(typeof sequence(handle)).toBe('function');
+    const guard = (u: { id: string } | null, opts?: RequireActiveOptions) => requireActive(app.ts, u, opts);
+    expect(await guard(null, { allowAnonymous: true })).toBeNull();
+    const user: { id: string } = await requireActive(app.ts, { id: 'u_rep' });
+    expect(user.id).toBe('u_rep');
   });
 });

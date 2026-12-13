@@ -32,8 +32,8 @@ export interface HandleOptions {
  *
  * `ts` may be a function returning it, for apps that create tskit in the `init` hook. It is
  * called only for webhook and API requests, so the UI bundle, other routes and prerendering
- * (`vite build`, where `init` doesn't create tskit) don't need it; a webhook or API request
- * while it returns nothing throws.
+ * don't need it: prerendering (`vite build`) runs `init` too, so return early there when
+ * `building` (`$app/environment`). A webhook or API request while it returns nothing throws.
  */
 export function tskitHandle(ts: AnyTrustSafety | (() => AnyTrustSafety), opts: HandleOptions): TskitHandle {
   // Throws here for a basePath no request path can match.
@@ -74,7 +74,7 @@ export interface RequireActiveOptions {
  * run for form actions or endpoints.
  */
 export async function requireActive<U extends { id: string }>(ts: AnyTrustSafety, user: U | null | undefined, opts?: { allowAnonymous?: false }): Promise<U>;
-export async function requireActive<U extends { id: string }>(ts: AnyTrustSafety, user: U | null | undefined, opts: RequireActiveOptions): Promise<U | null | undefined>;
+export async function requireActive<U extends { id: string }>(ts: AnyTrustSafety, user: U | null | undefined, opts?: RequireActiveOptions): Promise<U | null | undefined>;
 export async function requireActive<U extends { id: string }>(ts: AnyTrustSafety, user: U | null | undefined, opts: RequireActiveOptions = {}): Promise<U | null | undefined> {
   if (!user) {
     if (opts.allowAnonymous) return user;
