@@ -4,7 +4,9 @@ import type { AddressInfo } from 'node:net';
 import Koa from 'koa';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { type KoaContext, requireActive, tskitMiddleware } from '@tskit/koa';
+import { createFetchHandler } from '@tskit/core';
+import { type KoaContext, requireActive, respond, tskitMiddleware } from '@tskit/koa';
+import { createUiServer } from '@tskit/ui/serve';
 
 import { actionBody, deliver, makeApp, signBody } from '../../core/test/harness.js';
 
@@ -31,9 +33,15 @@ let base = '';
 let close: () => Promise<unknown>;
 /** What the app's own route after the middleware saw: path and raw body. */
 let reachedApp: { path: string; body: string } | undefined;
+/** Called with each finished request's path and status, as the outermost middleware sees them. */
+let onDone: ((path: string, status: number) => void) | undefined;
 
 beforeAll(async () => {
   const web = new Koa();
+  web.use(async (ctx, next) => {
+    await next();
+    onDone?.(ctx.path, ctx.status);
+  });
   web.use(session);
   web.use(tskitMiddleware<Ctx>(app.ts, { getUser }));
   web.use(async (ctx: Ctx, next) => {
@@ -62,6 +70,20 @@ const call = (path: string, init: { method?: string; user?: string; body?: unkno
     headers: { 'content-type': 'application/json', ...(init.user ? { 'x-user': init.user } : {}), ...init.headers },
     body: init.raw ?? (init.body === undefined ? undefined : JSON.stringify(init.body)),
   });
+
+/** A request as sent, unnormalized: repeated headers, dot segments and any method. */
+function rawCall(path: string, init: { method?: string; headers?: Record<string, string | string[]>; body?: string } = {}) {
+  const { hostname, port } = new URL(base);
+  return new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
+    const req = httpRequest({ hostname, port, path, method: init.method ?? 'GET', headers: init.headers }, (r) => {
+      let body = '';
+      r.setEncoding('utf8');
+      r.on('data', (c) => (body += c)).on('end', () => resolve({ status: r.statusCode!, headers: r.headers, body }));
+    });
+    req.on('error', reject);
+    req.end(init.body);
+  });
+}
 
 describe('tskitMiddleware: webhook', () => {
   it('verifies webhooks against the raw body', async () => {
@@ -112,6 +134,14 @@ describe('tskitMiddleware: webhook', () => {
         const res = await fetch(`${s.url}${path}`, { method: 'POST', body: '{}', headers: { 'content-type': 'application/json' } });
         expect([res.status, await res.json()], path).toEqual([500, { error: 'request body already read: mount tskitMiddleware before any body parser' }]);
       }
+      // A path that isn't tskit's goes to the app, read or not.
+      const { hostname, port } = new URL(s.url);
+      const status = await new Promise<number | undefined>((resolve, reject) => {
+        httpRequest({ hostname, port, path: '/tskit/api/../x', method: 'POST', headers: { 'content-type': 'application/json' } }, (r) => resolve(r.resume().statusCode))
+          .on('error', reject)
+          .end('{}');
+      });
+      expect(status).toBe(404);
     } finally {
       await s.close();
     }
@@ -221,28 +251,88 @@ describe('tskitMiddleware: routing', () => {
   });
 
   it('passes on a path with dot segments, its body unread', async () => {
-    const res = await new Promise<{ status?: number; body: string }>((resolve, reject) => {
-      const { hostname, port } = new URL(base);
-      const req = httpRequest({ hostname, port, path: '/tskit/api/../x', method: 'POST', headers: { 'content-type': 'application/json' } }, (r) => {
-        let body = '';
-        r.on('data', (c) => (body += c)).on('end', () => resolve({ status: r.statusCode, body }));
-      });
-      req.on('error', reject);
-      req.end('{"a":1}');
-    });
-    expect(res).toEqual({ status: 404, body: 'app 404' });
+    const res = await rawCall('/tskit/api/../x', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"a":1}' });
+    expect([res.status, res.body]).toEqual([404, 'app 404']);
     expect(reachedApp).toEqual({ path: '/tskit/api/../x', body: '{"a":1}' });
   });
 
-  it('405 for methods Fetch refuses', async () => {
-    const { hostname, port } = new URL(base);
-    for (const path of ['/tskit/api/me', '/tskit/ui/elements.js']) {
-      const status = await new Promise<number | undefined>((resolve, reject) => {
-        httpRequest({ hostname, port, path, method: 'TRACE' }, (r) => resolve(r.resume().statusCode))
-          .on('error', reject)
-          .end();
+  it('answers exactly the requests createFetchHandler and createUiServer answer', async () => {
+    const fetchHandler = createFetchHandler(app.ts, { getUser: () => null });
+    const ui = createUiServer();
+    const paths = [
+      '/tskit/api/config',
+      '/tskit/api/config/',
+      '/tskit/api',
+      '/tskit/api/',
+      '/tskit/apix',
+      '/tskit/api/../x',
+      '/x/../tskit/api/config',
+      '/tskit/./api/config',
+      '/tskit//api/config',
+      '/tskit/%61pi/config',
+      '/TSKIT/api/config',
+      '/tskit/webhook',
+      '/tskit/webhook/',
+      '/tskit/webhook//',
+      '/tskit/webhooks',
+      '/tskit/Webhook',
+      '/tskit/ui/elements.js',
+      '/tskit/ui/',
+      '/tskit/ui',
+      '/tskit/UI/elements.js',
+      '/tskit',
+      '/',
+      '//tskit/api/config',
+      '/posts/x',
+    ];
+    for (const path of paths) {
+      const request = new Request(`http://localhost${path}`);
+      const expected = (await fetchHandler(request)) !== null || ui(request) !== null;
+      reachedApp = undefined;
+      const res = await rawCall(path);
+      expect(res.body === 'app 404', path).toBe(!expected);
+    }
+  });
+
+  it('405 with Allow for methods Fetch refuses; other paths still reach the app', async () => {
+    for (const [path, allow] of [
+      ['/tskit/webhook', 'POST'],
+      ['/tskit/api/me', 'GET, HEAD, POST'],
+      ['/tskit/ui/elements.js', 'GET, HEAD'],
+    ]) {
+      const res = await rawCall(path!, { method: 'TRACE' });
+      expect([res.status, res.headers.allow, JSON.parse(res.body)], path).toEqual([405, allow, { error: 'Method not allowed' }]);
+    }
+    const other = await rawCall('/posts/x', { method: 'TRACE' });
+    expect([other.status, other.body]).toEqual([404, 'app 404']);
+  });
+
+  it('reads Content-Type as Node does: of repeated headers, the first', async () => {
+    await app.ts.notify(app.ts.ref(app.ts.userEntity, 'u_dup'), { kind: 'test', message: 'hello' });
+    const markRead = (types: string[]) =>
+      rawCall('/tskit/api/me/notifications/read', { method: 'POST', headers: { 'content-type': types, 'x-user': 'u_dup' }, body: '{}' });
+    expect((await markRead(['text/plain', 'application/json'])).status).toBe(415);
+    expect((await markRead(['application/json', 'text/plain'])).status).toBe(200);
+  });
+
+  it('answers 400 without an error of its own when the client goes away mid-body, and keeps serving', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const done = new Promise<number>((resolve) => {
+        onDone = (path, status) => path === '/tskit/webhook' && resolve(status);
       });
-      expect(status, path).toBe(405);
+      const { hostname, port } = new URL(base);
+      const req = httpRequest({ hostname, port, path: '/tskit/webhook', method: 'POST', headers: { 'content-length': '1000' } });
+      req.on('error', () => {});
+      req.write('x'.repeat(10));
+      setTimeout(() => req.destroy(), 50);
+      expect(await done).toBe(400);
+      // Koa itself logs the aborted response (its default 'error' listener); tskit logs nothing.
+      expect(log.mock.calls.filter(([first]) => String(first).startsWith('[tskit'))).toEqual([]);
+      expect((await call('/tskit/api/config')).status).toBe(200);
+    } finally {
+      onDone = undefined;
+      log.mockRestore();
     }
   });
 });
@@ -251,11 +341,14 @@ describe('tskitMiddleware: UI bundle', () => {
   it('serves elements.js with an ETag, HEAD without the body, and 404 for other names', async () => {
     const res = await call('/tskit/ui/elements.js');
     expect(res.status).toBe(200);
-    expect(res.headers.get('content-type')).toMatch(/javascript/);
+    expect(res.headers.get('content-type')).toBe('text/javascript; charset=utf-8');
+    expect(res.headers.get('cache-control')).toBe('no-cache');
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
     const text = await res.text();
     expect(text).toContain('customElements.define');
     const etag = res.headers.get('etag')!;
-    expect((await call('/tskit/ui/elements.js', { headers: { 'if-none-match': etag } })).status).toBe(304);
+    const notModified = await rawCall('/tskit/ui/elements.js', { headers: { 'if-none-match': etag } });
+    expect([notModified.status, notModified.headers.etag, notModified.headers['content-type'], notModified.body]).toEqual([304, etag, undefined, '']);
 
     const head = await call('/tskit/ui/elements.js', { method: 'HEAD' });
     expect([head.status, head.headers.get('content-length'), await head.text()]).toEqual([200, String(Buffer.byteLength(text)), '']);
@@ -263,6 +356,31 @@ describe('tskitMiddleware: UI bundle', () => {
     expect((await call('/tskit/ui/nope.js')).status).toBe(404);
     expect((await call('/tskit/ui/%2e%2e/package.json')).status).toBe(404);
     expect((await call('/tskit/ui/elements.js', { method: 'POST', raw: '{}' })).status).toBe(405);
+  });
+});
+
+describe('respond', () => {
+  it('writes status, headers, every Set-Cookie and the body to ctx', async () => {
+    const web = new Koa();
+    web.use((ctx) => {
+      const headers = new Headers({ 'content-type': 'application/json', 'x-a': '1' });
+      headers.append('set-cookie', 'a=1; Path=/');
+      headers.append('set-cookie', 'b=2; Path=/');
+      return respond(ctx, new Response('{"ok":true}', { status: 201, headers }));
+    });
+    const s = await listen(web);
+    try {
+      const res = await fetch(s.url);
+      expect([res.status, res.headers.get('content-type'), res.headers.get('x-a'), res.headers.getSetCookie(), await res.text()]).toEqual([
+        201,
+        'application/json',
+        '1',
+        ['a=1; Path=/', 'b=2; Path=/'],
+        '{"ok":true}',
+      ]);
+    } finally {
+      await s.close();
+    }
   });
 });
 

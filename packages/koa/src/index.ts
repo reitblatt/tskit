@@ -1,7 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import { Readable } from 'node:stream';
 
-import { type AnyTrustSafety, createFetchHandler, normalizeBasePath } from '@tskit/core';
+import { type AnyTrustSafety, createFetchHandler } from '@tskit/core';
 import { createUiServer } from '@tskit/ui/serve';
 
 /**
@@ -15,7 +15,7 @@ export interface KoaContext {
   search: string;
   status: number;
   body: unknown;
-  set(field: string, value: string): void;
+  set(field: string, value: string | string[]): void;
 }
 
 export type KoaNext = () => Promise<unknown>;
@@ -33,16 +33,26 @@ export interface MiddlewareOptions<Ctx extends KoaContext = KoaContext> {
   basePath?: string;
 }
 
+/** Thrown into the body stream when something read `req` before the handler did. */
+class BodyAlreadyRead extends Error {}
+
 /**
  * `req` as a stream that reads nothing until its first read, so a request the handler passes on
- * reaches `next` with its body unread. Read with backpressure (`Readable.toWeb`).
+ * reaches `next` with its body unread. Read with backpressure (`Readable.toWeb`). If something
+ * (a body parser mounted first) already read from `req`, the stream fails with `BodyAlreadyRead`.
  */
-function lazyBody(req: IncomingMessage): ReadableStream<Uint8Array> {
+function lazyBody(req: IncomingMessage, state: { alreadyRead: boolean }): ReadableStream<Uint8Array> {
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   return new ReadableStream<Uint8Array>(
     {
       async pull(controller) {
-        reader ??= (Readable.toWeb(req) as ReadableStream<Uint8Array>).getReader();
+        if (!reader) {
+          if (req.readableDidRead) {
+            state.alreadyRead = true;
+            throw new BodyAlreadyRead();
+          }
+          reader = (Readable.toWeb(req) as ReadableStream<Uint8Array>).getReader();
+        }
         const r = await reader.read();
         if (r.done) controller.close();
         else controller.enqueue(r.value);
@@ -53,28 +63,56 @@ function lazyBody(req: IncomingMessage): ReadableStream<Uint8Array> {
   );
 }
 
-/** The request as a Fetch `Request`. */
-function toRequest(ctx: KoaContext, method: string): Request {
+/**
+ * The request's headers as Node parsed them (`req.headers`): a repeated header Node keeps once,
+ * such as `content-type`, has its first value, as Express and Koa's own `ctx.get` see it.
+ */
+function headersOf(req: IncomingMessage): Headers {
   const headers = new Headers();
-  const raw = ctx.req.rawHeaders;
-  for (let i = 0; i < raw.length; i += 2) headers.append(raw[i], raw[i + 1]);
+  for (const [name, value] of Object.entries(req.headers)) {
+    if (Array.isArray(value)) for (const v of value) headers.append(name, v);
+    else if (value !== undefined) headers.set(name, value);
+  }
+  return headers;
+}
+
+/**
+ * The request as a Fetch `Request`. The origin is a fixed placeholder, deliberately: core reads only
+ * the path and query, so nothing here trusts the `Host` or `X-Forwarded-*` headers.
+ */
+function toRequest(ctx: KoaContext, method: string, state = { alreadyRead: false }): Request {
   const hasBody = method !== 'GET' && method !== 'HEAD';
   return new Request(`http://localhost${ctx.path}${ctx.search}`, {
     method,
-    headers,
-    body: hasBody ? lazyBody(ctx.req) : null,
+    headers: headersOf(ctx.req),
+    body: hasBody ? lazyBody(ctx.req, state) : null,
     duplex: 'half',
   } as RequestInit);
 }
 
-async function send(ctx: KoaContext, response: Response): Promise<void> {
+/**
+ * Writes a Fetch `Response` to Koa's `ctx`: status, headers (every `Set-Cookie`) and body, so
+ * middleware further up (logging, compression) sees it as any other Koa response.
+ */
+export async function respond(ctx: KoaContext, response: Response): Promise<void> {
   ctx.status = response.status;
-  response.headers.forEach((value, name) => ctx.set(name, value));
+  response.headers.forEach((value, name) => {
+    if (name !== 'set-cookie') ctx.set(name, value);
+  });
+  const cookies = response.headers.getSetCookie();
+  if (cookies.length) ctx.set('set-cookie', cookies);
+  // A null body (304, HEAD) also drops Content-Type and Content-Length, as Koa does for one.
   ctx.body = response.body ? Buffer.from(await response.arrayBuffer()) : null;
 }
 
-const jsonError = (ctx: KoaContext, status: number, error: string) => {
+/** Methods `new Request()` refuses (Fetch's forbidden methods). */
+const FORBIDDEN_METHODS = new Set(['CONNECT', 'TRACE', 'TRACK']);
+/** What tskit's API routes take. */
+const API_METHODS = 'GET, HEAD, POST';
+
+const jsonError = (ctx: KoaContext, status: number, error: string, allow?: string) => {
   ctx.status = status;
+  if (allow) ctx.set('allow', allow);
   ctx.body = { error };
 };
 
@@ -83,40 +121,37 @@ const jsonError = (ctx: KoaContext, status: number, error: string) => {
  *   POST {base}/webhook        every Coop callback (exact raw bytes, at most 1 MB)
  *   {base}/api/*               JSON API for the UI components (`ts.http`), JSON bodies at most 64 kB
  *   GET  {base}/ui/elements.js the Web Components bundle
- * Other requests pass to `next`. The webhook and API are `createFetchHandler`'s, the bundle
- * `createUiServer`'s, so paths, limits, the 415 rule and errors are theirs.
+ * Other requests pass to `next`, their bodies unread. Which requests are tskit's, limits, the 415
+ * rule and errors are `createFetchHandler`'s and `createUiServer`'s: this only converts.
  */
 export function tskitMiddleware<Ctx extends KoaContext = KoaContext>(ts: AnyTrustSafety, opts: MiddlewareOptions<Ctx>): KoaMiddleware<Ctx> {
-  const base = normalizeBasePath(opts.basePath);
   const fetchHandler = createFetchHandler<Ctx>(ts, { basePath: opts.basePath, getUser: (_request, ctx) => opts.getUser(ctx) });
   const ui = createUiServer({ basePath: opts.basePath });
-  const webhookPath = `${base}/webhook`;
-  const apiPath = `${base}/api`;
-  const uiPrefix = `${base}/ui/`;
 
   return async (ctx, next) => {
-    const path = ctx.path;
-    const isUi = path.startsWith(uiPrefix);
-    if (!isUi && path.replace(/\/+$/, '') !== webhookPath && path !== apiPath && !path.startsWith(`${apiPath}/`)) return next();
+    // `OPTIONS *` and other targets that aren't a path.
+    if (!ctx.path.startsWith('/')) return next();
     const method = ctx.method.toUpperCase();
-    if (!isUi && method !== 'GET' && method !== 'HEAD' && ctx.req.readableDidRead) {
-      return jsonError(ctx, 500, 'request body already read: mount tskitMiddleware before any body parser');
+    // The path alone says whether it is the bundle's.
+    const isUi = ui(ctx.path) !== null;
+
+    if (FORBIDDEN_METHODS.has(method)) {
+      // A Request can't carry these: ask the handler with a bodiless OPTIONS whether the path is
+      // tskit's (the webhook answers 405, the API refuses it unread), and answer 405 for it.
+      if (isUi) return jsonError(ctx, 405, 'Method not allowed', 'GET, HEAD');
+      const probe = await fetchHandler(new Request(`http://localhost${ctx.path}${ctx.search}`, { method: 'OPTIONS' }), ctx);
+      if (!probe) return next();
+      return jsonError(ctx, 405, 'Method not allowed', probe.headers.get('allow') ?? API_METHODS);
     }
-    let request: Request;
-    try {
-      // The bundle is asked for HEAD as a GET, so Koa sends the real content-length and drops the body.
-      request = toRequest(ctx, isUi && method === 'HEAD' ? 'GET' : method);
-    } catch {
-      // A method Fetch refuses (CONNECT, TRACE).
-      return jsonError(ctx, 405, 'Method not allowed');
-    }
+
     if (isUi) {
-      const response = ui(request);
-      return response ? send(ctx, response) : next();
+      // HEAD is asked as a GET, so Koa sends the real Content-Length and drops the body.
+      return respond(ctx, ui(toRequest(ctx, method === 'HEAD' ? 'GET' : method))!);
     }
-    // null for a path the URL parser reads differently (dot segments): the app's to answer.
-    const response = await fetchHandler(request, ctx);
-    return response ? send(ctx, response) : next();
+    const state = { alreadyRead: false };
+    const response = await fetchHandler(toRequest(ctx, method, state), ctx);
+    if (state.alreadyRead) return jsonError(ctx, 500, 'request body already read: mount tskitMiddleware before any body parser');
+    return response ? respond(ctx, response) : next();
   };
 }
 
