@@ -177,8 +177,8 @@ const session = async ({ event, resolve }) => {
   return resolve(event);
 };
 // `ts` or a function returning it: with tskit created in the `init` hook, `() => ts`. The function
-// is called only for webhook and API requests, so prerendering doesn't need tskit; it runs `init`
-// too, so skip creating tskit there.
+// is called only for webhook and API requests, so prerendering doesn't need tskit. Prerendering
+// runs `init` too, so skip creating tskit there.
 let ts;
 export async function init() {
   if (building) return;

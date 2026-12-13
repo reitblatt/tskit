@@ -285,6 +285,10 @@ describe('types', () => {
     expect(typeof sequence(handle)).toBe('function');
     const guard = (u: { id: string } | null, opts?: RequireActiveOptions) => requireActive(app.ts, u, opts);
     expect(await guard(null, { allowAnonymous: true })).toBeNull();
+    // Forwarded options may allow anonymous users, so the result is nullable.
+    // @ts-expect-error
+    const anonymous: { id: string } = await guard(null, { allowAnonymous: true });
+    expect(anonymous).toBeNull();
     const user: { id: string } = await requireActive(app.ts, { id: 'u_rep' });
     expect(user.id).toBe('u_rep');
   });
