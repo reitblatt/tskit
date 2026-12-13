@@ -77,10 +77,12 @@ const checkPassword = (pw, stored) => {
 
 const app = new Hono();
 // tskit's webhook, JSON API and UI bundle take Hono's Web `Request` as it is, before anything reads
-// its body: the webhook needs the raw bytes.
-const tskit = createFetchHandler(ts, { getUser: (_request, c) => sessionUser(c) });
-const tskitUi = createUiServer();
-app.use('/tskit/*', async (c, next) => (await tskit(c.req.raw, c)) ?? tskitUi(c.req.raw) ?? next());
+// its body: the webhook needs the raw bytes. `basePath` is the request's full path, not one relative
+// to where this app is mounted, so the route and both handlers share TSKIT_BASE.
+const TSKIT_BASE = '/tskit';
+const tskit = createFetchHandler(ts, { basePath: TSKIT_BASE, getUser: (_request, c) => sessionUser(c) });
+const tskitUi = createUiServer({ basePath: TSKIT_BASE });
+app.use(`${TSKIT_BASE}/*`, async (c, next) => (await tskit(c.req.raw, c)) ?? tskitUi(c.req.raw) ?? next());
 
 // Signed URLs for Coop, HMA and moderators: they bypass visibility rules until they expire.
 app.get('/media/:file', async (c) => {
