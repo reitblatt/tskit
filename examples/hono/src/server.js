@@ -77,8 +77,10 @@ const checkPassword = (pw, stored) => {
 
 const app = new Hono();
 // tskit's webhook, JSON API and UI bundle take Hono's Web `Request` as it is, before anything reads
-// its body: the webhook needs the raw bytes. `basePath` is the request's full path, not one relative
-// to where this app is mounted, so the route and both handlers share TSKIT_BASE.
+// its body: the webhook needs the raw bytes. `basePath` is matched against the request's full URL
+// path, not one relative to where this app is mounted, so the route and both handlers share
+// TSKIT_BASE. The pages' `uiScript()` (views.js) and the Coop webhook URL
+// (examples/shared/tskit-config.js) use the default `/tskit` too: change them with it.
 const TSKIT_BASE = '/tskit';
 const tskit = createFetchHandler(ts, { basePath: TSKIT_BASE, getUser: (_request, c) => sessionUser(c) });
 const tskitUi = createUiServer({ basePath: TSKIT_BASE });
