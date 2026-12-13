@@ -179,7 +179,9 @@ router.post('/posts', active, createPost);
 `getUser` and `onBlocked` get your `ctx` as typed; `basePath` is the same option as
 `createFetchHandler`'s. If a body parser mounted earlier has already read a tskit request's body,
 the answer is a 500 that says so. As with `createFetchHandler`, a compressed (`Content-Encoding`) API
-body is not inflated. `respond(ctx, response)` writes any Fetch `Response` to `ctx`.
+body is not inflated. Requests match on the normalized URL path, as `createFetchHandler`'s do:
+`/x/../tskit/api/config` is tskit's, so middleware that guards `/tskit` by the raw `ctx.path` should
+normalize it first. `respond(ctx, response)` writes any Fetch `Response` to `ctx`.
 
 ## 3. Tables
 
