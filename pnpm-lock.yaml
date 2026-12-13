@@ -47,6 +47,9 @@ importers:
       '@tskit-examples/shared':
         specifier: workspace:*
         version: link:../shared
+      '@tskit/adonisjs':
+        specifier: workspace:*
+        version: link:../../packages/adonisjs
       '@tskit/core':
         specifier: workspace:*
         version: link:../../packages/core

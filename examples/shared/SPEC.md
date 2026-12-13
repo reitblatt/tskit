@@ -153,8 +153,11 @@ Mount under `/tskit`:
   JSON `body`. Limit bodies to 64 kB. `ts.http.handle` answers 415 to any request but GET and
   HEAD not typed `application/json`, body or not, so a cross-site page needs a CORS preflight; to
   leave those bodies unparsed, check `refuseContentType(method, contentType)` first.
-- `GET /tskit/ui/*`: static files from `uiDir` (`@tskit/ui`), `elements.js` and its imports, as
-  JavaScript.
+- `GET /tskit/ui/*`: `elements.js` and its imports, as JavaScript: `createUiServer`
+  (`@tskit/ui/serve`), or static files from `uiDir` (`@tskit/ui`).
+
+`@tskit/express` and `@tskit/adonisjs` do all three; `createFetchHandler` (`@tskit/core`) the first
+two.
 
 Report where this took more than a few lines (body parsing, raw bodies, static files, sessions).
 

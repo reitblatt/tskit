@@ -6,7 +6,8 @@ server.errorHandler(() => import('#exceptions/handler'))
 server.use([])
 
 router.use([
-  () => import('#middleware/body_parser_middleware'),
+  // Adonis's bodyparser on every route but tskit's, which read their own bodies.
+  () => import('@tskit/adonisjs/bodyparser_middleware'),
   () => import('@adonisjs/session/session_middleware'),
   () => import('@adonisjs/auth/initialize_auth_middleware'),
   () => import('#middleware/silent_auth_middleware'),
@@ -15,5 +16,4 @@ router.use([
 
 export const middleware = router.named({
   auth: () => import('#middleware/auth_middleware'),
-  active: () => import('#middleware/active_middleware'),
 })
