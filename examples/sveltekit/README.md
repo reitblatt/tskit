@@ -17,7 +17,8 @@ pnpm dev                                   # or the Vite dev server on the same 
 ```
 
 `start.js` loads `.env` and sets adapter-node's `PORT`, `ORIGIN` (`APP_URL`: SvelteKit's CSRF check
-compares form posts' `Origin` with it) and `BODY_SIZE_LIMIT` (image uploads) unless they are set.
+compares form posts' `Origin` with it) and `BODY_SIZE_LIMIT` (image uploads; Coop's webhook needs
+1 MB) unless they are set.
 
 Moderate at http://localhost:3000 as the org admin (`COOP_ADMIN_EMAIL` / `COOP_ADMIN_PASSWORD` in
 `.env`) → Review Console. `pnpm exec tskit doctor --db postgres://postgres:postgres123@localhost:5432/tskit_sveltekit`

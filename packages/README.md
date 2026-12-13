@@ -175,31 +175,40 @@ const session = async ({ event, resolve }) => {
   event.locals.user = await sessionUser(event.cookies);
   return resolve(event);
 };
-// `ts` or a function returning it: with tskit created in the `init` hook, `() => ts`.
+// `ts` or a function returning it: with tskit created in the `init` hook, `() => ts`. The function
+// is called only for webhook and API requests, so prerendering (`vite build`) doesn't need tskit.
 export const handle = sequence(session, tskitHandle(() => ts, { getUser: (event) => event.locals.user }));
 
 // src/routes/posts/+server.js
-import { redirect } from '@sveltejs/kit';
 import { requireActive } from '@tskit/sveltekit';
 
 export async function POST({ locals }) {
-  // error(403) if the user is suspended; a missing user passes, so require sign-in first.
-  const user = await requireActive(ts, locals.user ?? redirect(303, '/login'));
+  // error(401) without a user, error(403) if suspended. `{ allowAnonymous: true }` lets a missing
+  // user through; redirect to your sign-in page first if you'd rather.
+  const user = await requireActive(ts, locals.user);
   …
 }
 ```
 
+- Call `requireActive` in every load, form action and endpoint it guards. A layout's `load` is no
+  guard: it doesn't run for form actions or `+server.js` endpoints, and runs alongside page loads.
 - Hooks before `tskitHandle` in `sequence` run for every request (set `locals.user` there) and must
-  not read `event.request`'s body; hooks after it, and `handleError`, don't see tskit's requests.
+  not read `event.request`'s body (tskit answers 500 if one did). Hooks after it don't see tskit's
+  requests. tskit answers its own errors (JSON 500, logged as `[tskit]`); `handleError` sees only
+  a webhook or API request while the `ts` function returns nothing, and a `@tskit/ui` built
+  without its bundle.
 - SvelteKit's CSRF check runs before any hook, in production builds (not `vite dev`): a POST, PUT,
   PATCH or DELETE with a form content type (`application/x-www-form-urlencoded`,
   `multipart/form-data`, `text/plain`) or none, whose `Origin` isn't the app's, gets SvelteKit's 403
   `Cross-site … form submissions are forbidden` before tskit sees it. tskit's routes are unaffected:
   Coop's webhook is JSON (no `Origin` needed), the API takes only JSON, and a same-origin form
-  post to the API still gets tskit's 415. Behind a proxy, set adapter-node's `ORIGIN` (or
-  `paths.origin`) so the check knows the app's origin; `csrf.trustedOrigins: ['*']` turns it off,
-  and tskit's 415 still refuses cross-site writes to the API.
-- With `paths.base`, mount tskit under it: `basePath: '/app/tskit'`.
+  post to the API still gets tskit's 415. Behind a proxy, tell SvelteKit the app's origin with
+  adapter-node's `ORIGIN` (or `paths.origin`) rather than loosening the check.
+- adapter-node refuses bodies past `BODY_SIZE_LIMIT` (default `512K`) before tskit's limits apply:
+  the stream fails and the webhook answers 400. Set `BODY_SIZE_LIMIT=1M` or more so Coop's
+  callbacks up to tskit's 1 MB arrive. Other adapters have their own limits.
+- With `paths.base` (`/app`), the base is part of every path: `basePath: '/app/tskit'`, and the
+  elements need it too: `uiScript('/app/tskit')` in the page (or `api="/app/tskit"` on an element).
 
 ## 3. Tables
 

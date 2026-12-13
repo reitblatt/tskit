@@ -87,6 +87,7 @@ All TypeScript, ESM, Node ≥ 24, pnpm workspace under `packages/`.
 | `@tskit/core` | config types + `defineConfig`; `createTrustSafety`; entity mapping; Coop REST client; item sync and delivery of reports and appeals; webhook verify/normalize/dedupe; enforcement ledger; reports/appeals state; event bus; storage adapter interface + `node:sqlite` and memory adapters | none (Node built-ins) |
 | `@tskit/media` | HMA client (lookup scoped to configured banks, add-to-bank, index status); `check()` gate; signed media URL helper | core |
 | `@tskit/express` | `tskitRouter(ts, { getUser })`: webhook endpoint (raw body), JSON API for components, static UI bundle; `requireActive(ts, …)` middleware | core, ui, express (peer) |
+| `@tskit/sveltekit` | `tskitHandle(ts, { getUser })`: a `handle` hook for the webhook, the JSON API and the UI bundle (`createFetchHandler` + `createUiServer`); `requireActive(ts, user)` for loads, actions and endpoints | core, ui, @sveltejs/kit (peer) |
 | `@tskit/ui` | framework-free Web Components (`<ts-report-button>`, `<ts-appeal-form>`, `<ts-moderation-notice>`, `<ts-notifications>`, `<ts-my-reports>`, `<ts-upload-status>`) + SSR HTML helpers | none |
 | `@tskit/cli` | `tskit sync` (diff + apply), `tskit doctor`, `tskit webhooks replay` | core, media |
 | `@tskit/testing` | `Moderator` (`Moderator.fromConfig('tskit.config.js')`): find/lock/decide jobs (GraphQL and UI-driving variants); `waitForJob`, `waitForBankIndex`, `resetQueues`; synthetic image fixtures; `browserEnv()` + `tskit-install-browser` | core, media, @playwright/test (peer) |
@@ -411,6 +412,8 @@ Result: done. T&S code went from ~1,090 lines (`setup-coop.js` + `coopGraphql.js
 | @types/express | 5.0.6 | root dev | MIT |
 | express | ^5.0.0 (5.3.0 in dev) | peer of `@tskit/express` | MIT |
 | @playwright/test | ^1.50.0 (1.65.2 in dev) | peer of `@tskit/testing` | Apache-2.0 |
+| @sveltejs/kit | ^3.0.0 (3.5.2 in dev) | peer of `@tskit/sveltekit` | MIT |
+| @sveltejs/vite-plugin-svelte, svelte, vite | 7.3.3, 5.60.2, 8.4.1 | `@tskit/sveltekit` dev (builds its test app) | MIT |
 | multer | ^2.5.0 (2.5.0) | `examples/express` (upload parsing) | MIT |
 | jpeg-js | ^0.4.4 (0.4.4) | `examples/shared` (JPEG test fixtures, `images.js`) | BSD-3-Clause |
 

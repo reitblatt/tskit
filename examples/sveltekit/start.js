@@ -12,7 +12,8 @@ process.env.APP_URL ??= `http://localhost:${process.env.PORT}`;
 // adapter-node takes the request's origin from ORIGIN (else https://<host>); SvelteKit's CSRF check
 // rejects form posts whose Origin header doesn't match it.
 process.env.ORIGIN ??= process.env.APP_URL;
-// Multipart posts carry an image of up to MAX_IMAGE_BYTES (adapter-node's default limit is 512 kB).
+// Multipart posts carry an image of up to MAX_IMAGE_BYTES, and Coop's webhook up to 1 MB
+// (adapter-node's default limit is 512 kB).
 process.env.BODY_SIZE_LIMIT ??= String(MAX_IMAGE_BYTES + 1024 * 1024);
 
 await import('./build/index.js');
