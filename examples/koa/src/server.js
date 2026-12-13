@@ -9,13 +9,13 @@ import Router from '@koa/router';
 import { extOf, GATE_STATUS, MAX_IMAGE_BYTES, newId, now, POST_CREATED, requireSecret, sniffImage, validSignup } from '@tskit-examples/shared/app';
 import { debugItem } from '@tskit-examples/shared/debug';
 import { databaseUrl, framework } from '@tskit-examples/shared/frameworks';
+import { requireActive, tskitMiddleware } from '@tskit/koa';
 import { createMediaSigner } from '@tskit/media';
 import Koa from 'koa';
 import { MulterError } from 'multer';
 
 import { ensureDatabase, openDb } from './db.js';
 import { makeTrustSafety, migrateQueue, startSyncWorker, syncToCoop } from './trust-safety.js';
-import { tskitRoutes } from './tskit-routes.js';
 import * as V from './views.js';
 
 const PORT = Number(process.env.PORT ?? framework('koa').port);
@@ -125,7 +125,8 @@ app.use(async (ctx, next) => {
 });
 
 // The session user, and their account state (suspension, unread notices) read at most once per
-// request: a page renders the banner, the badge and the forms from the same read.
+// request for the page: it renders the banner, the badge and the forms from the same read.
+// requireActive, on the routes suspended users can't use, checks suspension with a read of its own.
 app.use(async (ctx, next) => {
   const id = ctx.cookies.get('sid', { signed: true });
   ctx.state.user = id ? await db('users').where({ id }).first() : undefined;
@@ -134,8 +135,9 @@ app.use(async (ctx, next) => {
   await next();
 });
 
-// Coop's webhooks need the raw body, so these come before the body parser.
-app.use(tskitRoutes(ts, { userOf: (ctx) => ctx.state.user }));
+// tskit's webhook, JSON API and UI bundle under /tskit. Coop's webhooks need the raw body, so this
+// comes before the body parser.
+app.use(tskitMiddleware(ts, { getUser: (ctx) => ctx.state.user && { id: ctx.state.user.id } }));
 
 const router = new Router();
 
@@ -151,11 +153,13 @@ router.get('/media/:file', async (ctx) => {
 });
 
 const requireUser = (ctx, next) => (ctx.state.user ? next() : ctx.redirect('/login'));
-const requireActive = async (ctx, next) => {
-  if (!ctx.state.user) return ctx.redirect('/login');
-  if (!(await ctx.state.account()).active) return ctx.page('Suspended', '<p>Your account is suspended.</p>', 403);
-  return next();
-};
+const activeUser = [
+  requireUser,
+  requireActive(ts, {
+    getUser: (ctx) => ctx.state.user,
+    onBlocked: (ctx) => ctx.page('Suspended', '<p>Your account is suspended.</p>', 403),
+  }),
+];
 const isActive = async (ctx) => Boolean((await ctx.state.account())?.active);
 
 router.get('/healthz', (ctx) => (ctx.body = { ok: true }));
@@ -217,7 +221,7 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: MAX_IMAGE_BYTES, files: 1, fields: 2, fieldSize: 64 * 1024, parts: 3 },
 });
-router.post('/posts', requireActive, upload.single('image'), async (ctx) => {
+router.post('/posts', ...activeUser, upload.single('image'), async (ctx) => {
   const title = field(ctx.request.body.title)?.trim();
   const body = field(ctx.request.body.body)?.trim();
   if (!title || !body) return back(ctx, '/', 'Title and body are required');
@@ -299,12 +303,12 @@ router.get('/posts/:id/image', async (ctx) => {
 
 // Only published posts can be edited: an author could otherwise swap in worse content after review.
 const editable = (post, user) => post && post.author_id === user.id && post.status === 'published';
-router.get('/posts/:id/edit', requireActive, async (ctx) => {
+router.get('/posts/:id/edit', ...activeUser, async (ctx) => {
   const post = await getPost(ctx.params.id);
   if (!editable(post, ctx.state.user)) return notFound(ctx);
   await ctx.page('Edit', V.editPostForm({ post }));
 });
-router.post('/posts/:id/edit', requireActive, async (ctx) => {
+router.post('/posts/:id/edit', ...activeUser, async (ctx) => {
   const post = await getPost(ctx.params.id);
   const title = field(ctx.request.body.title)?.trim();
   const body = field(ctx.request.body.body)?.trim();
@@ -329,7 +333,7 @@ router.post('/posts/:id/delete', requireUser, async (ctx) => {
   back(ctx, '/me', 'Post deleted');
 });
 
-router.post('/posts/:id/comments', requireActive, async (ctx) => {
+router.post('/posts/:id/comments', ...activeUser, async (ctx) => {
   const post = await getPost(ctx.params.id);
   if (!post || post.status !== 'published') return notFound(ctx);
   const body = field(ctx.request.body.body)?.trim();

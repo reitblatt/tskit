@@ -11,9 +11,10 @@
       "@tskit/kysely": ["./packages/kysely/src/index.ts"],
       "@tskit/media": ["./packages/media/src/index.ts"],
       "@tskit/express": ["./packages/express/src/index.ts"],
+      "@tskit/koa": ["./packages/koa/src/index.ts"],
       "@tskit/testing": ["./packages/testing/src/index.ts"],
       "@tskit/ui": ["./packages/ui/src/index.ts"]
     }
   },
-  "include": ["packages/core/test", "packages/kysely/test", "packages/cli/test"]
+  "include": ["packages/core/test", "packages/kysely/test", "packages/cli/test", "packages/koa/test"]
 }

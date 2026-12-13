@@ -23,8 +23,9 @@ Depend on `"@tskit-examples/shared": "workspace:*"` and use these instead of wri
 
 The tskit packages are `@tskit/core` (`createTrustSafety`, `ts.http.handle()`, `sqlStorage`),
 `@tskit/kysely`, `@tskit/media` (`hmaMedia`, `createMediaSigner`), `@tskit/ui` (HTML helpers and the
-Web Components bundle in `uiDir`) and `@tskit/cli`. `@tskit/express` is for Express only: other
-examples wire `ts.http.handle()` and `ts.handleWebhook()` themselves (section 6).
+Web Components bundle in `uiDir`) and `@tskit/cli`. `@tskit/express` and `@tskit/koa` (`tskitMiddleware`)
+are for Express and Koa only: other examples wire `ts.http.handle()` and `ts.handleWebhook()`
+themselves (section 6).
 
 ## 2. Entities and Coop config
 
