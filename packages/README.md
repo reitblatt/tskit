@@ -165,9 +165,9 @@ export const handle = async ({ event, resolve }) => (await tskit(event.request, 
 `@tskit/nuxt` wraps `createFetchHandler` and `createUiServer` in an h3 event handler. On Nitro's
 Node presets it builds the `Request` from the Node request with `Readable.toWeb`, so bodies stream
 with backpressure. Nitro 2's other presets (Deno, Bun, edge and serverless runtimes) call the app
-with a mock Node request (node-mock-http) carrying the runtime's body, already received as bytes or
-a stream; it reads that body. It returns `undefined` for paths that aren't tskit's without reading
-their bodies:
+with a mock Node request (node-mock-http) carrying the runtime's body as bytes, a string (AWS
+Lambda, Stormkit, Azure) or a stream; it reads that body. It returns `undefined` for paths that
+aren't tskit's without reading their bodies:
 
 ```ts
 // server/routes/tskit/[...path].ts
@@ -198,11 +198,13 @@ requireActive(() => useTrustSafety(), {
 
 `tskitHandler`'s `basePath` is the full path as the browser sends it, wherever the handler's app is
 mounted (under h3's `app.use('/prefix', …)`, `/prefix/tskit`). `except` paths match h3's
-`event.path`: decoded, and relative to that mount, as `@tskit/express`'s match `req.path`.
+`event.path`: decoded, and relative to that mount, as `@tskit/express`'s `except` paths match
+`req.path`.
 
 Put `tskitHandler` before anything that reads the request body. On Node, a body h3's `readRawBody`
 or `readBody` already read is reused byte for byte, as is a `Buffer` a parser kept as `rawBody`;
-one read any other way is a 500. As server middleware it answers its paths and lets every other
+one read any other way is a 500. On the other presets, reading a body given as bytes or a string
+leaves it there to reuse, and a stream already read is a 500. As server middleware it answers its paths and lets every other
 request through.
 
 ## 3. Tables

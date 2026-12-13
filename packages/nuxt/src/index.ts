@@ -1,5 +1,5 @@
 import type { IncomingMessage } from 'node:http';
-import { Readable } from 'node:stream';
+import * as nodeStream from 'node:stream';
 
 import { type AnyTrustSafety, createFetchHandler, type FetchHandler, normalizeBasePath } from '@tskit/core';
 import { createUiServer } from '@tskit/ui/serve';
@@ -46,12 +46,18 @@ const RAW_BODY = Symbol.for('h3RawBody');
 /** Bytes as they were sent: a string a body parser decoded may not be. */
 const isBytes = (v: unknown): v is Uint8Array | ArrayBuffer => v instanceof Uint8Array || v instanceof ArrayBuffer;
 
+// `isDisturbed` (Node 16.8+) is missing from @types/node.
+const { isDisturbed, Readable } = nodeStream as typeof nodeStream & { isDisturbed: (stream: ReadableStream) => boolean };
+
+/** A stream something has read from: locked, or read and released (as `pipeTo` leaves it). */
+const isRead = (stream: ReadableStream) => stream.locked || isDisturbed(stream);
+
 /**
  * The body to hand `createFetchHandler`, without buffering it:
  * - the Fetch request's body where h3 has one (`event.web`, h3's `toWebHandler`);
  * - on a node-mock-http request (Nitro 2's non-Node presets and its in-process `$fetch` call the
- *   app with one; `'__unenv__' in req`), its `body`: bytes, a stream, a string (encoded as UTF-8,
- *   as `fetch` encodes it), or none;
+ *   app with one; `'__unenv__' in req`), its `body`: bytes, a stream nothing has read, a string
+ *   (encoded as UTF-8, as `fetch` encodes it), or none;
  * - exact bytes h3's `readRawBody` (and so `readBody`) or a parser kept as `rawBody`/`body`;
  * - else the Node request as a stream with backpressure (`Readable.toWeb`; h3's `toWebRequest`
  *   queues the whole body as it arrives).
@@ -59,9 +65,9 @@ const isBytes = (v: unknown): v is Uint8Array | ArrayBuffer => v instanceof Uint
  */
 async function bodyOf(event: H3Event): Promise<{ body: Body; streamed: boolean } | typeof ALREADY_READ> {
   const web = event.web?.request;
-  if (web) return web.bodyUsed || web.body?.locked ? ALREADY_READ : { body: web.body, streamed: false };
+  if (web) return web.bodyUsed || (web.body && isRead(web.body)) ? ALREADY_READ : { body: web.body, streamed: false };
   const given = (event as { _requestBody?: Body | null })._requestBody;
-  if (given !== undefined) return given instanceof ReadableStream && given.locked ? ALREADY_READ : { body: given, streamed: false };
+  if (given !== undefined) return given instanceof ReadableStream && isRead(given) ? ALREADY_READ : { body: given, streamed: false };
   const req = event.node.req as IncomingMessage & { [RAW_BODY]?: Promise<unknown>; rawBody?: unknown; body?: unknown };
   if (req[RAW_BODY]) {
     const raw = await req[RAW_BODY];
@@ -71,7 +77,7 @@ async function bodyOf(event: H3Event): Promise<{ body: Body; streamed: boolean }
     const { body } = req;
     if (body === null || body === undefined) return { body: undefined, streamed: false };
     if (isBytes(body) || typeof body === 'string') return { body, streamed: false };
-    return body instanceof ReadableStream && !body.locked ? { body, streamed: false } : ALREADY_READ;
+    return body instanceof ReadableStream && !isRead(body) ? { body, streamed: false } : ALREADY_READ;
   }
   for (const cached of [req.rawBody, req.body]) if (isBytes(cached)) return { body: cached, streamed: false };
   if ('body' in req || 'rawBody' in req || req.readableDidRead || req.readableEnded) return ALREADY_READ;
@@ -99,7 +105,9 @@ export interface TskitHandlerOptions {
  * Nitro route (`server/routes/tskit/[...path].ts`) or as server middleware. Paths match as sent:
  * case-sensitively, and only when URL normalization (dot segments, `\`) leaves them unchanged.
  * Put it before anything that reads the request body; one that has read it is a 500 here, unless
- * its exact bytes were kept (h3's `readRawBody`, a `rawBody` buffer).
+ * its bytes are still there: on Node, those h3's `readRawBody` or `readBody` kept or a `Buffer` a
+ * parser kept as `rawBody`; on Nitro's non-Node presets, a body the runtime gave as bytes or a
+ * string (only a stream is used up by reading).
  */
 export function tskitHandler(ts: TrustSafetySource, opts: TskitHandlerOptions): EventHandler<EventHandlerRequest, Promise<Response | undefined>> {
   const base = normalizeBasePath(opts.basePath);

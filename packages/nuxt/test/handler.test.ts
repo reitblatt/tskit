@@ -1,7 +1,7 @@
 import { Agent, createServer, request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { createApp, createError, setResponseHeader, createRouter, defineEventHandler, getHeader, type H3Event, readBody, readRawBody, toNodeListener, toWebHandler } from 'h3';
+import { createApp, createError, createRouter, defineEventHandler, getHeader, type H3Event, readBody, readRawBody, setResponseHeader, toNodeListener, toWebHandler } from 'h3';
 import { callNodeRequestHandler } from 'node-mock-http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -315,6 +315,23 @@ describe('tskitHandler', () => {
     expect(await call('/tskit/api/me/notifications/read', null, { 'x-user': 'u_mock' })).toEqual({ status: 415, body: { error: 'Send JSON: Content-Type application/json' } });
     expect((await call('/tskit/api/me/notifications/read', null, { 'content-type': 'application/json', 'x-user': 'u_mock' })).status).toBe(200);
     expect((await call('/tskit/webhook', undefined)).status).toBe(401);
+  });
+
+  it('500s for a mock request body stream an earlier handler read, and reuses one given as bytes', async () => {
+    const h3 = createApp();
+    h3.use(defineEventHandler(async (e) => void (await readRawBody(e))));
+    h3.use(tskitHandler(app.ts, { getUser: () => null }));
+    const listener = toNodeListener(h3);
+    const body = actionBody({ effect: 'warn', item: { id: 'p_1', typeId: 'T_post' }, moderator: true, reason: 'mock read first' });
+    const send = async (b: unknown) => {
+      const res = await callNodeRequestHandler(listener as never, { url: '/tskit/webhook', method: 'POST', headers: { 'coop-signature': signBody(body) }, body: b as never });
+      return { status: res.status, body: JSON.parse(await new Response(res.body as ConstructorParameters<typeof Response>[0]).text()) };
+    };
+    expect(await send(new Blob([body]).stream())).toEqual({
+      status: 500,
+      body: { error: 'request body already read: put tskitHandler before anything that reads the request body' },
+    });
+    expect(await send(new TextEncoder().encode(body))).toMatchObject({ status: 200, body: { ok: true } });
   });
 
   it('does not take a body a parser decoded to a string as the bytes sent', async () => {
