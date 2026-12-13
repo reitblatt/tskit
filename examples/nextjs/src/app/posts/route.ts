@@ -1,10 +1,11 @@
 import { extOf, GATE_STATUS, MAX_IMAGE_BYTES, newId, POST_CREATED, sniffImage } from '@tskit-examples/shared/app';
+import { requireActive } from '@tskit/next';
 
 import { readBody, seeOther } from '@/lib/body';
 import { prisma } from '@/lib/db';
 import { media } from '@/lib/media';
 import { currentUser } from '@/lib/session';
-import { postRef, syncToCoop, tskit, userRef } from '@/lib/tskit';
+import { postRef, syncToCoop, tskit } from '@/lib/tskit';
 import { withFlash } from '@/lib/urls';
 
 const back = (path: string, flash: string) => seeOther(withFlash(path, flash));
@@ -13,8 +14,9 @@ const back = (path: string, flash: string) => seeOther(withFlash(path, flash));
 export async function POST(req: Request) {
   const user = await currentUser();
   if (!user) return seeOther('/login');
+  // A suspended user gets forbidden(): an empty 403.
+  await requireActive(tskit, user);
   const ts = await tskit();
-  if (!(await ts.isActive(userRef(user.id)))) return new Response('Your account is suspended.', { status: 403 });
   // The image plus the form's text fields, counted as they arrive: chunked bodies have no content-length.
   const raw = await readBody(req, MAX_IMAGE_BYTES + 64 * 1024);
   if (!raw) return back('/', 'Images must be under 10 MB');

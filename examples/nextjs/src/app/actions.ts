@@ -3,13 +3,14 @@
 // (syncToCoop) in the same transaction as the write, so Coop's rules see it and moderators see the
 // latest version. New posts are a route handler (app/posts/route.ts): multipart with the upload gate.
 import { newId, validSignup } from '@tskit-examples/shared/app';
+import { requireActive } from '@tskit/next';
 import { revalidatePath } from 'next/cache';
-import { forbidden, notFound, redirect } from 'next/navigation';
+import { notFound, redirect } from 'next/navigation';
 
 import { prisma } from '@/lib/db';
 import { media } from '@/lib/media';
-import { checkPassword, currentMe, currentUser, endSession, hashPassword, startSession } from '@/lib/session';
-import { commentRef, postRef, syncToCoop, userRef } from '@/lib/tskit';
+import { checkPassword, currentUser, endSession, hashPassword, startSession } from '@/lib/session';
+import { commentRef, postRef, syncToCoop, tskit, userRef } from '@/lib/tskit';
 import { withFlash } from '@/lib/urls';
 
 export type FormState = { error?: string } | undefined;
@@ -28,7 +29,7 @@ async function signedIn() {
 /** Posting, commenting and editing need an active (not suspended) account. */
 async function activeUser() {
   const user = await signedIn();
-  if (!(await currentMe())?.active) forbidden();
+  await requireActive(tskit, user);
   return user;
 }
 

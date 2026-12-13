@@ -1,4 +1,4 @@
-import { suspendedBannerHtml } from '@/lib/ui';
+import { suspendedBannerHtml } from '@tskit/ui/html';
 import Link from 'next/link';
 import type { ReactNode } from 'react';
 

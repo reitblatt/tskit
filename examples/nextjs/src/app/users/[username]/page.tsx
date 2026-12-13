@@ -1,4 +1,4 @@
-import { reportButtonHtml } from '@/lib/ui';
+import { reportButtonHtml } from '@tskit/ui/html';
 import { notFound } from 'next/navigation';
 
 import { FeedCard, when } from '@/components/post-card';

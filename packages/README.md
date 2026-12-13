@@ -10,6 +10,7 @@ of what follows.
 | `@tskit/core` | `defineConfig`, `createTrustSafety`: item sync, reports/appeals, webhooks, ledger, notifications, migrations; `createFetchHandler` (webhook + JSON API on `Request`/`Response`) |
 | `@tskit/kysely` | `kyselyStorage(db)` for Postgres and SQLite, `nodeSqlite` (`node:sqlite` for Kysely) |
 | `@tskit/express` | `tskitRouter` (webhook + JSON API + UI bundle), `requireActive` |
+| `@tskit/next` | `createRouteHandlers` (webhook + JSON API + UI bundle as a Next.js App Router catch-all route), `requireActive` |
 | `@tskit/ui` | Web Components (`<ts-report-button>`, `<ts-my-reports>`, `<ts-notifications>`, `<ts-appeal-form>`, …) and SSR helpers (`@tskit/ui/html`, no Node APIs); `createUiServer`/`serveUi` (`@tskit/ui/serve`) and `uiDir` serve the bundle |
 | `@tskit/media` | HMA upload gate, add-to-bank, signed media URLs |
 | `@tskit/cli` | `tskit sync`, `tskit doctor`, `tskit migrations sql`, `tskit migrate`, `tskit webhooks list/replay` |
@@ -157,6 +158,33 @@ export const handle = async ({ event, resolve }) => (await tskit(event.request, 
 - Pages, including browser code, import the HTML helpers from `@tskit/ui/html`.
 - Hooks and `{ tx }` are typed by your storage's transaction type: with `kyselyStorage(db)`, `tx`
   is a `Kysely<DB>`.
+
+### Next.js (App Router)
+
+`@tskit/next` is that handler as a catch-all route, plus a suspension gate:
+
+```ts
+// app/tskit/[...path]/route.ts
+import { createRouteHandlers } from '@tskit/next';
+
+// `ts`, or a function returning it (or a promise of it) for an instance started asynchronously.
+// getUser runs in the route handler, so cookies() from next/headers works in it.
+export const { GET, POST, PUT, PATCH, DELETE } = createRouteHandlers(ts, { getUser: async () => currentUser() });
+```
+
+```ts
+// A server action, page or route handler that only active users may use.
+import { requireActive } from '@tskit/next';
+
+await requireActive(ts, user); // forbidden() for a suspended user; null (signed out) passes
+```
+
+- The route's folder is `basePath` (default `/tskit`, so `app/tskit/[...path]`); other paths below
+  it answer a JSON 404.
+- `requireActive` calls Next.js's `forbidden()`: enable `experimental.authInterrupts` in
+  `next.config` and add `app/forbidden.tsx`. In a route handler it answers an empty 403.
+- Leave `@tskit/next` out of `serverExternalPackages`: it imports `next/navigation`, which Next.js's
+  bundler resolves for the route's layer.
 
 ## 3. Tables
 
