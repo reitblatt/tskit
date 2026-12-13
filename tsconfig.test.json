@@ -11,6 +11,7 @@
       "@tskit/kysely": ["./packages/kysely/src/index.ts"],
       "@tskit/media": ["./packages/media/src/index.ts"],
       "@tskit/express": ["./packages/express/src/index.ts"],
+      "@tskit/koa": ["./packages/koa/src/index.ts"],
       "@tskit/testing": ["./packages/testing/src/index.ts"],
       "@tskit/ui": ["./packages/ui/src/index.ts"]
     }

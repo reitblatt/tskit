@@ -10,6 +10,7 @@ of what follows.
 | `@tskit/core` | `defineConfig`, `createTrustSafety`: item sync, reports/appeals, webhooks, ledger, notifications, migrations; `createFetchHandler` (webhook + JSON API on `Request`/`Response`) |
 | `@tskit/kysely` | `kyselyStorage(db)` for Postgres and SQLite, `nodeSqlite` (`node:sqlite` for Kysely) |
 | `@tskit/express` | `tskitRouter` (webhook + JSON API + UI bundle), `requireActive` |
+| `@tskit/koa` | `tskitMiddleware` (webhook + JSON API + UI bundle), `requireActive`, for Koa |
 | `@tskit/ui` | Web Components (`<ts-report-button>`, `<ts-my-reports>`, `<ts-notifications>`, `<ts-appeal-form>`, …) and SSR helpers (`@tskit/ui/html`, no Node APIs); `createUiServer`/`serveUi` (`@tskit/ui/serve`) and `uiDir` serve the bundle |
 | `@tskit/media` | HMA upload gate, add-to-bank, signed media URLs |
 | `@tskit/cli` | `tskit sync`, `tskit doctor`, `tskit migrations sql`, `tskit migrate`, `tskit webhooks list/replay` |
@@ -157,6 +158,25 @@ export const handle = async ({ event, resolve }) => (await tskit(event.request, 
 - Pages, including browser code, import the HTML helpers from `@tskit/ui/html`.
 - Hooks and `{ tx }` are typed by your storage's transaction type: with `kyselyStorage(db)`, `tx`
   is a `Kysely<DB>`.
+
+### Koa
+
+`@tskit/koa` serves the same routes as Koa middleware, on `createFetchHandler` and
+`createUiServer`, so paths, limits and errors are theirs. Other paths go to `next`, bodies unread:
+
+```js
+import { requireActive, tskitMiddleware } from '@tskit/koa';
+
+// After your session middleware, before any body parser: the webhook needs the raw bytes.
+app.use(tskitMiddleware(ts, { getUser: (ctx) => ctx.state.user && { id: ctx.state.user.id } }));
+
+// 403 for suspended users, or your own answer.
+const active = requireActive(ts, { getUser: (ctx) => ctx.state.user, onBlocked: (ctx) => ctx.redirect('/account') });
+router.post('/posts', active, createPost);
+```
+
+`getUser` and `onBlocked` get your `ctx` as typed; `basePath` is the same option as
+`createFetchHandler`'s. A request body something read first is a 500 saying so.
 
 ## 3. Tables
 
