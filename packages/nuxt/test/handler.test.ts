@@ -1,7 +1,7 @@
-import { createServer, request as httpRequest, type Server } from 'node:http';
+import { Agent, createServer, request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { createApp, createRouter, defineEventHandler, getHeader, type H3Event, readRawBody, toNodeListener } from 'h3';
+import { createApp, createError, createRouter, defineEventHandler, getHeader, type H3Event, readBody, readRawBody, toNodeListener, toWebHandler } from 'h3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { requireActive, tskitHandler } from '@tskit/nuxt';
@@ -83,6 +83,25 @@ function postUnending(path: string, size: number): Promise<{ status: number; con
   });
 }
 
+/**
+ * One request with `path` sent exactly as given (fetch would normalize it) and any method or
+ * headers. Resolves to the status, headers and body.
+ */
+function rawRequest(url: string, path: string, init: { method?: string; headers?: Record<string, string>; body?: string | Buffer; agent?: Agent } = {}) {
+  return new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
+    const { hostname, port } = new URL(url);
+    const req = httpRequest({ hostname, port, path, method: init.method ?? 'GET', headers: init.headers, agent: init.agent, setHost: !init.headers?.host });
+    req.on('error', reject);
+    req.on('response', (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c: string) => (body += c));
+      res.on('end', () => resolve({ status: res.statusCode!, headers: res.headers, body }));
+    });
+    req.end(init.body);
+  });
+}
+
 describe('tskitHandler', () => {
   it('verifies webhooks against the raw body and passes the delivery id', async () => {
     const body = actionBody({ effect: 'warn', item: { id: 'p_1', typeId: 'T_post' }, moderator: true });
@@ -160,6 +179,112 @@ describe('tskitHandler', () => {
       expect(r.headers.get('content-type') ?? '', path).not.toMatch(/javascript/);
     }
     expect(sourceCalls).toBe(before);
+  });
+
+  it('leaves a keep-alive connection usable after answering without reading the body', async () => {
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    try {
+      const big = Buffer.alloc(2 * 1024 * 1024, 0x20);
+      for (const [path, headers] of [
+        ['/tskit/api/me/notifications/read', { 'content-type': 'text/plain', 'x-user': 'u_ka' }],
+        ['/tskit/webhook', { 'content-type': 'application/json', 'content-length': String(big.length) }],
+      ] as const) {
+        const method = path === '/tskit/webhook' ? 'PUT' : 'POST';
+        const first = await rawRequest(web.url, path, { method, headers, body: big, agent });
+        expect(first.status, path).toBe(path === '/tskit/webhook' ? 405 : 415);
+        const second = await Promise.race([
+          rawRequest(web.url, '/tskit/api/config', { agent }),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`stalled after ${path}`)), 3000)),
+        ]);
+        expect(second.status, path).toBe(200);
+      }
+    } finally {
+      agent.destroy();
+    }
+  });
+
+  it('reuses the exact bytes h3 already read, and 500s for a body read without them', async () => {
+    const body = actionBody({ effect: 'warn', item: { id: 'p_1', typeId: 'T_post' }, moderator: true, reason: 'read first' });
+    for (const [label, reader, status] of [
+      ['readRawBody', (e: H3Event) => readRawBody(e), 200],
+      ['readBody', (e: H3Event) => readBody(e), 200],
+      [
+        'the Node stream',
+        async (e: H3Event) => {
+          for await (const _ of e.node.req) void _;
+        },
+        500,
+      ],
+    ] as const) {
+      const h3 = createApp();
+      h3.use(defineEventHandler(async (e) => void (await reader(e))));
+      h3.use(tskitHandler(app.ts, { getUser: () => null }));
+      const s = await listen(h3);
+      try {
+        const res = await fetch(`${s.url}/tskit/webhook`, { method: 'POST', body, headers: { 'content-type': 'application/json', 'coop-signature': signBody(body) } });
+        expect(res.status, label).toBe(status);
+        if (status === 500) expect(await res.json()).toEqual({ error: 'request body already read: put tskitHandler before anything that reads the request body' });
+        else expect(await res.json(), label).toMatchObject({ ok: true });
+      } finally {
+        await s.close();
+      }
+    }
+  });
+
+  it("reads the Fetch request's body where h3 has one (Nitro's non-Node presets)", async () => {
+    const h3 = createApp();
+    h3.use(tskitHandler(app.ts, { getUser }));
+    const handle = toWebHandler(h3);
+    const body = actionBody({ effect: 'warn', item: { id: 'p_1', typeId: 'T_post' }, moderator: true, reason: 'web' });
+    const res = await handle(new Request('http://app.test/tskit/webhook', { method: 'POST', body, headers: { 'coop-signature': signBody(body) } }));
+    expect(await res.json()).toMatchObject({ ok: true, outcome: 'applied warn' });
+    const read = await handle(new Request('http://app.test/tskit/api/me/notifications/read', { method: 'POST', body: '{}', headers: { 'content-type': 'application/json', 'x-user': 'u_web' } }));
+    expect(read.status).toBe(200);
+    const bad = await handle(new Request('http://app.test/tskit/api/reports', { method: 'POST', body: '{"a":', headers: { 'content-type': 'application/json', 'x-user': 'u_web' } }));
+    expect([bad.status, await bad.json()]).toEqual([400, { error: 'Invalid JSON' }]);
+  });
+
+  it('answers with a malformed Host header, and leaves other routes working', async () => {
+    for (const [path, status] of [
+      ['/tskit/api/config', 200],
+      ['/tskit/ui/elements.js', 200],
+      ['/echo', 200],
+    ] as const) {
+      const res = await rawRequest(web.url, path, { method: path === '/echo' ? 'POST' : 'GET', headers: { host: 'bad host[' }, body: path === '/echo' ? 'hi' : undefined });
+      expect(res.status, path).toBe(status);
+    }
+  });
+
+  it('matches only paths URL normalization leaves unchanged', async () => {
+    for (const path of ['/x/../tskit/api/me', '/tskit/x/../api/me', '/tskit/%2e%2e/tskit/api/me', '/tskit\\api/me']) {
+      const res = await rawRequest(web.url, path, { headers: { 'x-user': 'u_norm' } });
+      expect(res.status, path).toBe(404);
+    }
+  });
+
+  it('answers methods a Request cannot carry with a JSON 405', async () => {
+    for (const [path, allow] of [
+      ['/tskit/webhook', 'POST'],
+      ['/tskit/api/me', 'GET, HEAD, POST'],
+      ['/tskit/ui/elements.js', 'GET, HEAD'],
+    ]) {
+      const res = await rawRequest(web.url, path!, { method: 'TRACE' });
+      expect([res.status, res.headers.allow, JSON.parse(res.body)], path).toEqual([405, allow, { error: 'Method not allowed' }]);
+    }
+  });
+
+  it("answers tskit's JSON 500 when tskit fails to start, and still serves the bundle", async () => {
+    const h3 = createApp();
+    h3.use(tskitHandler(() => Promise.reject(new Error('no database')), { getUser: () => null }));
+    const s = await listen(h3);
+    try {
+      for (const res of [await fetch(`${s.url}/tskit/api/config`), await fetch(`${s.url}/tskit/webhook`, { method: 'POST', body: '{}' })]) {
+        expect([res.status, await res.json()]).toEqual([500, { error: 'Something went wrong' }]);
+      }
+      expect((await fetch(`${s.url}/tskit/ui/elements.js`)).status).toBe(200);
+    } finally {
+      await s.close();
+    }
   });
 
   it('answers 500 JSON when getUser throws', async () => {
@@ -251,15 +376,66 @@ describe('requireActive', () => {
     expect(await (await call('/tskit/api/me', { user: 'u_susp' })).json()).toMatchObject({ active: false });
   });
 
-  it('as middleware: lets suspended users through `except`, and answers with onBlocked', async () => {
-    const s = await serve({ except: ['/account', /^\/appeal\/\d+$/], onBlocked: () => ({ blocked: true }) });
+  it('as middleware: lets suspended users through `except`, matching the path h3 routes on', async () => {
+    const s = await serve({ except: ['/account', /^\/appeal\/\d+$/] });
     try {
-      const get = async (path: string, user: string) => (await fetch(`${s.url}${path}`, { headers: { 'x-user': user } })).json();
-      expect(await get('/feed', 'u_susp')).toEqual({ blocked: true });
-      expect(await get('/feed', 'u_rep')).toEqual({ ok: true });
-      expect(await get('/account/settings', 'u_susp')).toEqual({ ok: true });
-      expect(await get('/appeal/12', 'u_susp')).toEqual({ ok: true });
-      expect(await get('/appeal/x', 'u_susp')).toEqual({ blocked: true });
+      const status = async (path: string, user: string) => (await rawRequest(s.url, path, { method: 'POST', headers: { 'x-user': user } })).status;
+      expect(await status('/feed', 'u_susp')).toBe(403);
+      expect(await status('/feed', 'u_rep')).toBe(200);
+      expect(await status('/account/settings', 'u_susp')).toBe(200);
+      expect(await status('/appeal/12', 'u_susp')).toBe(200);
+      expect(await status('/appeal/x', 'u_susp')).toBe(403);
+      // h3 and Nitro route these as sent, to whatever matches `/posts/…`, not `/account`.
+      expect(await status('/posts/../account', 'u_susp')).toBe(403);
+      expect(await status('/posts/%2e%2e/account', 'u_susp')).toBe(403);
+      expect(await status('/posts/%2E%2E/account?x=/account', 'u_susp')).toBe(403);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("stops the request with onBlocked's error in every documented use", async () => {
+    let sideEffects = 0;
+    const onBlocked = () => createError({ statusCode: 451, statusMessage: 'Blocked here' });
+    const h3 = createApp();
+    const router = createRouter();
+    const activeOnly = requireActive(app.ts, { getUser, onBlocked });
+    router.post(
+      '/awaited',
+      defineEventHandler(async (event) => {
+        await activeOnly(event);
+        sideEffects++;
+        return { ok: true };
+      }),
+    );
+    router.post(
+      '/on-request',
+      defineEventHandler({
+        onRequest: [activeOnly],
+        handler: () => {
+          sideEffects++;
+          return { ok: true };
+        },
+      }),
+    );
+    const mw = createApp();
+    mw.use(requireActive(app.ts, { getUser, onBlocked }));
+    mw.use(
+      defineEventHandler(() => {
+        sideEffects++;
+        return { ok: true };
+      }),
+    );
+    h3.use('/mw', mw.handler);
+    h3.use(router);
+    const s = await listen(h3);
+    try {
+      for (const path of ['/awaited', '/on-request', '/mw/x']) {
+        const res = await fetch(`${s.url}${path}`, { method: 'POST', headers: { 'x-user': 'u_susp' } });
+        expect([res.status, ((await res.json()) as { statusMessage: string }).statusMessage], path).toEqual([451, 'Blocked here']);
+        expect((await fetch(`${s.url}${path}`, { method: 'POST', headers: { 'x-user': 'u_rep' } })).status, path).toBe(200);
+      }
+      expect(sideEffects).toBe(3);
     } finally {
       await s.close();
     }
