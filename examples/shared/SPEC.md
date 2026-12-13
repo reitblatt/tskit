@@ -148,7 +148,7 @@ Labels are matched by text (`getByLabel`), buttons by role and name.
 
 `@tskit/express`, or `createFetchHandler` and `createUiServer` for a Web `Request`, do all of this.
 With the Fetch pair the app still hands them the request before anything reads its body (else tskit
-answers 500 to the webhook and to API requests with a body), supplies `getUser`, and routes the
+answers 500 to the webhook and to API requests with a JSON body), supplies `getUser`, and routes the
 same path it passes as `basePath` (a prefix of the request's full path). Otherwise mount under `/tskit`:
 
 - `POST /tskit/webhook`: the raw body, before any body parser (section 5).

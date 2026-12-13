@@ -79,8 +79,9 @@ const app = new Hono();
 // tskit's webhook, JSON API and UI bundle take Hono's Web `Request` as it is, before anything reads
 // its body: the webhook needs the raw bytes. `basePath` is matched against the request's full URL
 // path, not one relative to where this app is mounted, so the route and both handlers share
-// TSKIT_BASE. The pages' `uiScript()` (views.js) and the Coop webhook URL
-// (examples/shared/tskit-config.js) use the default `/tskit` too: change them with it.
+// TSKIT_BASE. The pages' `uiScript()` (views.js) uses the default `/tskit` too, and so does the
+// webhook URL from the shared examples/shared/tskit-config.js: override `webhookUrl` in
+// tskit.config.js and run `tskit sync` to tell Coop.
 const TSKIT_BASE = '/tskit';
 const tskit = createFetchHandler(ts, { basePath: TSKIT_BASE, getUser: (_request, c) => sessionUser(c) });
 const tskitUi = createUiServer({ basePath: TSKIT_BASE });
