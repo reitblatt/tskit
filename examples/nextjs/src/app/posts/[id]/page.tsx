@@ -1,4 +1,4 @@
-import { moderationNoticeHtml, reportButtonHtml, uploadStatusHtml } from '@/lib/ui';
+import { moderationNoticeHtml, reportButtonHtml, uploadStatusHtml } from '@tskit/ui/html';
 import { notFound } from 'next/navigation';
 
 import { addComment, deleteComment, deletePost } from '@/app/actions';

@@ -90,6 +90,9 @@ importers:
       '@tskit/media':
         specifier: workspace:*
         version: link:../../packages/media
+      '@tskit/next':
+        specifier: workspace:*
+        version: link:../../packages/next
       '@tskit/ui':
         specifier: workspace:*
         version: link:../../packages/ui

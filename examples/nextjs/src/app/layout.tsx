@@ -12,7 +12,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en">
       <head>
-        {/* uiScript(): the @tskit/ui Web Components, served by app/tskit/ui. */}
+        {/* uiScript(): the @tskit/ui Web Components, served by app/tskit/[...path]. */}
         <script type="module" src="/tskit/ui/elements.js" />
       </head>
       <body>{children}</body>

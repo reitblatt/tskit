@@ -1,4 +1,4 @@
-import { elementHtml } from '@/lib/ui';
+import { elementHtml } from '@tskit/ui/html';
 import { redirect } from 'next/navigation';
 
 import { RawHtml } from '@/components/raw-html';

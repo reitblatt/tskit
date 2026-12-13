@@ -42,11 +42,11 @@ example's Coop review queues and adds to its org's history and HMA banks.
 | `src/lib/tskit.ts` | loaders, relations, `canReport` and effects for `createTrustSafety`; signed media URLs and `hmaMedia`; `syncToCoop`, the one place writes queue a sync (`ts.enqueueSync(ref, { tx })`); `tskit()`, the process's instance |
 | `src/lib/prisma-storage.ts` | tskit's storage on Prisma: a `sqlStorage` executor over `$queryRawUnsafe` and interactive transactions, so `{ tx }` joins the app's `prisma.$transaction` |
 | `src/instrumentation-node.ts` | migrations, `ts.ready()` (the poller) before the server takes requests; shutdown |
-| `src/app/tskit/` | route handlers: `webhook` (raw body), `api/[[...path]]` (`ts.http.handle`), `ui/[...file]` (the Web Components bundle) |
-| `src/app/posts/route.ts` | `POST /posts` and the upload gate (`ts.media.check`) |
-| `src/app/actions.ts` | server actions: signup, edits, deletes, comments; the suspension gate (`currentMe()` in `src/lib/session.ts`: one `ts.me` read per request) |
+| `src/app/tskit/[...path]/route.ts` | `createRouteHandlers` (`@tskit/next`): the webhook (raw body), the JSON API as the signed-in user, and the Web Components bundle |
+| `src/app/posts/route.ts` | `POST /posts` and the upload gate (`ts.media.check`); `requireActive` answers a suspended user 403 |
+| `src/app/actions.ts` | server actions: signup, edits, deletes, comments; the suspension gate (`requireActive` from `@tskit/next`, which renders `forbidden()`) |
 | `src/app/media/[file]/route.ts` | signed media URLs for Coop and HMA |
-| `src/lib/ui.ts`, `src/components/raw-html.tsx` | `@tskit/ui` helpers and elements in the pages |
+| `src/components/raw-html.tsx` | `@tskit/ui/html` helpers and elements in the pages; `currentMe()` (`src/lib/session.ts`) reads `ts.me` once per request for the header and pages |
 | `prisma/` | the app's tables; tskit's are in the `tskit` Postgres schema, outside Prisma Migrate, and come from `ts.storage.migrate()` |
 
 ## Next.js specifics
@@ -58,12 +58,12 @@ example's Coop review queues and adds to its org's history and HMA banks.
   transactions at READ COMMITTED with a 90 s timeout (a webhook's dispatch can take up to 60 s).
 - **One instance per process.** Next.js bundles `instrumentation.ts` and each route separately, so
   the Prisma client and `tskit()` live on `globalThis`.
-- **Bundling.** `@tskit/ui` and `tskit.config.js` are loaded by Node (`import(/* turbopackIgnore: true */ …)`):
-  `serverExternalPackages` doesn't apply to workspace packages, and Turbopack rewrites
-  `@tskit/ui`'s `new URL('../dist/', import.meta.url)`. Installed from npm, `@tskit/ui` in
-  `serverExternalPackages` is enough.
+- **Bundling.** Turbopack bundles `@tskit/ui` and `@tskit/next`: pages use `@tskit/ui/html` (no Node
+  APIs), and `createRouteHandlers` serves the UI bundle from `@tskit/ui/serve`, which carries it in
+  its module rather than reading files next to it. `tskit.config.js` is loaded by Node
+  (`import(/* turbopackIgnore: true */ …)`).
 - **Shutdown.** `next start` runs with `NEXT_MANUAL_SIG_HANDLE=true`, so SIGTERM and SIGINT reach the
   app, which closes tskit and exits; Next.js offers no hook to stop accepting requests first.
 - **Status codes.** Form errors on signup and login come back through `useActionState` (200), and a
-  suspended user's server action renders `forbidden()` (`experimental.authInterrupts`). `POST /posts`
-  is a route handler, so it answers 403 itself.
+  suspended user's server action renders `forbidden()` (`requireActive`, with
+  `experimental.authInterrupts`). In `POST /posts`, a route handler, the same call answers an empty 403.

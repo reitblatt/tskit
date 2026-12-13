@@ -1,17 +1,19 @@
-import { forbidden, notFound, redirect } from 'next/navigation';
+import { requireActive } from '@tskit/next';
+import { notFound, redirect } from 'next/navigation';
 
 import { editPost } from '@/app/actions';
 import { Shell } from '@/components/shell';
 import type { SearchParams } from '@/lib/pages';
 import { getPost } from '@/lib/posts';
-import { currentMe, currentUser } from '@/lib/session';
+import { currentUser } from '@/lib/session';
+import { tskit } from '@/lib/tskit';
 
 export const metadata = { title: 'Edit' };
 
 export default async function EditPost({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: SearchParams }) {
   const user = await currentUser();
   if (!user) redirect('/login');
-  if (!(await currentMe())?.active) forbidden();
+  await requireActive(tskit, user);
   const post = await getPost((await params).id);
   if (!post || post.authorId !== user.id || post.status !== 'published') notFound();
   return (

@@ -1,4 +1,4 @@
-import { elementHtml, uploadStatusHtml } from '@/lib/ui';
+import { elementHtml, uploadStatusHtml } from '@tskit/ui/html';
 import { redirect } from 'next/navigation';
 
 import { deletePost } from '@/app/actions';
