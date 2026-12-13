@@ -7,11 +7,15 @@ import { requireSecret } from '@tskit-examples/shared/app';
 import { databaseUrl, framework } from '@tskit-examples/shared/frameworks';
 import { createFetchHandler } from '@tskit/core';
 import { createMediaSigner } from '@tskit/media';
+import { createUiServer } from '@tskit/ui/serve';
 import { createCookieSessionStorage, type RouterContextProvider } from 'react-router';
 
 import { openDb } from '../../database/db';
 import { userContext } from '../context';
 import { makeTrustSafety, type Media } from './trust-safety';
+
+/** Where tskit is served. app/routes.ts and root.tsx's `tskit-base` meta and script spell it too. */
+const TSKIT_BASE = '/tskit';
 
 /** `root`: the example's directory (tskit.config.js, .tskit/state.json, drizzle/). */
 export async function startServices(root: string) {
@@ -55,7 +59,12 @@ export async function startServices(root: string) {
     db,
     ts,
     /** tskit's webhook and JSON API (routes/tskit.ts), as the root middleware's session user. */
-    tskit: createFetchHandler(ts, { getUser: (_request, context: Readonly<RouterContextProvider>) => context.get(userContext) }),
+    tskit: createFetchHandler(ts, {
+      basePath: TSKIT_BASE,
+      getUser: (_request, context: Readonly<RouterContextProvider>) => context.get(userContext),
+    }),
+    /** tskit's UI bundle (routes/tskit.ts). */
+    tskitUi: createUiServer({ basePath: TSKIT_BASE }),
     media,
     signer,
     sessions,
