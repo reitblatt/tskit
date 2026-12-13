@@ -20,7 +20,7 @@ export default [
   route('account', 'routes/account.tsx'),
   route('media/:file', 'routes/media.ts'),
   // tskit: Coop's webhook, the JSON API of the @tskit/ui elements, and their script bundle, all in one
-  // module. Three exact routes so other /tskit paths reach the app's 404 page, case-sensitive as
+  // module. Three routes, not a /tskit/* splat, so other /tskit paths reach the app's 404 page, case-sensitive as
   // tskit's own matching is. The prefix is services' TSKIT_BASE.
   route('tskit/webhook', 'routes/tskit.ts', { id: 'tskit-webhook', caseSensitive: true }),
   route('tskit/api/*', 'routes/tskit.ts', { id: 'tskit-api', caseSensitive: true }),

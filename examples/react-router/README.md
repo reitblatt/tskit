@@ -49,7 +49,7 @@ example's Coop review queues and adds to its org's history and HMA banks.
 | `app/root.tsx` | middleware: the session user and one `ts.me()` per request on the router context; the layout's banner (`suspendedBannerHtml`) and unread count |
 | `app/.server/http.ts` | `requireActive` (`ts.isActive`), body limits for the app's forms |
 | `app/routes/posts.ts` | `POST /posts`: the upload gate (`ts.media.check`) |
-| `app/routes/tskit.ts` | the resource route for `/tskit/*`: `services.tskit` (`createFetchHandler`: the webhook with the raw body, the JSON API as the root middleware's session user) and `createUiServer` (the elements bundle) |
+| `app/routes/tskit.ts` | the resource route for `/tskit/webhook`, `/tskit/api/*` and `/tskit/ui/*`: `services.tskit` (`createFetchHandler`: the webhook with the raw body, the JSON API as the root middleware's session user) and `createUiServer` (the elements bundle) |
 | `app/routes/media.ts`, `debug-item.ts` | `/media/:file` (signed URLs) and the E2E debug route |
 | `server.js` | listening, and SIGTERM/SIGINT: stop accepting requests, then `ts.close()` |
 
