@@ -10,7 +10,7 @@ of what follows.
 | `@tskit/core` | `defineConfig`, `createTrustSafety`: item sync, reports/appeals, webhooks, ledger, notifications, migrations; `createFetchHandler` (webhook + JSON API on `Request`/`Response`) |
 | `@tskit/kysely` | `kyselyStorage(db)` for Postgres and SQLite, `nodeSqlite` (`node:sqlite` for Kysely) |
 | `@tskit/express` | `tskitRouter` (webhook + JSON API + UI bundle), `requireActive` |
-| `@tskit/nestjs` | `TskitModule.forRoot`/`forRootAsync` (webhook + JSON API + UI bundle on Nest's Express platform), `RequireActiveGuard` |
+| `@tskit/nestjs` | `TskitModule.forRoot`/`forRootAsync` (webhook + JSON API + UI bundle on Nest's Express platform), `RequireActiveGuard`, `@AllowSuspended()` |
 | `@tskit/ui` | Web Components (`<ts-report-button>`, `<ts-my-reports>`, `<ts-notifications>`, `<ts-appeal-form>`, …) and SSR helpers (`@tskit/ui/html`, no Node APIs); `createUiServer`/`serveUi` (`@tskit/ui/serve`) and `uiDir` serve the bundle |
 | `@tskit/media` | HMA upload gate, add-to-bank, signed media URLs |
 | `@tskit/cli` | `tskit sync`, `tskit doctor`, `tskit migrations sql`, `tskit migrate`, `tskit webhooks list/replay` |
@@ -123,8 +123,8 @@ written through `tx` commits with the decision.
 
 ### NestJS
 
-`@tskit/nestjs` declares the same routes as `tskitRouter`, as a global module (Nest's Express
-platform):
+`@tskit/nestjs` serves the same routes through `createFetchHandler` and `createUiServer`, from a
+global module (Nest's Express platform, Nest 11 or later):
 
 ```ts
 import { Module } from '@nestjs/common';
@@ -136,22 +136,29 @@ import { TskitModule } from '@tskit/nestjs';
     // Or TskitModule.forRoot({ trustSafety: ts, getUser }) with an instance you already have.
     TskitModule.forRootAsync({
       inject: [TRUST_SAFETY], // your provider of the createTrustSafety instance
+      // req.user set by middleware: getUser must see the user before guards run.
       useFactory: (ts) => ({ trustSafety: ts, getUser: (req) => req.user && { id: req.user.id } }),
     }),
   ],
 })
 export class AppModule {}
 
-// The webhook needs its raw body: turn Nest's parsers off (and add yours to your routes), or
-// keep them with `rawBody: true` (they then read JSON bodies first, at their own limit).
+// tskit's routes read their own bodies: turn Nest's parsers off and add yours to your routes.
 const app = await NestFactory.create(AppModule, { bodyParser: false });
 ```
 
-- `@UseGuards(RequireActiveGuard)` blocks suspended users (`ts.isActive`) with
-  `AccountSuspendedException`, a 403. App-wide (`{ provide: APP_GUARD, useClass: RequireActiveGuard }`),
-  mark the routes suspended users keep with `@AllowSuspended()`.
-- `basePath` (an option of both, default `/tskit`) is below Nest's global prefix, if any. Paths match
-  case-sensitively: one in another case is Nest's 404.
+- With Nest's parsers on, pass `rawBody: true`: the routes then read Nest's copy of the bytes (not
+  for a compressed body, which answers 500), after Nest's parsers applied their own limits.
+- `RequireActiveGuard` blocks suspended users (`ts.isActive`) with `AccountSuspendedException`, a
+  403. It sees only the user `getUser` sees when it runs: per route, list it after any guard that
+  signs the user in (`@UseGuards(AuthGuard, RequireActiveGuard)`). App-wide
+  (`{ provide: APP_GUARD, useClass: RequireActiveGuard }`) it runs before every controller's own
+  guards, so the user must come from middleware; mark the routes suspended users keep with
+  `@AllowSuspended()`. tskit's own routes are, so suspended users can appeal. On a controller,
+  `@AllowSuspended(false)` on a handler takes it back for that handler.
+- `basePath` (an option of both, default `/tskit`) is below Nest's global prefix, if any, and
+  version-neutral under URI versioning. The global prefix matches by Nest's rules (in any case, by
+  default); below it, paths match case-sensitively, and one in another case is Nest's 404.
 
 ### Frameworks on `Request`/`Response`
 
@@ -179,7 +186,7 @@ export const handle = async ({ event, resolve }) => (await tskit(event.request, 
   it is a 415: a cross-site page can send that header only after a CORS preflight, so a form, a
   no-cors `fetch` or `navigator.sendBeacon` can't change a signed-in user's state. Adapters pass
   the header to `ts.http.handle` as `contentType` and core enforces the rule;
-  `createFetchHandler`, Express's `tskitRouter` and `TskitModule` check it with
+  `createFetchHandler` (and `TskitModule`, which uses it) and Express's `tskitRouter` check it with
   `refuseContentType` before reading the body.
 - `createFetchHandler`, `createUiServer`, `tskitRouter` and `TskitModule` take the same `basePath` (default
   `/tskit`), normalized alike, and throw at creation for one no request path can match.

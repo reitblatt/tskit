@@ -1,3 +1,6 @@
+import type { IncomingMessage } from 'node:http';
+import { Readable } from 'node:stream';
+
 import {
   All,
   type CanActivate,
@@ -5,32 +8,33 @@ import {
   type DynamicModule,
   type ExecutionContext,
   ForbiddenException,
-  Get,
   Inject,
   Injectable,
   type InjectionToken,
-  Logger,
   Module,
   type ModuleMetadata,
   NotFoundException,
   type OptionalFactoryDependency,
-  Post,
   Req,
   Res,
   SetMetadata,
   type Type,
+  VERSION_NEUTRAL,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { type AnyTrustSafety, normalizeBasePath, refuseContentType } from '@tskit/core';
+import { type AnyTrustSafety, createFetchHandler, type FetchHandler, normalizeBasePath } from '@tskit/core';
 import { createUiServer } from '@tskit/ui/serve';
-import express, { type Request, type RequestHandler, type Response } from 'express';
+import type { Request, Response } from 'express';
 
 export type GetUser = (req: Request) => { id: string } | null | undefined | Promise<{ id: string } | null | undefined>;
 
 export interface TskitOptions {
   /** The instance from `createTrustSafety`. */
   trustSafety: AnyTrustSafety;
-  /** Your auth: who is making this request. Every `{basePath}/api` route and `RequireActiveGuard` use it. */
+  /**
+   * Your auth: who is making this request. Every `{basePath}/api` route and `RequireActiveGuard`
+   * use it, so it must see the user before guards run (a user set by middleware, not by a guard).
+   */
   getUser: GetUser;
 }
 
@@ -53,140 +57,180 @@ export interface TskitModuleAsyncOptions extends Pick<ModuleMetadata, 'imports'>
 const TSKIT_OPTIONS = Symbol('TskitOptions');
 const ALLOW_SUSPENDED = 'tskit:allowSuspended';
 
-const logger = new Logger('tskit');
+/**
+ * Lets suspended users through `RequireActiveGuard` (account and appeal routes, with the guard
+ * app-wide). On a controller it covers every handler; `@AllowSuspended(false)` on a handler takes
+ * that back for the handler.
+ */
+export const AllowSuspended = (allow = true) => SetMetadata(ALLOW_SUSPENDED, allow);
 
-/** A body parser's error as `{ error }` JSON with its status, as `createFetchHandler` answers it. */
-function sendBodyError(res: Response, err: { status?: unknown; expose?: unknown; type?: unknown; message?: unknown }) {
-  const status = typeof err?.status === 'number' ? err.status : 500;
-  if (status >= 500 || err.expose !== true) {
-    logger.error(err);
-    res.status(500).json({ error: 'Something went wrong' });
-    return;
-  }
-  const error = err.type === 'entity.parse.failed' ? 'Invalid JSON' : err.type === 'entity.too.large' ? 'Payload too large' : String(err.message);
-  res.status(status).json({ error });
+type RawRequest = Request & { rawBody?: unknown };
+
+interface BodyState {
+  /** Something read `req` before the handler did, and kept no exact copy of the bytes. */
+  alreadyRead: boolean;
+  /** The handler started reading `req`. */
+  started: boolean;
 }
 
-/** Runs `parser`; `false` once it has answered the request with its error. */
-const parse = (parser: RequestHandler, req: Request, res: Response) =>
-  new Promise<boolean>((resolve) =>
-    parser(req, res, (err?: unknown) => {
-      if (err) sendBodyError(res, err as Parameters<typeof sendBodyError>[1]);
-      resolve(!err);
-    }),
+/** The request says it has a body: chunked, or a nonzero length. */
+const declaresBody = (req: IncomingMessage) => req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) > 0;
+
+/**
+ * `req`'s body as a stream that reads nothing until its first read, with backpressure
+ * (`Readable.toWeb`). When Nest's body parsers read it first, it is `req.rawBody` (Nest's
+ * `rawBody: true`) if that holds the bytes as sent: not for a `Content-Encoding` the parsers
+ * undid. Otherwise the stream fails and `state.alreadyRead` is set.
+ */
+function lazyBody(req: RawRequest, state: BodyState): ReadableStream<Uint8Array> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        if (!reader) {
+          if (req.readableDidRead || (req.readableEnded && declaresBody(req))) {
+            const encoding = req.headers['content-encoding'];
+            if (Buffer.isBuffer(req.rawBody) && (!encoding || encoding.toLowerCase() === 'identity')) {
+              if (req.rawBody.byteLength) controller.enqueue(new Uint8Array(req.rawBody));
+              controller.close();
+              return;
+            }
+            state.alreadyRead = true;
+            throw new Error('request body already read');
+          }
+          state.started = true;
+          reader = (Readable.toWeb(req) as ReadableStream<Uint8Array>).getReader();
+        }
+        const r = await reader.read();
+        if (r.done) controller.close();
+        else controller.enqueue(r.value);
+      },
+      cancel: (reason) => reader?.cancel(reason),
+    },
+    { highWaterMark: 0 },
   );
+}
 
-const rawParser = express.raw({ type: () => true, limit: '1mb' });
-const jsonParser = express.json({ limit: '64kb' });
-
-/**
- * The request path below `prefix`, which the route matched just before its `{*path}` wildcard
- * (`segments`, from `req.params`): `null` when the path spells `prefix` in another case, as Express
- * routes match case-insensitively by default and `createFetchHandler` doesn't. Undecoded, as
- * tskit decodes refs in it itself. Anything before `prefix` is Nest's global prefix.
- */
-function below(req: Request, prefix: string, segments: unknown): string | null {
-  const n = Array.isArray(segments) ? segments.length : 0;
-  // Without a wildcard Express allows one trailing slash; with one, the wildcard holds it.
-  const parts = (n ? req.path : req.path.replace(/\/$/, '')).split('/');
-  if (!parts.slice(0, parts.length - n).join('/').endsWith(prefix)) return null;
-  return `/${parts.slice(parts.length - n).join('/')}`;
+/** `req.headers` as Fetch `Headers`; HTTP/2's pseudo-headers (`:path`) aren't headers to Fetch. */
+function headersOf(req: IncomingMessage): Headers {
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(req.headers)) {
+    if (name.startsWith(':')) continue;
+    if (Array.isArray(value)) for (const v of value) headers.append(name, v);
+    else if (value !== undefined) headers.set(name, value);
+  }
+  return headers;
 }
 
 /**
- * `{base}` as Nest's Express router pattern: route syntax is escaped, so it matches as plain text.
- * An empty base leaves the routes at the root (or the global prefix).
+ * The request as a Fetch `Request` for `path` (its URL path below Nest's global prefix). The origin
+ * is a fixed placeholder: core reads only the path and query, so nothing trusts `Host`.
  */
+function toRequest(req: RawRequest, path: string, method: string, state: BodyState = { alreadyRead: false, started: false }): globalThis.Request {
+  const q = req.originalUrl.indexOf('?');
+  const hasBody = method !== 'GET' && method !== 'HEAD';
+  return new globalThis.Request(`http://localhost${path}${q < 0 ? '' : req.originalUrl.slice(q)}`, {
+    method,
+    headers: headersOf(req),
+    body: hasBody ? lazyBody(req, state) : null,
+    duplex: 'half',
+  } as RequestInit);
+}
+
+/** Writes a Fetch `Response` to Express's `res`: status, headers (every `Set-Cookie`) and body. */
+async function respond(res: Response, response: globalThis.Response): Promise<void> {
+  const body = response.body ? Buffer.from(await response.arrayBuffer()) : undefined;
+  res.status(response.status);
+  response.headers.forEach((value, name) => {
+    if (name !== 'set-cookie') res.setHeader(name, value);
+  });
+  const cookies = response.headers.getSetCookie();
+  if (cookies.length) res.setHeader('set-cookie', cookies);
+  res.end(body);
+}
+
+/** Methods `new Request()` refuses (Fetch's forbidden methods). */
+const FORBIDDEN_METHODS = new Set(['CONNECT', 'TRACE', 'TRACK']);
+
+/** `base` as an Express route pattern: route syntax is escaped, so it matches as plain text. */
 const routeOf = (base: string) => base.replace(/[{}()[\]+?!:*\\]/g, '\\$&');
 
 function tskitController(basePath: string | undefined): Type {
   const base = normalizeBasePath(basePath);
   const route = routeOf(base);
-  // The bundle's file names, served from `@tskit/ui/serve`'s embedded copy (it survives bundling).
-  const ui = createUiServer({ basePath: '/' });
+  // The segments each route matches below the global prefix: the base's, then `webhook`, `api` or `ui`.
+  const routeSegments = base.split('/').length;
 
-  @Controller()
+  /**
+   * The request's URL path below Nest's global prefix (whatever precedes the route's own
+   * segments), as sent: createFetchHandler and createUiServer match it case-sensitively, where
+   * Express routes match case-insensitively.
+   */
+  const pathOf = (req: Request) => {
+    const wildcard = req.params.path;
+    const n = Array.isArray(wildcard) ? wildcard.length : 0;
+    // Without a wildcard Express allows one trailing slash; with one, the wildcard holds it.
+    const parts = (n ? req.path : req.path.replace(/\/$/, '')).split('/');
+    return req.path.slice(parts.slice(0, parts.length - n - routeSegments).join('/').length);
+  };
+
+  // Version-neutral: URI versioning doesn't move tskit's routes. Open to suspended users: ts.http
+  // authorizes its own routes, and suspended users must still reach their appeals.
+  @Controller({ version: VERSION_NEUTRAL })
+  @AllowSuspended()
   class TskitController {
-    constructor(@Inject(TSKIT_OPTIONS) private readonly opts: TskitOptions) {}
+    private readonly handler: FetchHandler<Request>;
+    private readonly ui = createUiServer({ basePath: base });
 
-    /** Every Coop callback: the signature covers the exact bytes. */
-    @Post(`${route}/webhook`)
-    async webhook(@Req() req: Request & { rawBody?: Buffer }, @Res() res: Response) {
-      if (!req.path.replace(/\/$/, '').endsWith(`${base}/webhook`)) throw new NotFoundException();
-      try {
-        if (!(await parse(rawParser, req, res))) return;
-        // Nest's own JSON parser reads the body first unless the app is created with
-        // `bodyParser: false`; with `rawBody: true` it keeps the bytes.
-        const rawBody = Buffer.isBuffer(req.body) ? req.body : req.rawBody;
-        if (!Buffer.isBuffer(rawBody)) {
-          res.status(500).json({ error: 'raw body unavailable: create the Nest app with `bodyParser: false` or `rawBody: true`' });
-          return;
-        }
-        const result = await this.opts.trustSafety.handleWebhook({ rawBody, signature: req.get('coop-signature'), deliveryId: req.get('coop-delivery-id') });
-        res.status(result.status).json(result.body);
-      } catch (e) {
-        logger.error(e);
-        res.status(500).json({ error: 'Something went wrong' });
-      }
+    constructor(@Inject(TSKIT_OPTIONS) opts: TskitOptions) {
+      this.handler = createFetchHandler<Request>(opts.trustSafety, { basePath: base, getUser: (_request, req) => opts.getUser(req) });
     }
 
-    /** The JSON API the `@tskit/ui` elements call (`ts.http`). */
-    @All(`${route}/api{/*path}`)
-    async api(@Req() req: Request, @Res() res: Response) {
-      const path = below(req, `${base}/api`, req.params.path);
-      if (path === null) throw new NotFoundException();
-      try {
-        const contentType = req.get('content-type');
-        // ts.http.handle refuses the same requests; checking first leaves their bodies unread.
-        const refused = refuseContentType(req.method, contentType);
-        if (refused) {
-          res.status(refused.status).json(refused.body);
-          return;
-        }
-        if (!(await parse(jsonParser, req, res))) return;
-        const user = await this.opts.getUser(req);
-        const result = await this.opts.trustSafety.http.handle({
-          method: req.method,
-          path,
-          query: req.query,
-          body: req.body,
-          user: user ? { id: String(user.id) } : null,
-          contentType,
-        });
-        res.status(result.status).json(result.body);
-      } catch (e) {
-        logger.error(e);
-        res.status(500).json({ error: 'Something went wrong' });
-      }
-    }
+    /** Converts only: which requests are tskit's, limits, 405s, the 415 rule and errors are core's. */
+    @All([`${route}/webhook`, `${route}/api{/*path}`, `${route}/ui{/*path}`])
+    async handle(@Req() req: RawRequest, @Res() res: Response) {
+      const path = pathOf(req);
+      const method = req.method.toUpperCase();
+      // The path alone says whether it is the bundle's.
+      const isUi = this.ui(path) !== null;
 
-    /** The Web Components bundle: `elements.js` and its imports. */
-    @Get(`${route}/ui/*path`)
-    async ui(@Req() req: Request, @Res() res: Response) {
-      const name = below(req, `${base}/ui`, req.params.path);
-      if (name === null) throw new NotFoundException();
-      const headers: Record<string, string> = {};
-      const etag = req.get('if-none-match');
-      if (etag !== undefined) headers['if-none-match'] = etag;
-      const answer = ui(new globalThis.Request(`http://x/ui${name}`, { method: req.method, headers }))!;
-      res.status(answer.status);
-      answer.headers.forEach((value, key) => res.setHeader(key, value));
-      res.end(Buffer.from(await answer.arrayBuffer()));
+      if (FORBIDDEN_METHODS.has(method)) {
+        // A Request can't carry these: ask with a bodiless OPTIONS whether the path is tskit's.
+        const probe = isUi ? null : await this.handler(toRequest(req, path, 'OPTIONS'), req);
+        if (!isUi && !probe) throw new NotFoundException();
+        res
+          .status(405)
+          .set('allow', isUi ? 'GET, HEAD' : (probe!.headers.get('allow') ?? 'GET, HEAD, POST'))
+          .json({ error: 'Method not allowed' });
+        return;
+      }
+      // HEAD is asked as a GET, so the response carries the real Content-Length; Node drops the body.
+      if (isUi) return respond(res, this.ui(toRequest(req, path, method === 'HEAD' ? 'GET' : method))!);
+
+      const state: BodyState = { alreadyRead: false, started: false };
+      const response = await this.handler(toRequest(req, path, method, state), req);
+      if (state.alreadyRead) {
+        res.status(500).json({ error: 'request body already read: create the Nest app with `bodyParser: false`' });
+        return;
+      }
+      // A body the handler stopped reading partway (past a limit) stays paused in the stream
+      // Readable.toWeb holds, so Node can't discard it to reuse the connection: close it instead.
+      if (state.started && !req.readableEnded && req.httpVersionMajor < 2) res.setHeader('connection', 'close');
+      if (!response) throw new NotFoundException();
+      return respond(res, response);
     }
   }
   return TskitController;
 }
 
 /**
- * tskit's routes, on Nest's Express platform:
- *   POST {basePath}/webhook        every Coop callback (raw body, at most 1 MB, signature verified)
- *   {basePath}/api/*               JSON API for the UI components (`ts.http`): JSON bodies, at most
- *                                  64 kB, and a 415 for any method but GET and HEAD not typed JSON
+ * tskit's routes on Nest's Express platform, through `createFetchHandler` and `createUiServer`:
+ *   POST {basePath}/webhook        every Coop callback (exact raw bytes, at most 1 MB)
+ *   {basePath}/api/*               JSON API for the UI components (`ts.http`), JSON bodies at most 64 kB
  *   GET  {basePath}/ui/elements.js the Web Components bundle
- * The routes read their own bodies: create the app with `bodyParser: false` and add your parsers
- * to your routes, or keep Nest's parsers and pass `rawBody: true` (they then read JSON first, at
- * their own limit). Paths match case-sensitively; a body the parsers refuse answers `{ error }`
- * JSON with its status, as `createFetchHandler`. Global, so `RequireActiveGuard` works in any module.
+ * They read their own bodies: create the app with `bodyParser: false`. With Nest's parsers on and
+ * `rawBody: true` they read Nest's copy of the bytes, except for compressed bodies. Other paths
+ * under them (another case, say) are Nest's 404. Global, so `RequireActiveGuard` works in any module.
  */
 @Module({})
 export class TskitModule {
@@ -220,13 +264,12 @@ export class AccountSuspendedException extends ForbiddenException {
   }
 }
 
-/** Lets suspended users through `RequireActiveGuard` (e.g. account and appeal routes, with the guard app-wide). */
-export const AllowSuspended = () => SetMetadata(ALLOW_SUSPENDED, true);
-
 /**
- * Blocks suspended users (`ts.isActive`), as `requireActive` in `@tskit/express`: per route with
- * `@UseGuards(RequireActiveGuard)`, or app-wide (`APP_GUARD`) with `@AllowSuspended()` on the routes
- * suspended users keep. Requests without a user (`getUser`) pass.
+ * Blocks suspended users (`ts.isActive`), as `requireActive` in `@tskit/express`. Requests without a
+ * user (`getUser`) pass, and so do non-HTTP contexts. It sees only what `getUser` sees when it runs:
+ * per route, list it after any guard that signs the user in (`@UseGuards(AuthGuard, RequireActiveGuard)`);
+ * app-wide (`APP_GUARD`) it runs before every controller's own guards, so the user must come from
+ * middleware. Mark the routes suspended users keep with `@AllowSuspended()` (tskit's own are).
  */
 @Injectable()
 export class RequireActiveGuard implements CanActivate {
@@ -236,6 +279,7 @@ export class RequireActiveGuard implements CanActivate {
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
+    if (context.getType() !== 'http') return true;
     if (this.reflector.getAllAndOverride<boolean>(ALLOW_SUSPENDED, [context.getHandler(), context.getClass()])) return true;
     const user = await this.opts.getUser(context.switchToHttp().getRequest<Request>());
     const ts = this.opts.trustSafety;
