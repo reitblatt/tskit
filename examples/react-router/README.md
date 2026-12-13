@@ -47,9 +47,9 @@ example's Coop review queues and adds to its org's history and HMA banks.
 | `app/.server/tskit-storage.ts` | `sqlStorage` over Drizzle: tskit's SQL runs through `db.execute()` / `tx.execute()`, its transactions are `db.transaction()`, and `{ tx }` is a Drizzle transaction (`instanceof PgTransaction`) |
 | `app/.server/services.ts` | startup: database and migrations, `ts.storage.migrate()`, `ts.ready()`, the cookie session storage; `close()` for shutdown |
 | `app/root.tsx` | middleware: the session user and one `ts.me()` per request on the router context; the layout's banner (`suspendedBannerHtml`) and unread count |
-| `app/.server/http.ts` | `requireActive` (`ts.isActive`), body limits |
+| `app/.server/http.ts` | `requireActive` (`ts.isActive`), body limits for the app's forms |
 | `app/routes/posts.ts` | `POST /posts`: the upload gate (`ts.media.check`) |
-| `app/routes/tskit.webhook.ts`, `tskit.api.ts`, `tskit.ui.ts` | resource routes for `/tskit/webhook` (raw body → `ts.handleWebhook`), `/tskit/api/*` (`ts.http.handle`) and `/tskit/ui/*` (the elements bundle) |
+| `app/routes/tskit.ts` | the resource route for `/tskit/*`: `services.tskit` (`createFetchHandler`: the webhook with the raw body, the JSON API as the root middleware's session user) and `createUiServer` (the elements bundle) |
 | `app/routes/media.ts`, `debug-item.ts` | `/media/:file` (signed URLs) and the E2E debug route |
 | `server.js` | listening, and SIGTERM/SIGINT: stop accepting requests, then `ts.close()` |
 

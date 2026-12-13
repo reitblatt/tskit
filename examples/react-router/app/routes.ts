@@ -20,8 +20,6 @@ export default [
   route('account', 'routes/account.tsx'),
   route('media/:file', 'routes/media.ts'),
   // tskit: Coop's webhook, the JSON API of the @tskit/ui elements, and their script bundle.
-  route('tskit/webhook', 'routes/tskit.webhook.ts'),
-  route('tskit/api/*', 'routes/tskit.api.ts'),
-  route('tskit/ui/*', 'routes/tskit.ui.ts'),
+  route('tskit/*', 'routes/tskit.ts'),
   route('_debug/items/:entity/:id', 'routes/debug-item.ts'),
 ] satisfies RouteConfig;
