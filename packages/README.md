@@ -179,12 +179,21 @@ import { requireActive } from '@tskit/next';
 await requireActive(ts, user); // forbidden() for a suspended user; null (signed out) passes
 ```
 
-- The route's folder is `basePath` (default `/tskit`, so `app/tskit/[...path]`); other paths below
-  it answer a JSON 404.
+- `basePath` is the route's folder: the default `/tskit` for `app/tskit/[...path]`, `/moderation`
+  for `app/moderation/[...path]`. Leave out `next.config`'s own `basePath`: Next.js removes it from
+  `request.url` before the route sees it. The browser and Coop still need it, so with
+  `basePath: '/app'` in `next.config` pages use `uiScript('/app/tskit')` and Coop's webhook URL is
+  `…/app/tskit/webhook`. Other paths below the folder answer a JSON 404.
+- The UI bundle is served without waiting for `ts`; if a getter passed as `ts` throws, the webhook
+  and API answer a JSON 500 and the error is logged as `[tskit]`.
 - `requireActive` calls Next.js's `forbidden()`: enable `experimental.authInterrupts` in
   `next.config` and add `app/forbidden.tsx`. In a route handler it answers an empty 403.
-- Leave `@tskit/next` out of `serverExternalPackages`: it imports `next/navigation`, which Next.js's
-  bundler resolves for the route's layer.
+- Next.js bundles `@tskit/next` (leave it out of `serverExternalPackages`) and resolves its
+  `next/navigation` for the route's layer. It also imports under plain Node, as in tests whose
+  dependencies aren't bundled: `requireActive` then loads `next/navigation.js`, and `forbidden()`
+  works once `__NEXT_EXPERIMENTAL_AUTH_INTERRUPTS` is set, as `next.config`'s
+  `experimental.authInterrupts` sets it.
+- Tested with Next.js 16.5.1 (`examples/nextjs`); the peer range is `^16.5.1`.
 
 ## 3. Tables
 

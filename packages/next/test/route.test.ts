@@ -1,4 +1,9 @@
 // @tskit/next: route handlers called as Next.js calls them, (Request, { params }), on a real TrustSafety.
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+import { unstable_rethrow } from 'next/navigation.js';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createRouteHandlers, requireActive, type RouteContext } from '@tskit/next';
@@ -96,6 +101,13 @@ describe('createRouteHandlers', () => {
     expect(await (await call('/tskit/other')).json()).toEqual({ error: 'Not found' });
   });
 
+  it('answers HEAD from GET, as Next.js does without a HEAD export: headers, no body', async () => {
+    const res = await routes.GET(new Request(`${ORIGIN}/tskit/ui/elements.js`, { method: 'HEAD' }), context('/tskit/ui/elements.js'));
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toMatch(/javascript/);
+    expect(res.body).toBeNull();
+  });
+
   it('mounts under basePath', async () => {
     const handlers = createRouteHandlers(app.ts, { getUser: () => ({ id: 'u_base' }), basePath: 'mod/' });
     expect((await call('/mod/api/me', {}, handlers)).status).toBe(200);
@@ -119,6 +131,22 @@ describe('createRouteHandlers', () => {
     expect(source).toHaveBeenCalledTimes(2);
   });
 
+  it('answers a getter that fails with a JSON 500, logged, and still serves the bundle', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const handlers = createRouteHandlers(
+      async () => {
+        throw new Error('database down');
+      },
+      { getUser },
+    );
+    for (const path of ['/tskit/api/me', '/tskit/webhook', '/tskit/other']) {
+      const res = await call(path, { method: path === '/tskit/webhook' ? 'POST' : 'GET' }, handlers);
+      expect([res.status, await res.json()], path).toEqual([500, { error: 'Something went wrong' }]);
+    }
+    expect(log).toHaveBeenCalledWith('[tskit]', expect.objectContaining({ message: 'database down' }));
+    expect((await call('/tskit/ui/elements.js', {}, handlers)).status).toBe(200);
+  });
+
   it('answers a failing getUser with a JSON 500, logged', async () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     const handlers = createRouteHandlers(app.ts, {
@@ -133,7 +161,19 @@ describe('createRouteHandlers', () => {
 });
 
 describe('requireActive', () => {
+  // Next.js internals, with no exported equivalent: next.config's `experimental.authInterrupts` sets
+  // this variable, which `forbidden()` checks; and `forbidden()`'s error is marked by this digest.
+  // `unstable_rethrow` (exported) confirms it is one of Next.js's control-flow errors.
+  const AUTH_INTERRUPTS = '__NEXT_EXPERIMENTAL_AUTH_INTERRUPTS';
   const FORBIDDEN = 'NEXT_HTTP_ERROR_FALLBACK;403';
+  const isNextInterrupt = (e: unknown) => {
+    try {
+      unstable_rethrow(e);
+      return false;
+    } catch {
+      return true;
+    }
+  };
 
   beforeAll(async () => {
     const body = actionBody({ effect: 'suspend', item: { id: 'u_rep2', typeId: 'T_user' }, moderator: true });
@@ -141,15 +181,36 @@ describe('requireActive', () => {
   });
 
   it("throws Next.js's forbidden() for a suspended user only", async () => {
-    vi.stubEnv('__NEXT_EXPERIMENTAL_AUTH_INTERRUPTS', 'true');
-    await expect(requireActive(app.ts, { id: 'u_rep2' })).rejects.toMatchObject({ digest: FORBIDDEN });
+    vi.stubEnv(AUTH_INTERRUPTS, 'true');
+    const thrown = await requireActive(app.ts, { id: 'u_rep2' }).catch((e: unknown) => e);
+    expect(thrown).toMatchObject({ digest: FORBIDDEN });
+    expect(isNextInterrupt(thrown)).toBe(true);
     await expect(requireActive(async () => app.ts, { id: 'u_rep2' })).rejects.toMatchObject({ digest: FORBIDDEN });
     await expect(requireActive(app.ts, { id: 'u_rep' })).resolves.toBeUndefined();
     await expect(requireActive(app.ts, null)).resolves.toBeUndefined();
   });
 
   it('needs experimental.authInterrupts', async () => {
-    vi.stubEnv('__NEXT_EXPERIMENTAL_AUTH_INTERRUPTS', '');
+    vi.stubEnv(AUTH_INTERRUPTS, '');
     await expect(requireActive(app.ts, { id: 'u_rep2' })).rejects.toThrow(/authInterrupts/);
+  });
+});
+
+describe('the built package under plain Node', () => {
+  it('imports without a bundler: route handlers and requireActive work', async () => {
+    const dist = new URL('../dist/index.js', import.meta.url).href;
+    const script = `
+      const { createRouteHandlers, requireActive } = await import(${JSON.stringify(dist)});
+      const ts = { isActive: async () => false, ref: (entity, id) => ({ entity, id }), userEntity: 'user' };
+      const { GET } = createRouteHandlers(ts, { getUser: () => null });
+      const ui = await GET(new Request('http://app.test/tskit/ui/elements.js'), { params: Promise.resolve({}) });
+      const forbidden = await requireActive(ts, { id: 'u' }).catch((e) => e);
+      console.log(JSON.stringify({ ui: ui.status, digest: forbidden.digest }));
+    `;
+    const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: fileURLToPath(new URL('..', import.meta.url)),
+      env: { ...process.env, __NEXT_EXPERIMENTAL_AUTH_INTERRUPTS: 'true' },
+    });
+    expect(JSON.parse(stdout)).toEqual({ ui: 200, digest: 'NEXT_HTTP_ERROR_FALLBACK;403' });
   });
 });

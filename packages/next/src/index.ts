@@ -1,8 +1,6 @@
 /// <reference path="./next-navigation.d.ts" />
 import { type AnyTrustSafety, createFetchHandler, type FetchHandler, type FetchUser } from '@tskit/core';
 import { createUiServer } from '@tskit/ui/serve';
-// The specifier Next.js's bundler resolves for the route's layer: see next-navigation.d.ts.
-import { forbidden } from 'next/navigation';
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -34,8 +32,9 @@ export interface RouteHandlersOptions {
    */
   getUser: (request: Request, context: RouteContext) => MaybePromise<FetchUser>;
   /**
-   * Where the catch-all route is: `/tskit` (the default) for `app/tskit/[...path]/route.ts`.
-   * Normalized as `createFetchHandler` does; a value no request path can match throws here.
+   * Where the catch-all route is: `/tskit` (the default) for `app/tskit/[...path]/route.ts`,
+   * without `next.config`'s `basePath` (Next.js removes that from `request.url`). Normalized as
+   * `createFetchHandler` does; a value no request path can match throws here.
    */
   basePath?: string;
 }
@@ -52,6 +51,7 @@ const resolve = <TS extends AnyTrustSafety>(ts: TrustSafetySource<TS>): MaybePro
  *   GET  {basePath}/ui/*      the Web Components bundle (`createUiServer`)
  *
  * Anything else under `basePath` is a JSON 404. Next.js answers HEAD from GET, and OPTIONS itself.
+ * The bundle is served without resolving `ts`; a getter that throws answers a JSON 500, logged.
  */
 export function createRouteHandlers(ts: TrustSafetySource, opts: RouteHandlersOptions): RouteHandlers {
   // Throws here for a basePath no request path can match, as createFetchHandler would.
@@ -60,12 +60,37 @@ export function createRouteHandlers(ts: TrustSafetySource, opts: RouteHandlersOp
   const handlers = new WeakMap<AnyTrustSafety, FetchHandler<RouteContext>>();
 
   const handle: RouteHandler = async (request, context) => {
-    const instance = await resolve(ts);
+    // The bundle needs no instance: it loads while tskit is still starting, or failed to.
+    const bundle = ui(request);
+    if (bundle) return bundle;
+    let instance: AnyTrustSafety;
+    try {
+      instance = await resolve(ts);
+    } catch (e) {
+      console.error('[tskit]', e);
+      return Response.json({ error: 'Something went wrong' }, { status: 500 });
+    }
     let tskit = handlers.get(instance);
     if (!tskit) handlers.set(instance, (tskit = createFetchHandler(instance, fetchOpts)));
-    return (await tskit(request, context)) ?? ui(request) ?? Response.json({ error: 'Not found' }, { status: 404 });
+    return (await tskit(request, context)) ?? Response.json({ error: 'Not found' }, { status: 404 });
   };
   return { GET: handle, POST: handle, PUT: handle, PATCH: handle, DELETE: handle };
+}
+
+let navigation: Promise<{ forbidden: () => never }> | undefined;
+
+/**
+ * Next.js's `forbidden`, loaded on first use so the package imports under plain Node too. Next.js's
+ * bundler resolves `next/navigation` for the route's layer (see next-navigation.d.ts); Node, without
+ * an `exports` map in Next.js, finds only `next/navigation.js`, which the bundler must not include:
+ * for a route handler it pulls in client-only modules.
+ */
+function nextNavigation() {
+  navigation ??= import('next/navigation').catch((e: { code?: unknown }) => {
+    if (e?.code !== 'ERR_MODULE_NOT_FOUND') throw e;
+    return import(/* webpackIgnore: true */ /* turbopackIgnore: true */ 'next/navigation.js');
+  });
+  return navigation;
 }
 
 /**
@@ -76,5 +101,5 @@ export function createRouteHandlers(ts: TrustSafetySource, opts: RouteHandlersOp
 export async function requireActive(ts: TrustSafetySource, user: FetchUser): Promise<void> {
   if (!user) return;
   const instance = await resolve(ts);
-  if (!(await instance.isActive(instance.ref(instance.userEntity, String(user.id))))) forbidden();
+  if (!(await instance.isActive(instance.ref(instance.userEntity, String(user.id))))) (await nextNavigation()).forbidden();
 }
