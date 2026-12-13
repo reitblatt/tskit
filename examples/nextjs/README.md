@@ -46,7 +46,8 @@ example's Coop review queues and adds to its org's history and HMA banks.
 | `src/app/posts/route.ts` | `POST /posts` and the upload gate (`ts.media.check`); `requireActive` answers a suspended user 403 |
 | `src/app/actions.ts` | server actions: signup, edits, deletes, comments; the suspension gate (`requireActive` from `@tskit/next`, which renders `forbidden()`) |
 | `src/app/media/[file]/route.ts` | signed media URLs for Coop and HMA |
-| `src/components/raw-html.tsx` | `@tskit/ui/html` helpers and elements in the pages; `currentMe()` (`src/lib/session.ts`) reads `ts.me` once per request for the header and pages |
+| `src/lib/session.ts` | `currentMe()`: one `ts.me` read per request for the header and pages, which also gates the edit page (`forbidden()`) |
+| `src/components/raw-html.tsx` | `@tskit/ui/html` helpers and elements in the pages |
 | `prisma/` | the app's tables; tskit's are in the `tskit` Postgres schema, outside Prisma Migrate, and come from `ts.storage.migrate()` |
 
 ## Next.js specifics
