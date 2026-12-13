@@ -87,6 +87,7 @@ All TypeScript, ESM, Node ≥ 24, pnpm workspace under `packages/`.
 | `@tskit/core` | config types + `defineConfig`; `createTrustSafety`; entity mapping; Coop REST client; item sync and delivery of reports and appeals; webhook verify/normalize/dedupe; enforcement ledger; reports/appeals state; event bus; storage adapter interface + `node:sqlite` and memory adapters | none (Node built-ins) |
 | `@tskit/media` | HMA client (lookup scoped to configured banks, add-to-bank, index status); `check()` gate; signed media URL helper | core |
 | `@tskit/express` | `tskitRouter(ts, { getUser })`: webhook endpoint (raw body), JSON API for components, static UI bundle; `requireActive(ts, …)` middleware | core, ui, express (peer) |
+| `@tskit/nuxt` | `tskitHandler(ts, { getUser })`: h3 event handler for Nuxt and Nitro on `createFetchHandler` and `createUiServer` (webhook, JSON API, UI bundle); `requireActive(ts, …)` | core, ui, h3 (peer) |
 | `@tskit/ui` | framework-free Web Components (`<ts-report-button>`, `<ts-appeal-form>`, `<ts-moderation-notice>`, `<ts-notifications>`, `<ts-my-reports>`, `<ts-upload-status>`) + SSR HTML helpers | none |
 | `@tskit/cli` | `tskit sync` (diff + apply), `tskit doctor`, `tskit webhooks replay` | core, media |
 | `@tskit/testing` | `Moderator` (`Moderator.fromConfig('tskit.config.js')`): find/lock/decide jobs (GraphQL and UI-driving variants); `waitForJob`, `waitForBankIndex`, `resetQueues`; synthetic image fixtures; `browserEnv()` + `tskit-install-browser` | core, media, @playwright/test (peer) |
@@ -410,6 +411,7 @@ Result: done. T&S code went from ~1,090 lines (`setup-coop.js` + `coopGraphql.js
 | @types/node | 24.19.4 | root dev | MIT |
 | @types/express | 5.0.6 | root dev | MIT |
 | express | ^5.0.0 (5.3.0 in dev) | peer of `@tskit/express` | MIT |
+| h3 | ^1.15.0 (1.15.11 in dev) | peer of `@tskit/nuxt` | MIT |
 | @playwright/test | ^1.50.0 (1.65.2 in dev) | peer of `@tskit/testing` | Apache-2.0 |
 | multer | ^2.5.0 (2.5.0) | `examples/express` (upload parsing) | MIT |
 | jpeg-js | ^0.4.4 (0.4.4) | `examples/shared` (JPEG test fixtures, `images.js`) | BSD-3-Clause |
