@@ -21,10 +21,11 @@ Depend on `"@tskit-examples/shared": "workspace:*"` and use these instead of wri
 | `@tskit-examples/shared/debug` | `debugItem(ts, ref, row)`: the debug route's JSON |
 | `@tskit-examples/shared/playwright` | `exampleConfig({...})` for your `playwright.config.js` |
 
-The tskit packages are `@tskit/core` (`createTrustSafety`, `ts.http.handle()`, `sqlStorage`),
-`@tskit/kysely`, `@tskit/media` (`hmaMedia`, `createMediaSigner`), `@tskit/ui` (HTML helpers and the
-Web Components bundle in `uiDir`) and `@tskit/cli`. `@tskit/express` is for Express only: other
-examples wire `ts.http.handle()` and `ts.handleWebhook()` themselves (section 6).
+The tskit packages are `@tskit/core` (`createTrustSafety`, `ts.http.handle()`, `createFetchHandler`,
+`sqlStorage`), `@tskit/kysely`, `@tskit/media` (`hmaMedia`, `createMediaSigner`), `@tskit/ui` (HTML
+helpers and the Web Components bundle: `createUiServer`, `uiDir`) and `@tskit/cli`, and the framework
+adapters `@tskit/express` and `@tskit/sveltekit`. Examples without an adapter wire
+`ts.http.handle()` and `ts.handleWebhook()` themselves (section 6).
 
 ## 2. Entities and Coop config
 
@@ -153,8 +154,11 @@ Mount under `/tskit`:
   JSON `body`. Limit bodies to 64 kB. `ts.http.handle` answers 415 to any request but GET and
   HEAD not typed `application/json`, body or not, so a cross-site page needs a CORS preflight; to
   leave those bodies unparsed, check `refuseContentType(method, contentType)` first.
-- `GET /tskit/ui/*`: static files from `uiDir` (`@tskit/ui`), `elements.js` and its imports, as
-  JavaScript.
+- `GET /tskit/ui/*`: `elements.js` and its imports, as JavaScript: `createUiServer`
+  (`@tskit/ui/serve`), or static files from `uiDir` (`@tskit/ui`).
+
+The adapters (`tskitRouter` in `@tskit/express`, `tskitHandle` in `@tskit/sveltekit`) and
+`createFetchHandler` with `createUiServer` serve all three.
 
 Report where this took more than a few lines (body parsing, raw bodies, static files, sessions).
 

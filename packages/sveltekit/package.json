@@ -1,0 +1,33 @@
+{
+  "name": "@tskit/sveltekit",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "description": "SvelteKit handle hook and guards for tskit",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@tskit/core": "workspace:*",
+    "@tskit/ui": "workspace:*"
+  },
+  "peerDependencies": {
+    "@sveltejs/kit": "^3.5.2"
+  },
+  "devDependencies": {
+    "@sveltejs/kit": "3.5.2",
+    "@sveltejs/vite-plugin-svelte": "7.3.3",
+    "svelte": "5.60.2",
+    "vite": "8.4.1"
+  }
+}

@@ -10,6 +10,7 @@ of what follows.
 | `@tskit/core` | `defineConfig`, `createTrustSafety`: item sync, reports/appeals, webhooks, ledger, notifications, migrations; `createFetchHandler` (webhook + JSON API on `Request`/`Response`) |
 | `@tskit/kysely` | `kyselyStorage(db)` for Postgres and SQLite, `nodeSqlite` (`node:sqlite` for Kysely) |
 | `@tskit/express` | `tskitRouter` (webhook + JSON API + UI bundle), `requireActive` |
+| `@tskit/sveltekit` | `tskitHandle` (a `handle` hook: webhook + JSON API + UI bundle), `requireActive` |
 | `@tskit/ui` | Web Components (`<ts-report-button>`, `<ts-my-reports>`, `<ts-notifications>`, `<ts-appeal-form>`, …) and SSR helpers (`@tskit/ui/html`, no Node APIs); `createUiServer`/`serveUi` (`@tskit/ui/serve`) and `uiDir` serve the bundle |
 | `@tskit/media` | HMA upload gate, add-to-bank, signed media URLs |
 | `@tskit/cli` | `tskit sync`, `tskit doctor`, `tskit migrations sql`, `tskit migrate`, `tskit webhooks list/replay` |
@@ -122,19 +123,20 @@ written through `tx` commits with the decision.
 
 ### Frameworks on `Request`/`Response`
 
-Hono, Next.js route handlers, SvelteKit, React Router and Nitro/Nuxt get the same routes from
-`createFetchHandler` and `createUiServer`. Each resolves to `null` for paths that aren't tskit's:
+Hono, Next.js route handlers, React Router and Nitro/Nuxt get the same routes from
+`createFetchHandler` and `createUiServer` (SvelteKit from `@tskit/sveltekit`, below). Each
+resolves to `null` for paths that aren't tskit's:
 
 ```js
 import { createFetchHandler } from '@tskit/core';
 import { createUiServer } from '@tskit/ui/serve';
 
-// SvelteKit, for example. getUser's second argument is the handler's: whatever holds the session
-// (SvelteKit's `event`, Hono's `c`, React Router's `context`, Nuxt's `event`).
-const tskit = createFetchHandler(ts, { getUser: (request, event) => event.locals.user && { id: event.locals.user.id } });
+// Hono, for example. getUser's second argument is the handler's: whatever holds the session
+// (Hono's `c`, React Router's `context`, Nuxt's `event`).
+const tskit = createFetchHandler(ts, { getUser: (request, c) => c.get('user') });
 const ui = createUiServer(); // the same `basePath` option as createFetchHandler's, if any
 
-export const handle = async ({ event, resolve }) => (await tskit(event.request, event)) ?? ui(event.request) ?? resolve(event);
+app.use('/tskit/*', async (c, next) => (await tskit(c.req.raw, c)) ?? ui(c.req.raw) ?? next());
 ```
 
 - The webhook gets the exact bytes, at most 1 MB; the API takes JSON objects or arrays in UTF-8
@@ -157,6 +159,47 @@ export const handle = async ({ event, resolve }) => (await tskit(event.request, 
 - Pages, including browser code, import the HTML helpers from `@tskit/ui/html`.
 - Hooks and `{ tx }` are typed by your storage's transaction type: with `kyselyStorage(db)`, `tx`
   is a `Kysely<DB>`.
+
+### SvelteKit
+
+`tskitHandle` is a `handle` hook on `createFetchHandler` and `createUiServer`, with their routes,
+limits and `basePath`; it passes every other request to `resolve`. `requireActive` is for loads,
+form actions and endpoints:
+
+```js
+// src/hooks.server.js
+import { sequence } from '@sveltejs/kit/hooks';
+import { tskitHandle } from '@tskit/sveltekit';
+
+const session = async ({ event, resolve }) => {
+  event.locals.user = await sessionUser(event.cookies);
+  return resolve(event);
+};
+// `ts` or a function returning it: with tskit created in the `init` hook, `() => ts`.
+export const handle = sequence(session, tskitHandle(() => ts, { getUser: (event) => event.locals.user }));
+
+// src/routes/posts/+server.js
+import { redirect } from '@sveltejs/kit';
+import { requireActive } from '@tskit/sveltekit';
+
+export async function POST({ locals }) {
+  // error(403) if the user is suspended; a missing user passes, so require sign-in first.
+  const user = await requireActive(ts, locals.user ?? redirect(303, '/login'));
+  …
+}
+```
+
+- Hooks before `tskitHandle` in `sequence` run for every request (set `locals.user` there) and must
+  not read `event.request`'s body; hooks after it, and `handleError`, don't see tskit's requests.
+- SvelteKit's CSRF check runs before any hook, in production builds (not `vite dev`): a POST, PUT,
+  PATCH or DELETE with a form content type (`application/x-www-form-urlencoded`,
+  `multipart/form-data`, `text/plain`) or none, whose `Origin` isn't the app's, gets SvelteKit's 403
+  `Cross-site … form submissions are forbidden` before tskit sees it. tskit's routes are unaffected:
+  Coop's webhook is JSON (no `Origin` needed), the API takes only JSON, and a same-origin form
+  post to the API still gets tskit's 415. Behind a proxy, set adapter-node's `ORIGIN` (or
+  `paths.origin`) so the check knows the app's origin; `csrf.trustedOrigins: ['*']` turns it off,
+  and tskit's 415 still refuses cross-site writes to the API.
+- With `paths.base`, mount tskit under it: `basePath: '/app/tskit'`.
 
 ## 3. Tables
 
