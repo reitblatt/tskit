@@ -90,6 +90,9 @@ importers:
       '@tskit/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@tskit/fastify':
+        specifier: workspace:*
+        version: link:../../packages/fastify
       '@tskit/media':
         specifier: workspace:*
         version: link:../../packages/media

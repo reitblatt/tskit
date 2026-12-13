@@ -23,8 +23,9 @@ Depend on `"@tskit-examples/shared": "workspace:*"` and use these instead of wri
 
 The tskit packages are `@tskit/core` (`createTrustSafety`, `ts.http.handle()`, `sqlStorage`),
 `@tskit/kysely`, `@tskit/media` (`hmaMedia`, `createMediaSigner`), `@tskit/ui` (HTML helpers and the
-Web Components bundle in `uiDir`) and `@tskit/cli`. `@tskit/express` is for Express only: other
-examples wire `ts.http.handle()` and `ts.handleWebhook()` themselves (section 6).
+Web Components bundle in `uiDir`) and `@tskit/cli`. `@tskit/express` and `@tskit/fastify` mount
+tskit's routes on Express and Fastify; other examples wire `ts.http.handle()` and
+`ts.handleWebhook()` themselves (section 6).
 
 ## 2. Entities and Coop config
 
@@ -144,7 +145,8 @@ Labels are matched by text (`getByLabel`), buttons by role and name.
 
 ## 6. Framework glue
 
-Mount under `/tskit`:
+Mount under `/tskit` (`@tskit/express`'s `tskitRouter` and `@tskit/fastify`'s `tskitPlugin` do all
+of this):
 
 - `POST /tskit/webhook`: the raw body, before any body parser (section 5).
 - `/tskit/api/*`: JSON. Call `ts.http.handle({ method, path, query, body, user, contentType })`
@@ -153,8 +155,8 @@ Mount under `/tskit`:
   JSON `body`. Limit bodies to 64 kB. `ts.http.handle` answers 415 to any request but GET and
   HEAD not typed `application/json`, body or not, so a cross-site page needs a CORS preflight; to
   leave those bodies unparsed, check `refuseContentType(method, contentType)` first.
-- `GET /tskit/ui/*`: static files from `uiDir` (`@tskit/ui`), `elements.js` and its imports, as
-  JavaScript.
+- `GET /tskit/ui/*`: `elements.js` and its imports, as JavaScript: `createUiServer`
+  (`@tskit/ui/serve`), or static files from `uiDir` (`@tskit/ui`).
 
 Report where this took more than a few lines (body parsing, raw bodies, static files, sessions).
 

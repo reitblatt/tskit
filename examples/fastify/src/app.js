@@ -2,12 +2,12 @@
 import fastifyFormbody from '@fastify/formbody';
 import fastifyMultipart from '@fastify/multipart';
 import { MAX_IMAGE_BYTES } from '@tskit-examples/shared/app';
+import { tskitPlugin } from '@tskit/fastify';
 import Fastify, { LogController } from 'fastify';
 
 import auth from './auth.js';
 import db from './db.js';
 import routes, { withFlash } from './routes.js';
-import tskitRoutes from './tskit.js';
 import trustSafety from './trust-safety.js';
 import * as V from './views.js';
 
@@ -39,7 +39,8 @@ export async function buildApp(o) {
     return this.code(status).type('text/html; charset=utf-8').send(V.layout({ title, user, me, flash: query?.flash, body }));
   });
 
-  await app.register(tskitRoutes, { prefix: '/tskit' });
+  // /tskit: Coop's webhook, the JSON API the @tskit/ui elements call, and their bundle.
+  await app.register(tskitPlugin, { ts: app.ts, getUser: (request) => request.user && { id: request.user.id } });
   await app.register(fastifyFormbody);
   await app.register(fastifyMultipart, { limits: { fileSize: MAX_IMAGE_BYTES, files: 1 } });
   await app.register(routes, { media: o.media, signer: o.signer, debugRoutes: o.debugRoutes });

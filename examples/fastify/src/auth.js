@@ -4,6 +4,7 @@
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 
 import fastifyCookie from '@fastify/cookie';
+import { requireActive } from '@tskit/fastify';
 import fp from 'fastify-plugin';
 
 const MAX_AGE = 7 * 24 * 60 * 60;
@@ -35,13 +36,14 @@ export default fp(
     });
 
     // Route preHandlers.
-    app.decorate('requireUser', async (request, reply) => {
+    const requireUser = async (request, reply) => {
       if (!request.user) return reply.redirect('/login');
-    });
-    app.decorate('requireActive', async (request, reply) => {
-      if (!request.user) return reply.redirect('/login');
-      if (!(await app.ts.isActive(app.ts.ref('user', request.user.id)))) return reply.page('Suspended', '<p>Your account is suspended.</p>', 403);
-    });
+    };
+    app.decorate('requireUser', requireUser);
+    app.decorate('requireActive', [
+      requireUser,
+      requireActive(app.ts, { getUser: (request) => request.user, onBlocked: (request, reply) => reply.page('Suspended', '<p>Your account is suspended.</p>', 403) }),
+    ]);
   },
   { name: 'auth', dependencies: ['db', 'trust-safety'] },
 );
