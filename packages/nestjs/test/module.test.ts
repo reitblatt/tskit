@@ -13,15 +13,16 @@ import {
   type NestModule,
   Post,
   type Type,
+  SetMetadata,
   UseGuards,
   VersioningType,
 } from '@nestjs/common';
-import { APP_GUARD, NestFactory, Reflector } from '@nestjs/core';
+import { APP_GUARD, APP_INTERCEPTOR, NestFactory, Reflector } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import type { NextFunction, Request, Response } from 'express';
+import express, { type Request } from 'express';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { AllowSuspended, RequireActiveGuard, TskitModule } from '@tskit/nestjs';
+import { AccountSuspendedException, AllowSuspended, RequireActiveGuard, RequireActiveInterceptor, TskitModule } from '@tskit/nestjs';
 
 import { actionBody, makeApp, signBody } from '../../core/test/harness.js';
 
@@ -101,6 +102,75 @@ describe('TskitModule', () => {
   it("answers other methods on the webhook with core's 405", async () => {
     const res = await call('/tskit/webhook');
     expect([res.status, res.headers.get('allow'), await res.json()]).toEqual([405, 'POST', { error: 'Method not allowed' }]);
+  });
+
+  it('leaves trailing slashes to core: the webhook takes any number', async () => {
+    // Bodies of their own: a repeated body is a duplicate to every test that sends it.
+    const signed = (reason: string) => {
+      const body = actionBody({ effect: 'warn', item: { id: 'p_1', typeId: 'T_post' }, moderator: true, reason });
+      return { raw: body, headers: { 'coop-signature': signBody(body) } };
+    };
+    for (const path of ['/tskit/webhook/', '/tskit/webhook//']) {
+      const res = await call(path, signed(`trailing ${path}`));
+      expect([res.status, (await res.json()).outcome], path).toEqual([200, 'applied warn']);
+    }
+    expect((await call('/tskit/webhook/x', signed('trailing x'))).status).toBe(404);
+  });
+
+  it("answers a malformed percent-escape below a route with Express's 400 (documented)", async () => {
+    for (const path of ['/tskit/api/%E0', '/tskit/ui/%E0']) expect((await call(path)).status, path).toBe(400);
+  });
+
+  it('answers forbidden methods with 405 without asking getUser', async () => {
+    let asked = 0;
+    @Module({ imports: [TskitModule.forRoot({ trustSafety: app.ts, getUser: () => (asked++, null) })] })
+    class Counted {}
+    const s = await start(Counted, { bodyParser: false });
+    const trace = (path: string) =>
+      new Promise<[number, string | undefined]>((resolve, reject) => {
+        const req = httpRequest(`${s.url}${path}`, { method: 'TRACE', headers: { 'content-type': 'application/json' } }, (res) => {
+          res.resume();
+          resolve([res.statusCode!, res.headers.allow]);
+        });
+        req.on('error', reject);
+        req.end();
+      });
+    try {
+      expect(await trace('/tskit/api/me')).toEqual([405, 'GET, HEAD, POST']);
+      expect(await trace('/tskit/webhook')).toEqual([405, 'POST']);
+      expect(await trace('/tskit/ui/elements.js')).toEqual([405, 'GET, HEAD']);
+      expect((await trace('/tskit/webhook/x'))[0]).toBe(404);
+      expect(asked).toBe(0);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("takes class decorators for its controller, so the app's global guards can exempt it", async () => {
+    const PUBLIC = 'test:public';
+    @Injectable()
+    class SessionRequired implements CanActivate {
+      constructor(private readonly reflector: Reflector) {}
+      canActivate(context: ExecutionContext) {
+        return Boolean(this.reflector.get(PUBLIC, context.getClass()) || context.switchToHttp().getRequest<Request>().get('x-user'));
+      }
+    }
+    for (const [decorators, status] of [
+      [[], 403],
+      [[SetMetadata(PUBLIC, true)], 401],
+    ] as const) {
+      @Module({
+        imports: [TskitModule.forRoot({ trustSafety: app.ts, getUser, decorators: [...decorators] })],
+        providers: [{ provide: APP_GUARD, useFactory: (reflector: Reflector) => new SessionRequired(reflector), inject: [Reflector] }],
+      })
+      class Gated {}
+      const s = await start(Gated, { bodyParser: false });
+      try {
+        expect((await fetch(`${s.url}/tskit/api/me`)).status, String(decorators.length)).toBe(status);
+      } finally {
+        await s.close();
+      }
+    }
   });
 
   it('answers the API with the session user from getUser', async () => {
@@ -207,8 +277,8 @@ describe('TskitModule', () => {
   });
 });
 
-describe('RequireActiveGuard', () => {
-  it('blocks suspended users; anonymous requests pass', async () => {
+describe('RequireActiveGuard and RequireActiveInterceptor', () => {
+  it('per route: blocks suspended users; anonymous requests pass', async () => {
     await suspend('u_blocked');
     const blocked = await call('/posts', { user: 'u_blocked', body: {} });
     expect([blocked.status, (await blocked.json()).message]).toEqual([403, 'Your account is suspended.']);
@@ -216,7 +286,7 @@ describe('RequireActiveGuard', () => {
     expect((await call('/posts', { body: {} })).status).toBe(201);
   });
 
-  it("app-wide, lets @AllowSuspended() routes and tskit's own through, so suspended users can appeal", async () => {
+  it("app-wide, let @AllowSuspended() routes and tskit's own through, so suspended users can appeal", async () => {
     @Controller()
     class AccountController {
       @Get('feed')
@@ -244,31 +314,35 @@ describe('RequireActiveGuard', () => {
         return { ok: true };
       }
     }
-    @Module({
-      imports: [TskitModule.forRoot({ trustSafety: app.ts, getUser })],
-      controllers: [AccountController, AppealController],
-      providers: [{ provide: APP_GUARD, useClass: RequireActiveGuard }],
-    })
-    class Guarded {}
-    const s = await start(Guarded, { bodyParser: false });
-    const get = caller(() => s.url);
-    try {
-      await suspend('u_blocked2');
-      expect((await get('/feed', { user: 'u_blocked2' })).status).toBe(403);
-      expect((await get('/feed', { user: 'u_rep' })).status).toBe(200);
-      expect((await get('/account', { user: 'u_blocked2' })).status).toBe(200);
-      expect((await get('/appeal', { user: 'u_blocked2' })).status).toBe(200);
-      expect((await get('/appeal/new-post', { user: 'u_blocked2' })).status).toBe(403);
-      const { enforcements } = await (await get('/tskit/api/me/enforcements', { user: 'u_blocked2' })).json();
-      expect(enforcements).toHaveLength(1);
-      const appeal = await get('/tskit/api/appeals', { user: 'u_blocked2', body: { enforcement: enforcements[0].id, reason: 'sorry' } });
-      expect(appeal.status).toBe(201);
-    } finally {
-      await s.close();
+    await suspend('u_blocked2');
+    for (const provider of [
+      { provide: APP_INTERCEPTOR, useClass: RequireActiveInterceptor },
+      { provide: APP_GUARD, useClass: RequireActiveGuard },
+    ]) {
+      @Module({ imports: [TskitModule.forRoot({ trustSafety: app.ts, getUser })], controllers: [AccountController, AppealController], providers: [provider] })
+      class Guarded {}
+      const s = await start(Guarded, { bodyParser: false });
+      const get = caller(() => s.url);
+      const label = String(provider.provide);
+      try {
+        expect((await get('/feed', { user: 'u_blocked2' })).status, label).toBe(403);
+        expect((await get('/feed', { user: 'u_rep' })).status, label).toBe(200);
+        expect((await get('/account', { user: 'u_blocked2' })).status, label).toBe(200);
+        expect((await get('/appeal', { user: 'u_blocked2' })).status, label).toBe(200);
+        expect((await get('/appeal/new-post', { user: 'u_blocked2' })).status, label).toBe(403);
+        const { enforcements } = await (await get('/tskit/api/me/enforcements', { user: 'u_blocked2' })).json();
+        expect(enforcements.length, label).toBeGreaterThan(0);
+        // The first run files the appeal; the second reaches the route and is told it exists.
+        const appeal = await get('/tskit/api/appeals', { user: 'u_blocked2', body: { enforcement: enforcements[0].id, reason: 'sorry' } });
+        if (provider.provide === APP_INTERCEPTOR) expect(appeal.status, label).toBe(201);
+        else expect([appeal.status, (await appeal.json()).error], label).not.toContain(403);
+      } finally {
+        await s.close();
+      }
     }
   });
 
-  describe('sees the user only once something has set it', () => {
+  describe('see the user once something has set it', () => {
     /** `req.user` from the `x-user` header: what an auth guard or middleware does. */
     const signIn = (req: Request & { user?: { id: string } }) => {
       const id = req.get('x-user');
@@ -283,24 +357,10 @@ describe('RequireActiveGuard', () => {
     }
     const fromReqUser = (req: Request & { user?: { id: string } }) => req.user;
 
-    /** A server whose `/posts` is guarded as `setup` says; resolves to `/posts`'s status for u_blocked3. */
-    async function statusFor(controller: Type, opts: { appGuard?: boolean; middleware?: boolean }) {
-      @Module({
-        imports: [TskitModule.forRoot({ trustSafety: app.ts, getUser: fromReqUser })],
-        controllers: [controller],
-        providers: opts.appGuard ? [{ provide: APP_GUARD, useClass: RequireActiveGuard }] : [],
-      })
-      class Ordered implements NestModule {
-        configure(consumer: MiddlewareConsumer) {
-          if (opts.middleware)
-            consumer
-              .apply((req: Request, _res: Response, next: NextFunction) => {
-                signIn(req);
-                next();
-              })
-              .forRoutes('{*path}');
-        }
-      }
+    /** A server with `controller` and the app-wide `providers`; resolves to `/posts`'s status for u_blocked3. */
+    async function statusFor(controller: Type, providers: { provide: string; useClass: Type }[] = []) {
+      @Module({ imports: [TskitModule.forRoot({ trustSafety: app.ts, getUser: fromReqUser })], controllers: [controller], providers })
+      class Ordered {}
       const s = await start(Ordered, { bodyParser: false });
       try {
         return (await caller(() => s.url)('/posts', { user: 'u_blocked3', body: {} })).status;
@@ -328,30 +388,43 @@ describe('RequireActiveGuard', () => {
 
     beforeAll(() => suspend('u_blocked3'));
 
-    it('per route, after the auth guard: blocked', async () => {
-      expect(await statusFor(AuthThenActive, {})).toBe(403);
+    it('the guard, per route after the auth guard: blocked', async () => {
+      expect(await statusFor(AuthThenActive)).toBe(403);
     });
 
-    it('app-wide, with the user set by middleware: blocked', async () => {
-      expect(await statusFor(AuthOnly, { appGuard: true, middleware: true })).toBe(403);
+    it("the interceptor, app-wide, with the user set by a controller's guard: blocked", async () => {
+      expect(await statusFor(AuthOnly, [{ provide: APP_INTERCEPTOR, useClass: RequireActiveInterceptor }])).toBe(403);
     });
 
-    it("app-wide, with the user set by a controller's guard: it runs first and sees no user (documented)", async () => {
-      expect(await statusFor(AuthOnly, { appGuard: true })).toBe(201);
+    it("the guard, app-wide: it runs before the controller's guard and sees no user (documented)", async () => {
+      expect(await statusFor(AuthOnly, [{ provide: APP_GUARD, useClass: RequireActiveGuard }])).toBe(201);
     });
   });
 
-  it('lets non-HTTP contexts through', async () => {
-    const guard = new RequireActiveGuard(
-      {
-        trustSafety: app.ts,
-        getUser: () => {
-          throw new Error('not an HTTP request');
-        },
-      } as never,
-      new Reflector(),
-    );
-    expect(await guard.canActivate({ getType: () => 'rpc' } as unknown as ExecutionContext)).toBe(true);
+  describe('outside HTTP', () => {
+    const reqUser = { trustSafety: app.ts, getUser: (req: Request) => (req as never as { user?: { id: string } }).user } as never;
+    const handler = () => {};
+    const contextOf = (type: string, args: unknown[] = []) =>
+      ({ getType: () => type, getArgs: () => args, getHandler: () => handler, getClass: () => Object }) as unknown as ExecutionContext;
+    const both = () => {
+      const guard = new RequireActiveGuard(reqUser, new Reflector());
+      const interceptor = new RequireActiveInterceptor(reqUser, new Reflector());
+      const next = { handle: () => 'handled' } as never;
+      return [(c: ExecutionContext) => guard.canActivate(c), (c: ExecutionContext) => interceptor.intercept(c, next)] as const;
+    };
+
+    it("check GraphQL resolvers through the request in Nest's GraphQL context", async () => {
+      await suspend('u_blocked4');
+      for (const check of both()) {
+        await expect(check(contextOf('graphql', [{}, {}, { req: { user: { id: 'u_blocked4' } } }, {}]))).rejects.toBeInstanceOf(AccountSuspendedException);
+        await expect(check(contextOf('graphql', [{}, {}, { req: { user: { id: 'u_rep' } } }, {}]))).resolves.toBeTruthy();
+        await expect(check(contextOf('graphql', [{}, {}, {}, {}]))).resolves.toBeTruthy();
+      }
+    });
+
+    it('let other contexts through', async () => {
+      for (const check of both()) await expect(check(contextOf('rpc', [{ user: { id: 'u_blocked4' } }]))).resolves.toBeTruthy();
+    });
   });
 });
 
@@ -370,6 +443,36 @@ describe("Nest's body parsers", () => {
       const gzip = new Uint8Array(await new Response(new Blob(['{}']).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
       const res = await at('/tskit/webhook', { raw: gzip, headers: { 'content-encoding': 'gzip' } });
       expect([res.status, (await res.json()).error]).toEqual([500, expect.stringMatching(/bodyParser: false/)]);
+      // Past Nest's own JSON limit (100 kB by default): Nest's 413.
+      const big = webhook('warn', { id: 'c_2', typeId: 'T_comment' });
+      big.raw = actionBody({ effect: 'warn', item: { id: 'c_2', typeId: 'T_comment' }, moderator: true, reason: 'x'.repeat(200 * 1024) });
+      big.headers['coop-signature'] = signBody(big.raw);
+      expect((await at('/tskit/webhook', big)).status).toBe(413);
+    } finally {
+      await s.close();
+    }
+    // With the limit raised, as the README shows.
+    const raised = await start(Parsed, { rawBody: true }, (nest) => nest.useBodyParser('json', { limit: '1mb' }));
+    try {
+      const body = actionBody({ effect: 'warn', item: { id: 'c_2', typeId: 'T_comment' }, moderator: true, reason: 'y'.repeat(200 * 1024) });
+      const res = await caller(() => raised.url)('/tskit/webhook', { raw: body, headers: { 'coop-signature': signBody(body) } });
+      expect(await res.json()).toMatchObject({ ok: true, outcome: 'applied warn' });
+    } finally {
+      await raised.close();
+    }
+  });
+
+  it('with `bodyParser: false` but a parser of its own on all routes, says to keep parsers off tskit', async () => {
+    @Module({ imports: [TskitModule.forRoot({ trustSafety: app.ts, getUser })] })
+    class OwnParser implements NestModule {
+      configure(consumer: MiddlewareConsumer) {
+        consumer.apply(express.json()).forRoutes('{*path}');
+      }
+    }
+    const s = await start(OwnParser, { bodyParser: false });
+    try {
+      const res = await caller(() => s.url)('/tskit/webhook', webhook('warn', { id: 'c_2', typeId: 'T_comment' }));
+      expect([res.status, (await res.json()).error]).toEqual([500, expect.stringMatching(/before tskit's route: keep body parsers off \/tskit/)]);
     } finally {
       await s.close();
     }

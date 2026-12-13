@@ -3,6 +3,7 @@ import { Readable } from 'node:stream';
 
 import {
   All,
+  type CallHandler,
   type CanActivate,
   Controller,
   type DynamicModule,
@@ -13,6 +14,7 @@ import {
   type InjectionToken,
   Module,
   type ModuleMetadata,
+  type NestInterceptor,
   NotFoundException,
   type OptionalFactoryDependency,
   Req,
@@ -32,24 +34,31 @@ export interface TskitOptions {
   /** The instance from `createTrustSafety`. */
   trustSafety: AnyTrustSafety;
   /**
-   * Your auth: who is making this request. Every `{basePath}/api` route and `RequireActiveGuard`
-   * use it, so it must see the user before guards run (a user set by middleware, not by a guard).
+   * Your auth: who is making this request. Every `{basePath}/api` route, `RequireActiveInterceptor`
+   * and `RequireActiveGuard` use it.
    */
   getUser: GetUser;
 }
 
-export interface TskitModuleOptions extends TskitOptions {
+/** What shapes tskit's controller: its routes are declared before `forRootAsync`'s `useFactory` runs. */
+interface ControllerOptions {
   /**
    * Mount point, below Nest's global prefix if the app sets one. Default `/tskit`. Normalized as
    * `createFetchHandler` does: a leading slash is added and trailing ones dropped; a value no
    * request path can match throws here.
    */
   basePath?: string;
+  /**
+   * Class decorators for tskit's controller, so the app's global guards and interceptors can tell
+   * it apart (`@Public()`, `@SkipThrottle()`). Coop calls the webhook without a session, and the
+   * API authorizes through `getUser`.
+   */
+  decorators?: ClassDecorator[];
 }
 
-export interface TskitModuleAsyncOptions extends Pick<ModuleMetadata, 'imports'> {
-  /** As `TskitModuleOptions.basePath`: the routes are declared before `useFactory` runs. */
-  basePath?: string;
+export interface TskitModuleOptions extends TskitOptions, ControllerOptions {}
+
+export interface TskitModuleAsyncOptions extends Pick<ModuleMetadata, 'imports'>, ControllerOptions {
   inject?: (InjectionToken | OptionalFactoryDependency)[];
   useFactory: (...args: any[]) => TskitOptions | Promise<TskitOptions>;
 }
@@ -58,9 +67,9 @@ const TSKIT_OPTIONS = Symbol('TskitOptions');
 const ALLOW_SUSPENDED = 'tskit:allowSuspended';
 
 /**
- * Lets suspended users through `RequireActiveGuard` (account and appeal routes, with the guard
- * app-wide). On a controller it covers every handler; `@AllowSuspended(false)` on a handler takes
- * that back for the handler.
+ * Lets suspended users through `RequireActiveInterceptor` and `RequireActiveGuard` (account and
+ * appeal routes). On a controller it covers every handler; `@AllowSuspended(false)` on a handler
+ * takes that back for the handler.
  */
 export const AllowSuspended = (allow = true) => SetMetadata(ALLOW_SUSPENDED, allow);
 
@@ -155,7 +164,7 @@ const FORBIDDEN_METHODS = new Set(['CONNECT', 'TRACE', 'TRACK']);
 /** `base` as an Express route pattern: route syntax is escaped, so it matches as plain text. */
 const routeOf = (base: string) => base.replace(/[{}()[\]+?!:*\\]/g, '\\$&');
 
-function tskitController(basePath: string | undefined): Type {
+function tskitController({ basePath, decorators = [] }: ControllerOptions): Type {
   const base = normalizeBasePath(basePath);
   const route = routeOf(base);
   // The segments each route matches below the global prefix: the base's, then `webhook`, `api` or `ui`.
@@ -170,6 +179,7 @@ function tskitController(basePath: string | undefined): Type {
     const wildcard = req.params.path;
     const n = Array.isArray(wildcard) ? wildcard.length : 0;
     // Without a wildcard Express allows one trailing slash; with one, the wildcard holds it.
+    // (Every route has one, but it is empty for `{base}/api`.)
     const parts = (n ? req.path : req.path.replace(/\/$/, '')).split('/');
     return req.path.slice(parts.slice(0, parts.length - n - routeSegments).join('/').length);
   };
@@ -186,8 +196,12 @@ function tskitController(basePath: string | undefined): Type {
       this.handler = createFetchHandler<Request>(opts.trustSafety, { basePath: base, getUser: (_request, req) => opts.getUser(req) });
     }
 
-    /** Converts only: which requests are tskit's, limits, 405s, the 415 rule and errors are core's. */
-    @All([`${route}/webhook`, `${route}/api{/*path}`, `${route}/ui{/*path}`])
+    /**
+     * Converts only: which requests are tskit's, limits, 405s, trailing slashes, the 415 rule and
+     * errors are core's. Express decodes the wildcard first, so a malformed percent-escape below
+     * a route (`/api/%E0`) is Express's 400, in Nest's error format, rather than core's 404.
+     */
+    @All([`${route}/webhook{/*path}`, `${route}/api{/*path}`, `${route}/ui{/*path}`])
     async handle(@Req() req: RawRequest, @Res() res: Response) {
       const path = pathOf(req);
       const method = req.method.toUpperCase();
@@ -195,8 +209,9 @@ function tskitController(basePath: string | undefined): Type {
       const isUi = this.ui(path) !== null;
 
       if (FORBIDDEN_METHODS.has(method)) {
-        // A Request can't carry these: ask with a bodiless OPTIONS whether the path is tskit's.
-        const probe = isUi ? null : await this.handler(toRequest(req, path, 'OPTIONS'), req);
+        // A Request can't carry these: ask with a bare OPTIONS (no body, no headers, so it never
+        // reaches getUser) whether the path is tskit's.
+        const probe = isUi ? null : await this.handler(new globalThis.Request(`http://localhost${path}`, { method: 'OPTIONS' }), req);
         if (!isUi && !probe) throw new NotFoundException();
         res
           .status(405)
@@ -210,7 +225,9 @@ function tskitController(basePath: string | undefined): Type {
       const state: BodyState = { alreadyRead: false, started: false };
       const response = await this.handler(toRequest(req, path, method, state), req);
       if (state.alreadyRead) {
-        res.status(500).json({ error: 'request body already read: create the Nest app with `bodyParser: false`' });
+        res.status(500).json({
+          error: `something read the body before tskit's route: keep body parsers off ${base || '/'} (Nest's \`bodyParser: false\`, or \`rawBody: true\`)`,
+        });
         return;
       }
       // A body the handler stopped reading partway (past a limit) stays paused in the stream
@@ -220,6 +237,7 @@ function tskitController(basePath: string | undefined): Type {
       return respond(res, response);
     }
   }
+  for (const decorate of decorators) decorate(TskitController);
   return TskitController;
 }
 
@@ -229,17 +247,19 @@ function tskitController(basePath: string | undefined): Type {
  *   {basePath}/api/*               JSON API for the UI components (`ts.http`), JSON bodies at most 64 kB
  *   GET  {basePath}/ui/elements.js the Web Components bundle
  * They read their own bodies: create the app with `bodyParser: false`. With Nest's parsers on and
- * `rawBody: true` they read Nest's copy of the bytes, except for compressed bodies. Other paths
- * under them (another case, say) are Nest's 404. Global, so `RequireActiveGuard` works in any module.
+ * `rawBody: true` they read Nest's copy of the bytes (not of compressed bodies), and Nest's limits
+ * apply first: its JSON parser refuses bodies past 100 kB unless the app raises it. Other paths
+ * under them (another case, say) are Nest's 404. Global, so `RequireActiveInterceptor` and
+ * `RequireActiveGuard` work in any module.
  */
 @Module({})
 export class TskitModule {
   static forRoot(options: TskitModuleOptions): DynamicModule {
-    const { basePath, ...opts } = options;
+    const { basePath, decorators, ...opts } = options;
     return {
       module: TskitModule,
       global: true,
-      controllers: [tskitController(basePath)],
+      controllers: [tskitController({ basePath, decorators })],
       providers: [{ provide: TSKIT_OPTIONS, useValue: opts }],
       exports: [TSKIT_OPTIONS],
     };
@@ -250,14 +270,14 @@ export class TskitModule {
       module: TskitModule,
       global: true,
       imports: options.imports ?? [],
-      controllers: [tskitController(options.basePath)],
+      controllers: [tskitController(options)],
       providers: [{ provide: TSKIT_OPTIONS, inject: options.inject ?? [], useFactory: options.useFactory }],
       exports: [TSKIT_OPTIONS],
     };
   }
 }
 
-/** Thrown by `RequireActiveGuard` for a suspended user: a 403, for your exception filters to render. */
+/** Thrown by `RequireActiveInterceptor` and `RequireActiveGuard` for a suspended user: a 403, for your exception filters to render. */
 export class AccountSuspendedException extends ForbiddenException {
   constructor() {
     super('Your account is suspended.');
@@ -265,11 +285,52 @@ export class AccountSuspendedException extends ForbiddenException {
 }
 
 /**
- * Blocks suspended users (`ts.isActive`), as `requireActive` in `@tskit/express`. Requests without a
- * user (`getUser`) pass, and so do non-HTTP contexts. It sees only what `getUser` sees when it runs:
- * per route, list it after any guard that signs the user in (`@UseGuards(AuthGuard, RequireActiveGuard)`);
- * app-wide (`APP_GUARD`) it runs before every controller's own guards, so the user must come from
- * middleware. Mark the routes suspended users keep with `@AllowSuspended()` (tskit's own are).
+ * The request behind `context`: HTTP's, or GraphQL's (`context.getArgs()[2].req`, where Nest's
+ * GraphQL module puts the request); `undefined` for other contexts (microservices, WebSockets).
+ */
+function requestOf(context: ExecutionContext): Request | undefined {
+  const type = context.getType<string>();
+  if (type === 'http') return context.switchToHttp().getRequest<Request>();
+  if (type === 'graphql') return (context.getArgs()[2] as { req?: Request } | undefined)?.req;
+  return undefined;
+}
+
+/** Throws `AccountSuspendedException` for a suspended user, unless the route is `@AllowSuspended()`. */
+async function checkActive(opts: TskitOptions, reflector: Reflector, context: ExecutionContext): Promise<void> {
+  if (reflector.getAllAndOverride<boolean>(ALLOW_SUSPENDED, [context.getHandler(), context.getClass()])) return;
+  const req = requestOf(context);
+  if (!req) return;
+  const user = await opts.getUser(req);
+  const ts = opts.trustSafety;
+  if (user && !(await ts.isActive(ts.ref(ts.userEntity, String(user.id))))) throw new AccountSuspendedException();
+}
+
+/**
+ * Blocks suspended users (`ts.isActive`) app-wide: `{ provide: APP_INTERCEPTOR, useClass:
+ * RequireActiveInterceptor }`. Interceptors run after every guard, so it sees a user an auth guard
+ * signed in. Mark the routes suspended users keep with `@AllowSuspended()` (tskit's own are).
+ * Requests without a user (`getUser`) pass. It covers HTTP and GraphQL (Nest's GraphQL module);
+ * microservice and WebSocket handlers pass unchecked.
+ */
+@Injectable()
+export class RequireActiveInterceptor implements NestInterceptor {
+  constructor(
+    @Inject(TSKIT_OPTIONS) private readonly opts: TskitOptions,
+    @Inject(Reflector) private readonly reflector: Reflector,
+  ) {}
+
+  async intercept(context: ExecutionContext, next: CallHandler): Promise<ReturnType<CallHandler['handle']>> {
+    await checkActive(this.opts, this.reflector, context);
+    return next.handle();
+  }
+}
+
+/**
+ * Blocks suspended users per route, as `requireActive` in `@tskit/express`: list it after any guard
+ * that signs the user in (`@UseGuards(AuthGuard, RequireActiveGuard)`), since it sees only what
+ * `getUser` sees when it runs. App-wide, use `RequireActiveInterceptor`: a global guard runs before
+ * the controllers' own guards. Requests without a user pass; it covers HTTP and GraphQL, as the
+ * interceptor does, and respects `@AllowSuspended()`.
  */
 @Injectable()
 export class RequireActiveGuard implements CanActivate {
@@ -279,11 +340,7 @@ export class RequireActiveGuard implements CanActivate {
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
-    if (context.getType() !== 'http') return true;
-    if (this.reflector.getAllAndOverride<boolean>(ALLOW_SUSPENDED, [context.getHandler(), context.getClass()])) return true;
-    const user = await this.opts.getUser(context.switchToHttp().getRequest<Request>());
-    const ts = this.opts.trustSafety;
-    if (!user || (await ts.isActive(ts.ref(ts.userEntity, String(user.id))))) return true;
-    throw new AccountSuspendedException();
+    await checkActive(this.opts, this.reflector, context);
+    return true;
   }
 }

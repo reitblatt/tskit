@@ -10,7 +10,7 @@ of what follows.
 | `@tskit/core` | `defineConfig`, `createTrustSafety`: item sync, reports/appeals, webhooks, ledger, notifications, migrations; `createFetchHandler` (webhook + JSON API on `Request`/`Response`) |
 | `@tskit/kysely` | `kyselyStorage(db)` for Postgres and SQLite, `nodeSqlite` (`node:sqlite` for Kysely) |
 | `@tskit/express` | `tskitRouter` (webhook + JSON API + UI bundle), `requireActive` |
-| `@tskit/nestjs` | `TskitModule.forRoot`/`forRootAsync` (webhook + JSON API + UI bundle on Nest's Express platform), `RequireActiveGuard`, `@AllowSuspended()` |
+| `@tskit/nestjs` | `TskitModule.forRoot`/`forRootAsync` (webhook + JSON API + UI bundle on Nest's Express platform), `RequireActiveInterceptor`, `RequireActiveGuard`, `@AllowSuspended()` |
 | `@tskit/ui` | Web Components (`<ts-report-button>`, `<ts-my-reports>`, `<ts-notifications>`, `<ts-appeal-form>`, …) and SSR helpers (`@tskit/ui/html`, no Node APIs); `createUiServer`/`serveUi` (`@tskit/ui/serve`) and `uiDir` serve the bundle |
 | `@tskit/media` | HMA upload gate, add-to-bank, signed media URLs |
 | `@tskit/cli` | `tskit sync`, `tskit doctor`, `tskit migrations sql`, `tskit migrate`, `tskit webhooks list/replay` |
@@ -128,18 +128,19 @@ global module (Nest's Express platform, Nest 11 or later):
 
 ```ts
 import { Module } from '@nestjs/common';
-import { NestFactory } from '@nestjs/core';
-import { TskitModule } from '@tskit/nestjs';
+import { APP_INTERCEPTOR, NestFactory } from '@nestjs/core';
+import { RequireActiveInterceptor, TskitModule } from '@tskit/nestjs';
 
 @Module({
   imports: [
     // Or TskitModule.forRoot({ trustSafety: ts, getUser }) with an instance you already have.
     TskitModule.forRootAsync({
       inject: [TRUST_SAFETY], // your provider of the createTrustSafety instance
-      // req.user set by middleware: getUser must see the user before guards run.
       useFactory: (ts) => ({ trustSafety: ts, getUser: (req) => req.user && { id: req.user.id } }),
     }),
   ],
+  // Blocks suspended users everywhere but @AllowSuspended() routes (and tskit's own).
+  providers: [{ provide: APP_INTERCEPTOR, useClass: RequireActiveInterceptor }],
 })
 export class AppModule {}
 
@@ -147,18 +148,27 @@ export class AppModule {}
 const app = await NestFactory.create(AppModule, { bodyParser: false });
 ```
 
-- With Nest's parsers on, pass `rawBody: true`: the routes then read Nest's copy of the bytes (not
-  for a compressed body, which answers 500), after Nest's parsers applied their own limits.
-- `RequireActiveGuard` blocks suspended users (`ts.isActive`) with `AccountSuspendedException`, a
-  403. It sees only the user `getUser` sees when it runs: per route, list it after any guard that
-  signs the user in (`@UseGuards(AuthGuard, RequireActiveGuard)`). App-wide
-  (`{ provide: APP_GUARD, useClass: RequireActiveGuard }`) it runs before every controller's own
-  guards, so the user must come from middleware; mark the routes suspended users keep with
-  `@AllowSuspended()`. tskit's own routes are, so suspended users can appeal. On a controller,
-  `@AllowSuspended(false)` on a handler takes it back for that handler.
+- Keep body parsers off tskit's routes: `bodyParser: false` is the simplest. With Nest's parsers on,
+  pass `rawBody: true` and the routes read Nest's copy of the bytes (not for a compressed body,
+  which answers 500). Nest's limits then apply first: its JSON parser refuses bodies past 100 kB
+  with its own `413 { statusCode, message }`, which would refuse large webhooks; raise it with
+  `app.useBodyParser('json', { limit: '1mb' })`.
+- `RequireActiveInterceptor` and `RequireActiveGuard` block suspended users (`ts.isActive`) with
+  `AccountSuspendedException`, a 403, on HTTP routes and GraphQL resolvers (other contexts pass).
+  Each sees only the user `getUser` sees when it runs. App-wide, use the interceptor: interceptors
+  run after every guard, so it sees a user your auth guard signed in, where a global guard runs
+  before the controllers' own. Per route, list the guard after your auth guard
+  (`@UseGuards(AuthGuard, RequireActiveGuard)`). Mark the routes suspended users keep with
+  `@AllowSuspended()`; on a controller, `@AllowSuspended(false)` on a handler takes it back for that
+  handler. tskit's own routes are `@AllowSuspended()`, so suspended users can appeal.
+- `decorators` (an option of both) decorates tskit's controller, so your global guards and
+  interceptors can exempt it: `decorators: [Public(), SkipThrottle()]`. Coop calls the webhook
+  without a session.
 - `basePath` (an option of both, default `/tskit`) is below Nest's global prefix, if any, and
   version-neutral under URI versioning. The global prefix matches by Nest's rules (in any case, by
-  default); below it, paths match case-sensitively, and one in another case is Nest's 404.
+  default); below it, paths match case-sensitively, and one in another case is Nest's 404. Express
+  decodes the path first, so a malformed percent-escape in it (`/tskit/api/%E0`) is Express's 400
+  in Nest's error format, where `createFetchHandler` answers 404.
 
 ### Frameworks on `Request`/`Response`
 
