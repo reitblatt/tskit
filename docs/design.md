@@ -412,6 +412,7 @@ Result: done. T&S code went from ~1,090 lines (`setup-coop.js` + `coopGraphql.js
 | @types/express | 5.0.6 | root dev | MIT |
 | express | ^5.0.0 (5.3.0 in dev) | peer of `@tskit/express` | MIT |
 | h3 | ^1.15.0 (1.15.11 in dev) | peer of `@tskit/nuxt` | MIT |
+| node-mock-http | ^1.0.5 (1.0.5) | dev of `@tskit/nuxt` (tests of Nitro's mock requests) | MIT |
 | @playwright/test | ^1.50.0 (1.65.2 in dev) | peer of `@tskit/testing` | Apache-2.0 |
 | multer | ^2.5.0 (2.5.0) | `examples/express` (upload parsing) | MIT |
 | jpeg-js | ^0.4.4 (0.4.4) | `examples/shared` (JPEG test fixtures, `images.js`) | BSD-3-Clause |

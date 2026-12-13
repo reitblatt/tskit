@@ -1,7 +1,8 @@
 import { Agent, createServer, request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { createApp, createError, createRouter, defineEventHandler, getHeader, type H3Event, readBody, readRawBody, toNodeListener, toWebHandler } from 'h3';
+import { createApp, createError, setResponseHeader, createRouter, defineEventHandler, getHeader, type H3Event, readBody, readRawBody, toNodeListener, toWebHandler } from 'h3';
+import { callNodeRequestHandler } from 'node-mock-http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { requireActive, tskitHandler } from '@tskit/nuxt';
@@ -287,6 +288,69 @@ describe('tskitHandler', () => {
     }
   });
 
+  it("reads node-mock-http's request body (Nitro 2's non-Node presets and in-process $fetch)", async () => {
+    const h3 = createApp();
+    h3.use(tskitHandler(app.ts, { getUser }));
+    const listener = toNodeListener(h3);
+    const call = async (path: string, body: unknown, headers: Record<string, string> = {}) => {
+      const res = await callNodeRequestHandler(listener as never, { url: path, method: 'POST', headers, body: body as never });
+      // h3 hands a mock response its body as is (here a stream), for the runtime to send.
+      const text = await new Response(res.body as ConstructorParameters<typeof Response>[0]).text();
+      return { status: res.status, body: text ? JSON.parse(text) : undefined };
+    };
+    const webhook = (reason: string) => actionBody({ effect: 'warn', item: { id: 'p_1', typeId: 'T_post' }, moderator: true, reason });
+    for (const [label, wrap] of [
+      ['an ArrayBuffer', (b: string) => new TextEncoder().encode(b).buffer],
+      ['a ReadableStream', (b: string) => new Blob([b]).stream()],
+      ['a Uint8Array', (b: string) => new TextEncoder().encode(b)],
+      ['a string', (b: string) => b],
+    ] as const) {
+      const body = webhook(`mock ${label}`);
+      const res = await call('/tskit/webhook', wrap(body), { 'coop-signature': signBody(body) });
+      expect(res, label).toMatchObject({ status: 200, body: { ok: true, outcome: 'applied warn' } });
+      const read = await call('/tskit/api/me/notifications/read', wrap('{}'), { 'content-type': 'application/json', 'x-user': 'u_mock' });
+      expect(read.status, label).toBe(200);
+    }
+    // No body: the API's 415 and an empty webhook's signature failure, not "already read".
+    expect(await call('/tskit/api/me/notifications/read', null, { 'x-user': 'u_mock' })).toEqual({ status: 415, body: { error: 'Send JSON: Content-Type application/json' } });
+    expect((await call('/tskit/api/me/notifications/read', null, { 'content-type': 'application/json', 'x-user': 'u_mock' })).status).toBe(200);
+    expect((await call('/tskit/webhook', undefined)).status).toBe(401);
+  });
+
+  it('does not take a body a parser decoded to a string as the bytes sent', async () => {
+    const body = actionBody({ effect: 'warn', item: { id: 'p_1', typeId: 'T_post' }, moderator: true, reason: 'decoded' });
+    const h3 = createApp();
+    h3.use(
+      defineEventHandler(async (e) => {
+        const req = e.node.req as typeof e.node.req & { rawBody?: string };
+        req.rawBody = (await readRawBody(e, 'latin1'))!;
+        delete (req as unknown as Record<symbol, unknown>)[Symbol.for('h3RawBody')];
+      }),
+    );
+    h3.use(tskitHandler(app.ts, { getUser: () => null }));
+    const s = await listen(h3);
+    try {
+      const res = await fetch(`${s.url}/tskit/webhook`, { method: 'POST', body, headers: { 'coop-signature': signBody(body) } });
+      expect([res.status, await res.json()]).toEqual([500, { error: 'request body already read: put tskitHandler before anything that reads the request body' }]);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('takes basePath as the full path when its app is mounted under a prefix', async () => {
+    const inner = createApp();
+    inner.use(tskitHandler(app.ts, { getUser: () => ({ id: 'u_prefix' }), basePath: '/pre/tskit' }));
+    const h3 = createApp();
+    h3.use('/pre', inner.handler);
+    const s = await listen(h3);
+    try {
+      expect((await fetch(`${s.url}/pre/tskit/api/me`)).status).toBe(200);
+      expect((await fetch(`${s.url}/pre/tskit/ui/elements.js`)).status).toBe(200);
+    } finally {
+      await s.close();
+    }
+  });
+
   it('answers 500 JSON when getUser throws', async () => {
     const h3 = createApp();
     h3.use(
@@ -446,6 +510,26 @@ describe('requireActive', () => {
       expect(await res.json()).toMatchObject({ statusCode: 403, statusMessage: 'Your account is suspended.' });
     } finally {
       await plain.close();
+    }
+  });
+
+  it('redirects with onBlocked, as documented', async () => {
+    const h3 = createApp();
+    h3.use(
+      requireActive(app.ts, {
+        getUser,
+        except: ['/account'],
+        onBlocked: (event) => (setResponseHeader(event, 'location', '/account'), createError({ statusCode: 303 })),
+      }),
+    );
+    h3.use(defineEventHandler(() => ({ ok: true })));
+    const s = await listen(h3);
+    try {
+      const res = await fetch(`${s.url}/posts`, { method: 'POST', redirect: 'manual', headers: { 'x-user': 'u_susp' } });
+      expect([res.status, res.headers.get('location')]).toEqual([303, '/account']);
+      expect((await fetch(`${s.url}/posts`, { method: 'POST', headers: { 'x-user': 'u_susp' } })).url).toBe(`${s.url}/account`);
+    } finally {
+      await s.close();
     }
   });
 });

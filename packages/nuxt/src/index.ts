@@ -3,7 +3,7 @@ import { Readable } from 'node:stream';
 
 import { type AnyTrustSafety, createFetchHandler, type FetchHandler, normalizeBasePath } from '@tskit/core';
 import { createUiServer } from '@tskit/ui/serve';
-import { createError, defineEventHandler, type EventHandler, type EventHandlerRequest, type H3Event, setResponseHeader } from 'h3';
+import { createError, defineEventHandler, type EventHandler, type EventHandlerRequest, type H3Error, type H3Event, setResponseHeader } from 'h3';
 
 type MaybePromise<T> = T | Promise<T>;
 type Body = RequestInit['body'];
@@ -43,14 +43,19 @@ const ALREADY_READ = Symbol('already read');
 /** h3's cache of a body `readRawBody` (and so `readBody`) has read. */
 const RAW_BODY = Symbol.for('h3RawBody');
 
-const isBytes = (v: unknown): v is string | Uint8Array => typeof v === 'string' || v instanceof Uint8Array;
+/** Bytes as they were sent: a string a body parser decoded may not be. */
+const isBytes = (v: unknown): v is Uint8Array | ArrayBuffer => v instanceof Uint8Array || v instanceof ArrayBuffer;
 
 /**
- * The body to hand `createFetchHandler`, without buffering it: the Fetch request's body where the
- * runtime has one (Nitro's non-Node presets, h3's `toWebHandler`), else the Node request as a
- * stream with backpressure (`Readable.toWeb`; h3's `toWebRequest` queues the whole body as it
- * arrives). Exact bytes something already read are reused; a body read and parsed into something
- * else is `ALREADY_READ`.
+ * The body to hand `createFetchHandler`, without buffering it:
+ * - the Fetch request's body where h3 has one (`event.web`, h3's `toWebHandler`);
+ * - on a node-mock-http request (Nitro 2's non-Node presets and its in-process `$fetch` call the
+ *   app with one; `'__unenv__' in req`), its `body`: bytes, a stream, a string (encoded as UTF-8,
+ *   as `fetch` encodes it), or none;
+ * - exact bytes h3's `readRawBody` (and so `readBody`) or a parser kept as `rawBody`/`body`;
+ * - else the Node request as a stream with backpressure (`Readable.toWeb`; h3's `toWebRequest`
+ *   queues the whole body as it arrives).
+ * A body read any other way is `ALREADY_READ`.
  */
 async function bodyOf(event: H3Event): Promise<{ body: Body; streamed: boolean } | typeof ALREADY_READ> {
   const web = event.web?.request;
@@ -60,9 +65,15 @@ async function bodyOf(event: H3Event): Promise<{ body: Body; streamed: boolean }
   const req = event.node.req as IncomingMessage & { [RAW_BODY]?: Promise<unknown>; rawBody?: unknown; body?: unknown };
   if (req[RAW_BODY]) {
     const raw = await req[RAW_BODY];
-    return isBytes(raw) || raw === undefined ? { body: raw as Body | undefined, streamed: false } : ALREADY_READ;
+    return isBytes(raw) || raw === undefined ? { body: raw, streamed: false } : ALREADY_READ;
   }
-  for (const cached of [req.rawBody, req.body]) if (isBytes(cached)) return { body: cached as Body, streamed: false };
+  if ('__unenv__' in req) {
+    const { body } = req;
+    if (body === null || body === undefined) return { body: undefined, streamed: false };
+    if (isBytes(body) || typeof body === 'string') return { body, streamed: false };
+    return body instanceof ReadableStream && !body.locked ? { body, streamed: false } : ALREADY_READ;
+  }
+  for (const cached of [req.rawBody, req.body]) if (isBytes(cached)) return { body: cached, streamed: false };
   if ('body' in req || 'rawBody' in req || req.readableDidRead || req.readableEnded) return ALREADY_READ;
   return { body: Readable.toWeb(req) as ReadableStream<Uint8Array>, streamed: true };
 }
@@ -71,8 +82,10 @@ export interface TskitHandlerOptions {
   /** Your auth: who is making this request. Every `{basePath}/api` route authorizes against it. */
   getUser: GetUser;
   /**
-   * Mount point. Default `/tskit`. Normalized as `createFetchHandler` does: a leading slash is
-   * added and trailing ones dropped; a value no request path can match throws here.
+   * Mount point. Default `/tskit`. The full path as the browser sends it, wherever the handler's
+   * app is mounted: under h3's `app.use('/prefix', …)` it is `/prefix/tskit`. Normalized as
+   * `createFetchHandler` does: a leading slash is added and trailing ones dropped; a value no
+   * request path can match throws here.
    */
   basePath?: string;
 }
@@ -138,13 +151,18 @@ export function tskitHandler(ts: TrustSafetySource, opts: TskitHandlerOptions): 
 
 export interface RequireActiveOptions {
   getUser: GetUser;
-  /** Paths suspended users can still use (e.g. account and appeal pages). Strings match `event.path` as prefixes. */
+  /**
+   * Paths suspended users can still use (e.g. account and appeal pages), matched against h3's
+   * `event.path` without its query: decoded, and relative to where the handler's app is mounted
+   * (as Express's `req.path` is). Strings match as prefixes.
+   */
   except?: (string | RegExp)[];
   /**
-   * The error to throw for a suspended user instead of h3's 403 `Your account is suspended.`,
-   * e.g. `createError({ statusCode: 403, data: { … } })`.
+   * The h3 error to throw for a suspended user instead of the 403 `Your account is suspended.`.
+   * It is thrown, not returned, so to redirect set the header and return a 3xx error:
+   * `(event) => (setResponseHeader(event, 'location', '/account'), createError({ statusCode: 303 }))`.
    */
-  onBlocked?: (event: H3Event) => MaybePromise<Error>;
+  onBlocked?: (event: H3Event) => MaybePromise<H3Error>;
 }
 
 /**
