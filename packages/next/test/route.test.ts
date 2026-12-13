@@ -106,7 +106,7 @@ describe('createRouteHandlers', () => {
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toMatch(/javascript/);
     expect(res.body).toBeNull();
-    // ts.http routes the API for GET only.
+    // Current behaviour, not a goal: ts.http routes the API for GET only.
     const api = await routes.GET(new Request(`${ORIGIN}/tskit/api/me`, { method: 'HEAD', headers: { 'x-user': 'u_rep' } }), context('/tskit/api/me'));
     expect(api.status).toBe(404);
   });
@@ -216,5 +216,5 @@ describe('the built package under plain Node', () => {
       timeout: 20_000,
     });
     expect(JSON.parse(stdout)).toEqual({ ui: 200, digest: 'NEXT_HTTP_ERROR_FALLBACK;403' });
-  });
+  }, 30_000); // longer than the child's timeout, so a hung child is killed before the test gives up
 });

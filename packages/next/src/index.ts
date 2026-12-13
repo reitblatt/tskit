@@ -94,7 +94,8 @@ function nextNavigation() {
       return import(/* webpackIgnore: true */ /* turbopackIgnore: true */ 'next/navigation.js');
     })
     .catch((e: unknown) => {
-      // Not cached: the next call tries again.
+      // Not cached, so a failure to resolve is retried on the next call. (Node caches a module that
+      // throws while loading, so that error repeats.)
       navigation = undefined;
       throw e;
     });

@@ -193,7 +193,8 @@ await requireActive(ts, user); // forbidden() for a suspended user; null (signed
   dependencies aren't bundled: `requireActive` then loads `next/navigation.js`, and `forbidden()`
   works once `__NEXT_EXPERIMENTAL_AUTH_INTERRUPTS` is set, as `next.config`'s
   `experimental.authInterrupts` sets it.
-- Next.js 16.5.1 (`examples/nextjs`) is the only version tested. Earlier 16.x releases may work.
+- The peer range starts at Next.js 16.5.1 because that (`examples/nextjs`) is the only version
+  tested; nothing in the package needs a 16.5 feature.
 
 ## 3. Tables
 
